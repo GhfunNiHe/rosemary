@@ -681,13 +681,48 @@ pub unsafe extern "C" fn getname_np(thread: u64, name: u64, len: u64) -> i32 {
     if name == 0 || len == 0 {
         return err::EINVAL;
     }
-    err::from_host(unsafe {
-        libc::pthread_getname_np(
-            thread_of(thread),
-            name as usize as *mut libc::c_char,
-            len as usize,
-        )
-    })
+    if thread == 0 {
+        return err::ESRCH;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        err::from_host(unsafe {
+            libc::pthread_getname_np(
+                thread_of(thread),
+                name as usize as *mut libc::c_char,
+                len as usize,
+            )
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Darwin's `MAXTHREADNAMESIZE`; also satisfies glibc's >= 16 requirement
+        // and avoids truncating FreeBSD's 19-byte names.
+        const MAX_THREAD_NAME_SIZE: usize = 64;
+        let mut buf = [0u8; MAX_THREAD_NAME_SIZE];
+        let rc = unsafe {
+            libc::pthread_getname_np(
+                thread_of(thread),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if rc != 0 {
+            return err::from_host(rc);
+        }
+        let n = buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(buf.len())
+            .min(len as usize - 1);
+        // SAFETY: caller provides `len` writable bytes at `name`.
+        unsafe {
+            let dst = name as usize as *mut u8;
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
+            dst.add(n).write(0);
+        }
+        0
+    }
 }
 
 /// `void pthread_jit_write_protect_np(int enabled)`
@@ -2022,5 +2057,13 @@ mod tests {
             0,
             "the new thread ran with no Darwin thread pointer at all"
         );
+    }
+
+    #[test]
+    fn getname_np_rejects_null_thread_with_esrch() {
+        let mut buf = [0u8; 32];
+        // SAFETY: writable buffer of length 32; null thread must fail with ESRCH.
+        let rc = unsafe { getname_np(0, buf.as_mut_ptr() as u64, buf.len() as u64) };
+        assert_eq!(rc, err::ESRCH);
     }
 }
