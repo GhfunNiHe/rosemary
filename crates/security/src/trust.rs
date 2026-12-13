@@ -43,12 +43,21 @@ const POLICY_OID: &str = "SecPolicyOid";
 /// `kSecPolicyAppleX509Basic`, the OID of [`SecPolicyCreateBasicX509`].
 const POLICY_APPLE_X509_BASIC: &str = "1.2.840.113635.100.1.2";
 
-/// The policy key globals, as (Mach-O name, value).
+const OID_X509_V1_ISSUER_NAME: &str = "2.16.840.1.113741.2.1.1.1.5";
+const OID_X509_V1_SUBJECT_NAME: &str = "2.16.840.1.113741.2.1.1.1.8";
+const PROPERTY_KEY_TYPE: &str = "type";
+const PROPERTY_KEY_LABEL: &str = "label";
+const PROPERTY_KEY_VALUE: &str = "value";
+
+/// The policy and certificate property key globals, as (Mach-O name, value).
 pub const KEYS: &[(&str, &str)] = &[
     ("_kSecPolicyOid", POLICY_OID),
     ("_kSecPolicyAppleX509Basic", POLICY_APPLE_X509_BASIC),
     ("_kSecPolicyAppleSSL", "1.2.840.113635.100.1.3"),
     ("_kSecPolicyClient", "SecPolicyClient"),
+    ("_kSecOIDX509V1IssuerName", OID_X509_V1_ISSUER_NAME),
+    ("_kSecOIDX509V1SubjectName", OID_X509_V1_SUBJECT_NAME),
+    ("_kSecPropertyKeyValue", PROPERTY_KEY_VALUE),
 ];
 
 /// `kSecTrustOptionAllowExpired`.
@@ -497,9 +506,256 @@ pub unsafe extern "C" fn SecRandomCopyBytes(_rnd: CFTypeRef, count: usize, bytes
     }
 }
 
+/// Read one DER TLV from `input`, returning `(tag, value, rest)`.
+fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first_len, rest) = rest.split_first()?;
+    let (len, rest) = if first_len & 0x80 == 0 {
+        (usize::from(first_len), rest)
+    } else {
+        let octets = usize::from(first_len & 0x7f);
+        if octets == 0 || octets > size_of::<usize>() || rest.len() < octets {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &rest[..octets] {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, &rest[octets..])
+    };
+    if rest.len() < len {
+        return None;
+    }
+    Some((tag, &rest[..len], &rest[len..]))
+}
+
+/// Decode a DER OBJECT IDENTIFIER payload into dotted decimal form.
+fn decode_oid(bytes: &[u8]) -> Option<String> {
+    let (&first, mut rest) = bytes.split_first()?;
+    let (c0, c1) = if first < 80 {
+        (u64::from(first / 40), u64::from(first % 40))
+    } else {
+        (2, u64::from(first - 80))
+    };
+    let mut out = format!("{c0}.{c1}");
+    while !rest.is_empty() {
+        let mut value = 0u64;
+        loop {
+            let (&byte, next) = rest.split_first()?;
+            rest = next;
+            value = value.checked_shl(7)? | u64::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        out.push('.');
+        out.push_str(&value.to_string());
+    }
+    Some(out)
+}
+
+const ASN1_TAG_OBJECT_IDENTIFIER: u8 = 0x06;
+const ASN1_TAG_BMP_STRING: u8 = 0x1e;
+const ASN1_TAG_SEQUENCE: u8 = 0x30;
+const ASN1_TAG_SET: u8 = 0x31;
+const ASN1_TAG_CONTEXT_CONSTRUCTED_0: u8 = 0xa0;
+
+/// Decode a DER string attribute value.
+fn decode_attr_string(tag: u8, bytes: &[u8]) -> String {
+    // BMPString is big-endian UTF-16.
+    if tag == ASN1_TAG_BMP_STRING && bytes.len().is_multiple_of(2) {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Parse an X.509 `Name` (`SEQUENCE OF SET OF AttributeTypeAndValue`) into
+/// `(oid, value)` pairs.
+fn parse_x509_name(mut body: &[u8]) -> Option<Vec<(String, String)>> {
+    let mut entries = Vec::new();
+    while !body.is_empty() {
+        let (set_tag, mut set_body, next_body) = der_tlv(body)?;
+        if set_tag != ASN1_TAG_SET {
+            return None;
+        }
+        body = next_body;
+        while !set_body.is_empty() {
+            let (seq_tag, seq_body, next_set) = der_tlv(set_body)?;
+            if seq_tag != ASN1_TAG_SEQUENCE {
+                return None;
+            }
+            set_body = next_set;
+            let (oid_tag, oid_bytes, after_oid) = der_tlv(seq_body)?;
+            if oid_tag != ASN1_TAG_OBJECT_IDENTIFIER {
+                return None;
+            }
+            let (val_tag, val_bytes, _) = der_tlv(after_oid)?;
+            entries.push((
+                decode_oid(oid_bytes)?,
+                decode_attr_string(val_tag, val_bytes),
+            ));
+        }
+    }
+    Some(entries)
+}
+
+/// Extract `(issuer, subject)` RDN lists from a DER-encoded X.509 certificate.
+fn parse_cert_names(der: &[u8]) -> Option<(Vec<(String, String)>, Vec<(String, String)>)> {
+    let (cert_tag, cert_body, _) = der_tlv(der)?;
+    if cert_tag != ASN1_TAG_SEQUENCE {
+        return None;
+    }
+    let (tbs_tag, mut tbs, _) = der_tlv(cert_body)?;
+    if tbs_tag != ASN1_TAG_SEQUENCE {
+        return None;
+    }
+    // Optional explicit [0] version.
+    if tbs.first().copied() == Some(ASN1_TAG_CONTEXT_CONSTRUCTED_0) {
+        let (_, _, rest) = der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // serialNumber, signature AlgorithmIdentifier.
+    let (_, _, tbs) = der_tlv(tbs)?;
+    let (_, _, tbs) = der_tlv(tbs)?;
+    // issuer Name.
+    let (issuer_tag, issuer_body, tbs) = der_tlv(tbs)?;
+    if issuer_tag != ASN1_TAG_SEQUENCE {
+        return None;
+    }
+    // validity.
+    let (_, _, tbs) = der_tlv(tbs)?;
+    // subject Name.
+    let (subject_tag, subject_body, _) = der_tlv(tbs)?;
+    if subject_tag != ASN1_TAG_SEQUENCE {
+        return None;
+    }
+    Some((
+        parse_x509_name(issuer_body)?,
+        parse_x509_name(subject_body)?,
+    ))
+}
+
+fn cf_string(text: &str) -> CFTypeRef {
+    corefoundation::string::from_bytes(text.as_bytes(), false)
+}
+
+fn name_section_dict(section_oid: &str, rdns: &[(String, String)]) -> CFTypeRef {
+    let policy_k = corefoundation::callbacks::Policy::from_key_callbacks();
+    let policy_v = corefoundation::callbacks::Policy::from_type_callbacks();
+    let mut items = Vec::with_capacity(rdns.len());
+    for (oid, value) in rdns {
+        let k_type = cf_string(PROPERTY_KEY_TYPE);
+        let v_type = cf_string("string");
+        let k_label = cf_string(PROPERTY_KEY_LABEL);
+        let v_label = cf_string(oid);
+        let k_value = cf_string(PROPERTY_KEY_VALUE);
+        let v_value = cf_string(value);
+        let item = corefoundation::collections::new_dictionary(
+            &[(k_type, v_type), (k_label, v_label), (k_value, v_value)],
+            policy_k,
+            policy_v,
+            false,
+        );
+        for obj in [k_type, v_type, k_label, v_label, k_value, v_value] {
+            unsafe { corefoundation::api::CFRelease(obj) };
+        }
+        items.push(item);
+    }
+    let array = corefoundation::collections::new_array(&items, policy_v, false);
+    for item in items {
+        unsafe { corefoundation::api::CFRelease(item) };
+    }
+    let k_type = cf_string(PROPERTY_KEY_TYPE);
+    let v_type = cf_string("section");
+    let k_label = cf_string(PROPERTY_KEY_LABEL);
+    let v_label = cf_string(section_oid);
+    let k_value = cf_string(PROPERTY_KEY_VALUE);
+    let dict = corefoundation::collections::new_dictionary(
+        &[(k_type, v_type), (k_label, v_label), (k_value, array)],
+        policy_k,
+        policy_v,
+        false,
+    );
+    for obj in [k_type, v_type, k_label, v_label, k_value, array] {
+        unsafe { corefoundation::api::CFRelease(obj) };
+    }
+    dict
+}
+
+/// `CFDictionaryRef SecCertificateCopyValues(SecCertificateRef, CFArrayRef, CFErrorRef *)`.
+///
+/// FIXME (ACCURACY): Only X.509 issuer and subject name sections are populated;
+/// validity dates, serial number, public key, and extensions are omitted.
+///
+/// # Safety
+///
+/// `certificate` and `keys` are null or live CoreFoundation objects; `error` is
+/// null or writable.
+pub unsafe extern "C" fn SecCertificateCopyValues(
+    certificate: CFTypeRef,
+    keys: CFTypeRef,
+    error: *mut CFTypeRef,
+) -> CFTypeRef {
+    if !error.is_null() {
+        // SAFETY: writable per caller.
+        unsafe { error.write(std::ptr::null()) };
+    }
+    let der = match unsafe { payload(certificate) } {
+        Some(Payload::Certificate(bytes)) => bytes.as_slice(),
+        _ => return std::ptr::null(),
+    };
+    let Some((issuer, subject)) = parse_cert_names(der) else {
+        return std::ptr::null();
+    };
+    let want = |oid: &str| -> bool {
+        if keys.is_null() {
+            return true;
+        }
+        let count = unsafe { corefoundation::api::CFArrayGetCount(keys) };
+        (0..count).any(|i| {
+            let item = unsafe { corefoundation::api::CFArrayGetValueAtIndex(keys, i) };
+            unsafe { corefoundation::string::as_string(item) }
+                .is_some_and(|s| s.utf8() == oid.as_bytes())
+        })
+    };
+    let mut pairs = Vec::new();
+    let mut owned = Vec::new();
+    if want(OID_X509_V1_ISSUER_NAME) {
+        let key = cf_string(OID_X509_V1_ISSUER_NAME);
+        let value = name_section_dict(OID_X509_V1_ISSUER_NAME, &issuer);
+        pairs.push((key, value));
+        owned.push(key);
+        owned.push(value);
+    }
+    if want(OID_X509_V1_SUBJECT_NAME) {
+        let key = cf_string(OID_X509_V1_SUBJECT_NAME);
+        let value = name_section_dict(OID_X509_V1_SUBJECT_NAME, &subject);
+        pairs.push((key, value));
+        owned.push(key);
+        owned.push(value);
+    }
+    let out = corefoundation::collections::new_dictionary(
+        &pairs,
+        corefoundation::callbacks::Policy::from_key_callbacks(),
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    for obj in owned {
+        unsafe { corefoundation::api::CFRelease(obj) };
+    }
+    out
+}
+
 exports::exports! {
     functions {
         "SecCertificateCreateWithData" => SecCertificateCreateWithData,
+        "SecCertificateCopyValues" => SecCertificateCopyValues,
         "SecPolicyCreateBasicX509" => SecPolicyCreateBasicX509,
         "SecTrustCreateWithCertificates" => SecTrustCreateWithCertificates,
         "SecTrustSetOptions" => SecTrustSetOptions,
@@ -564,6 +820,41 @@ mod tests {
             assert_eq!(verdict, result::RECOVERABLE);
             for object in [trust, policy, certificate, data] {
                 corefoundation::api::CFRelease(object);
+            }
+        }
+    }
+
+    #[test]
+    fn certificate_values_report_issuer_and_subject_names() {
+        objc::bootstrap();
+        let der = self_signed();
+        let data = data(&der);
+        // SAFETY: live CoreFoundation objects this test made.
+        unsafe {
+            let certificate = SecCertificateCreateWithData(std::ptr::null(), data);
+            assert!(!certificate.is_null());
+            let mut err = std::ptr::null();
+            let values = SecCertificateCopyValues(certificate, std::ptr::null(), &mut err);
+            assert!(!values.is_null());
+            assert!(err.is_null());
+            for oid in [OID_X509_V1_ISSUER_NAME, OID_X509_V1_SUBJECT_NAME] {
+                let key = cf_string(oid);
+                let section = corefoundation::api::CFDictionaryGetValue(values, key);
+                assert!(!section.is_null(), "missing {oid}");
+                let val_key = cf_string(PROPERTY_KEY_VALUE);
+                let rdns = corefoundation::api::CFDictionaryGetValue(section, val_key);
+                assert!(!rdns.is_null());
+                let count = corefoundation::api::CFArrayGetCount(rdns);
+                assert!(count >= 1);
+                let first = corefoundation::api::CFArrayGetValueAtIndex(rdns, 0);
+                let cn = corefoundation::api::CFDictionaryGetValue(first, val_key);
+                let text = corefoundation::string::as_string(cn).expect("CN string");
+                assert_eq!(text.utf8(), b"rosetta3 test");
+                corefoundation::api::CFRelease(key);
+                corefoundation::api::CFRelease(val_key);
+            }
+            for obj in [values, certificate, data] {
+                corefoundation::api::CFRelease(obj);
             }
         }
     }
