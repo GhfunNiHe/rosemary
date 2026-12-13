@@ -223,11 +223,14 @@ pub fn bootstrap() {
             "supportsFunctionPointers" => no, c"B16@0:8";
             "supportsDynamicLibraries" => no, c"B16@0:8";
             "supports32BitFloatFiltering" => yes, c"B16@0:8";
+            "supports32BitMSAA" => supports_32bit_msaa, c"B16@0:8";
             "supportsBCTextureCompression" => supports_bc, c"B16@0:8";
             "supportsPullModelInterpolation" => no, c"B16@0:8";
             "areProgrammableSamplePositionsSupported" => no, c"B16@0:8";
             "areRasterOrderGroupsSupported" => no, c"B16@0:8";
             "supportsCounterSampling:" => supports_counter_sampling, c"B24@0:8Q16";
+            "supportsRasterizationRateMapWithLayerCount:" => supports_rasterization_rate_map,
+                c"B24@0:8Q16";
             "counterSets" => counter_sets, c"@16@0:8";
             "sampleTimestamps:gpuTimestamp:" => sample_timestamps, c"v32@0:8^Q16^Q24";
             "readWriteTextureSupport" => read_write_texture_tier, c"Q16@0:8";

@@ -376,6 +376,18 @@ pub(super) unsafe extern "C" fn supports_counter_sampling(
     false
 }
 
+pub(super) unsafe extern "C" fn supports_rasterization_rate_map(
+    _receiver: Id,
+    _sel: Sel,
+    _layer_count: u64,
+) -> bool {
+    false
+}
+
+pub(super) unsafe extern "C" fn supports_32bit_msaa(receiver: Id, _sel: Sel) -> bool {
+    gpu_of(receiver).is_some_and(|gpu| gpu.supports_32bit_msaa)
+}
+
 pub(super) unsafe extern "C" fn supports_sample_count(receiver: Id, _sel: Sel, count: u64) -> bool {
     let Some(gpu) = gpu_of(receiver) else {
         return false;
