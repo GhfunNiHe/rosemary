@@ -1837,6 +1837,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // validates anything, and copies each certificate's DER out to hand to
     // whichever TLS implementation it was built against.
     sig!("SecCertificateCopyData", P, P),
+    sig!("SecCertificateCopyValues", P, P, P, P),
     sig!("SecCertificateGetData", I32, P, P),
     sig!("SecKeychainItemCopyContent", I32, P, P, P, P, P),
     sig!("SecKeychainItemFreeContent", I32, P, P),
@@ -4358,6 +4359,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("NSColorSpaceFromDepth", P, I32),
     sig!("NSBestDepth", I32, P, I64, I64, BOOL, P),
     sig!("CGEventSourceKeyState", BOOL, I32, U16),
+    sig!("CGEventSourceButtonState", BOOL, I32, U32),
     sig!("UTTypeConformsTo", BOOL, P, P),
     sig!("UTTypeCopyDescription", P, P),
     // `CFDictionaryRef _CFCopySystemVersionDictionary(void)` - private CF, and

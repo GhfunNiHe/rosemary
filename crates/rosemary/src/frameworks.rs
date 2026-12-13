@@ -865,6 +865,16 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "CVImageBufferCGColorSpace",
     ),
     ("_kCVImageBufferCleanApertureKey", "CVCleanAperture"),
+    ("_kCVImageBufferCleanApertureWidthKey", "Width"),
+    ("_kCVImageBufferCleanApertureHeightKey", "Height"),
+    (
+        "_kCVImageBufferCleanApertureHorizontalOffsetKey",
+        "HorizontalOffset",
+    ),
+    (
+        "_kCVImageBufferCleanApertureVerticalOffsetKey",
+        "VerticalOffset",
+    ),
     ("_kCVImageBufferPixelAspectRatioKey", "CVPixelAspectRatio"),
     (
         "_kCVImageBufferPixelAspectRatioHorizontalSpacingKey",
@@ -924,6 +934,10 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
     (
         "_kCVPixelBufferPoolAllocationThresholdKey",
         "kCVPixelBufferPoolAllocationThresholdKey",
+    ),
+    (
+        "_kCVMetalTextureCacheMaximumTextureAgeKey",
+        "MaximumTextureAge",
     ),
 ];
 
