@@ -201,6 +201,17 @@ const STRINGS: &[(&str, &str)] = &[
     ("_AVFileTypeMPEG4", "public.mpeg-4"),
     ("_AVFileTypeQuickTimeMovie", "com.apple.quicktime-movie"),
     ("_AVVideoAverageBitRateKey", "AverageBitRate"),
+    ("_AVVideoCleanApertureHeightKey", "CleanApertureHeight"),
+    (
+        "_AVVideoCleanApertureHorizontalOffsetKey",
+        "CleanApertureHorizontalOffset",
+    ),
+    (
+        "_AVVideoCleanApertureVerticalOffsetKey",
+        "CleanApertureVerticalOffset",
+    ),
+    ("_AVVideoCleanApertureWidthKey", "CleanApertureWidth"),
+    ("_AVVideoCodecHEVC", "hvc1"),
     ("_AVVideoCodecTypeH264", "avc1"),
     ("_AVVideoExpectedSourceFrameRateKey", "ExpectedFrameRate"),
 ];
