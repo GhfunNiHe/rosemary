@@ -2079,7 +2079,11 @@ pub unsafe extern "C" fn CFDictionaryReplaceValue(
 }
 
 pub unsafe extern "C" fn CFDictionaryGetCount(dictionary: CFTypeRef) -> CFIndex {
-    unsafe { collections::dictionary(dictionary) }.map_or(0, |d| d.len() as CFIndex)
+    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+        return d.len() as CFIndex;
+    }
+    unsafe { collections::constant_dictionary(dictionary) }
+        .map_or(0, |(keys, _)| keys.len() as CFIndex)
 }
 
 pub type DictionaryApplierFunction = unsafe extern "C" fn(CFTypeRef, CFTypeRef, *mut c_void);
@@ -2094,9 +2098,11 @@ pub unsafe extern "C" fn CFDictionaryApplyFunction(
     };
     // Snapshot before invoking guest code, which may mutate the dictionary.
     // SAFETY: a dictionary or null.
-    let Some(entries) = (unsafe { collections::dictionary(dictionary) })
-        .map(|dictionary| dictionary.entries().to_vec())
-    else {
+    let entries = if let Some(dictionary) = unsafe { collections::dictionary(dictionary) } {
+        dictionary.entries().to_vec()
+    } else if let Some((keys, values)) = unsafe { collections::constant_dictionary(dictionary) } {
+        keys.iter().copied().zip(values.iter().copied()).collect()
+    } else {
         return;
     };
     for (key, value) in entries {
@@ -2106,10 +2112,10 @@ pub unsafe extern "C" fn CFDictionaryApplyFunction(
 }
 
 pub unsafe extern "C" fn CFDictionaryGetValue(dictionary: CFTypeRef, key: CFTypeRef) -> CFTypeRef {
-    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
-        return std::ptr::null();
-    };
-    d.get(key).unwrap_or(std::ptr::null())
+    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+        return d.get(key).unwrap_or(std::ptr::null());
+    }
+    unsafe { collections::constant_dictionary_get(dictionary, key) }.unwrap_or(std::ptr::null())
 }
 
 pub unsafe extern "C" fn CFDictionaryGetValueIfPresent(
@@ -2117,10 +2123,12 @@ pub unsafe extern "C" fn CFDictionaryGetValueIfPresent(
     key: CFTypeRef,
     value: *mut CFTypeRef,
 ) -> Boolean {
-    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
-        return 0;
+    let found = if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+        d.get(key)
+    } else {
+        unsafe { collections::constant_dictionary_get(dictionary, key) }
     };
-    let Some(found) = d.get(key) else {
+    let Some(found) = found else {
         return 0;
     };
     if !value.is_null() {
@@ -2131,7 +2139,10 @@ pub unsafe extern "C" fn CFDictionaryGetValueIfPresent(
 }
 
 pub unsafe extern "C" fn CFDictionaryContainsKey(dictionary: CFTypeRef, key: CFTypeRef) -> Boolean {
-    unsafe { collections::dictionary(dictionary) }.is_some_and(|d| d.get(key).is_some()) as Boolean
+    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+        return d.get(key).is_some() as Boolean;
+    }
+    unsafe { collections::constant_dictionary_get(dictionary, key) }.is_some() as Boolean
 }
 
 /// `CFDictionaryGetKeysAndValues`: both sides, in one pass, into the caller's
@@ -2141,10 +2152,14 @@ pub unsafe extern "C" fn CFDictionaryGetKeysAndValues(
     keys: *mut CFTypeRef,
     values: *mut CFTypeRef,
 ) {
-    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
+    let entries = if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+        d.entries().to_vec()
+    } else if let Some((ks, vs)) = unsafe { collections::constant_dictionary(dictionary) } {
+        ks.iter().copied().zip(vs.iter().copied()).collect()
+    } else {
         return;
     };
-    for (i, (key, value)) in d.entries().iter().enumerate() {
+    for (i, (key, value)) in entries.iter().enumerate() {
         // SAFETY: the caller says each non-null array has room for `GetCount`
         // entries, which is what this loop writes.
         unsafe {
@@ -4117,12 +4132,21 @@ pub unsafe extern "C" fn CFDictionaryCreateCopy(
     _allocator: CFAllocatorRef,
     dictionary: CFTypeRef,
 ) -> CFTypeRef {
-    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
-        return std::ptr::null();
-    };
-    // A snapshot: the callbacks can run guest code that changes the source.
-    let entries = d.entries().to_vec();
-    collections::new_dictionary(&entries, d.keys, d.values, false)
+    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+        // A snapshot: the callbacks can run guest code that changes the source.
+        let entries = d.entries().to_vec();
+        return collections::new_dictionary(&entries, d.keys, d.values, false);
+    }
+    if let Some((keys, values)) = unsafe { collections::constant_dictionary(dictionary) } {
+        let entries: Vec<_> = keys.iter().copied().zip(values.iter().copied()).collect();
+        return collections::new_dictionary(
+            &entries,
+            Policy::from_key_callbacks(),
+            Policy::from_type_callbacks(),
+            false,
+        );
+    }
+    std::ptr::null()
 }
 
 /// `CFMutableDictionaryRef CFDictionaryCreateMutableCopy(CFAllocatorRef,
@@ -4133,12 +4157,21 @@ pub unsafe extern "C" fn CFDictionaryCreateMutableCopy(
     _capacity: CFIndex,
     dictionary: CFTypeRef,
 ) -> CFTypeRef {
-    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
-        return std::ptr::null();
-    };
-    // A snapshot: the callbacks can run guest code that changes the source.
-    let entries = d.entries().to_vec();
-    collections::new_dictionary(&entries, d.keys, d.values, true)
+    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+        // A snapshot: the callbacks can run guest code that changes the source.
+        let entries = d.entries().to_vec();
+        return collections::new_dictionary(&entries, d.keys, d.values, true);
+    }
+    if let Some((keys, values)) = unsafe { collections::constant_dictionary(dictionary) } {
+        let entries: Vec<_> = keys.iter().copied().zip(values.iter().copied()).collect();
+        return collections::new_dictionary(
+            &entries,
+            Policy::from_key_callbacks(),
+            Policy::from_type_callbacks(),
+            true,
+        );
+    }
+    std::ptr::null()
 }
 
 /// `CFIndex CFDictionaryGetCountOfKey(CFDictionaryRef, const void *key)`
@@ -4148,10 +4181,7 @@ pub unsafe extern "C" fn CFDictionaryGetCountOfKey(
     dictionary: CFTypeRef,
     key: CFTypeRef,
 ) -> CFIndex {
-    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
-        return 0;
-    };
-    CFIndex::from(d.get(key).is_some())
+    CFIndex::from(unsafe { CFDictionaryContainsKey(dictionary, key) } != 0)
 }
 
 /// `UInt8 *CFDataGetMutableBytePtr(CFMutableDataRef)`

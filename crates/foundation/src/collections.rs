@@ -763,17 +763,17 @@ unsafe extern "C" fn array_description(receiver: Id, _sel: Sel) -> Id {
 /// `-[NSDictionary description]`, in Apple's braced layout.
 unsafe extern "C" fn dictionary_description(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a dictionary.
-    let Some(dictionary) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(entries) = (unsafe { pairs_of(receiver) }) else {
         return std::ptr::null_mut();
     };
     let mut out: Vec<u8> = b"{\n".to_vec();
-    for (key, value) in dictionary.entries() {
+    for (key, value) in entries {
         out.extend_from_slice(b"    ");
         // SAFETY: a key of a live dictionary.
-        out.extend_from_slice(&unsafe { describe(*key as Id) });
+        out.extend_from_slice(&unsafe { describe(key as Id) });
         out.extend_from_slice(b" = ");
         // SAFETY: a value of a live dictionary.
-        out.extend_from_slice(&unsafe { describe(*value as Id) });
+        out.extend_from_slice(&unsafe { describe(value as Id) });
         out.extend_from_slice(b";\n");
     }
     out.push(b'}');
@@ -1038,7 +1038,7 @@ pub(crate) fn write_bytes_to_file(
 /// answers `-objectForKey:` for any key not beginning with `@`. Without the
 /// override the inherited implementation looks for a getter or an ivar of that
 /// name, finds neither, and reports a class that in fact has the key.
-unsafe extern "C" fn dictionary_value_for_key(receiver: Id, sel: Sel, key: Id) -> Id {
+unsafe extern "C" fn dictionary_value_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
     // SAFETY: an `NSString`, or nil.
     let name = unsafe { crate::string::bytes(key) };
     if name.first() == Some(&b'@') {
@@ -1052,8 +1052,13 @@ unsafe extern "C" fn dictionary_value_for_key(receiver: Id, sel: Sel, key: Id) -
             String::from_utf8_lossy(&name)
         );
     }
-    // SAFETY: `-objectForKey:` is `id (id, SEL, id)`.
-    unsafe { object_for_key(receiver, sel, key) }
+    // SAFETY: `-objectForKey:` is `id (id, SEL, id)`, dispatched dynamically
+    // so subclasses such as `NSConstantDictionary` answer from their own storage.
+    unsafe {
+        let lookup: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            std::mem::transmute(objc::msg::entry());
+        lookup(receiver, objc::sel::get("objectForKey:"), key)
+    }
 }
 
 /// `-[NSArray valueForKey:]`, which maps the key over the elements.
@@ -1204,6 +1209,10 @@ unsafe extern "C" fn dictionary_enumerate(
     buffer: *mut Id,
     len: usize,
 ) -> usize {
+    // SAFETY: a constant dictionary's keys are already contiguous in image data.
+    if let Some((keys, _)) = unsafe { collections::constant_dictionary(receiver as CFTypeRef) } {
+        return unsafe { enumerate(state, keys) };
+    }
     // SAFETY: a dictionary.
     let Some(dictionary) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
         return 0;
@@ -1552,6 +1561,11 @@ pub unsafe fn pairs_of(dictionary: Id) -> Option<Vec<(CFTypeRef, CFTypeRef)>> {
     if let Some(own) = unsafe { collections::dictionary(dictionary as CFTypeRef) } {
         return Some(own.entries().to_vec());
     }
+    if let Some((keys, values)) =
+        unsafe { collections::constant_dictionary(dictionary as CFTypeRef) }
+    {
+        return Some(keys.iter().copied().zip(values.iter().copied()).collect());
+    }
     let class = objc::class::lookup(c"NSDictionary")?;
     // SAFETY: the caller's guarantee.
     if dictionary.is_null() || !unsafe { corefoundation::base::is_kind_of(dictionary as _, class) }
@@ -1714,15 +1728,22 @@ unsafe extern "C" fn dictionary_with_objects_for_keys(
 /// `-allKeysForObject:`: every key whose value is equal to the argument.
 unsafe extern "C" fn all_keys_for_object(receiver: Id, _sel: Sel, object: Id) -> Id {
     // SAFETY: a dictionary.
-    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
-        return std::ptr::null_mut();
-    };
-    let keys: Vec<CFTypeRef> = d
-        .entries()
-        .iter()
-        .filter(|(_, v)| d.values.equal(*v, object as CFTypeRef))
-        .map(|(k, _)| *k)
-        .collect();
+    let keys: Vec<CFTypeRef> =
+        if let Some(d) = unsafe { collections::dictionary(receiver as CFTypeRef) } {
+            d.entries()
+                .iter()
+                .filter(|(_, v)| d.values.equal(*v, object as CFTypeRef))
+                .map(|(k, _)| *k)
+                .collect()
+        } else if let Some(entries) = unsafe { pairs_of(receiver) } {
+            entries
+                .into_iter()
+                .filter(|(_, v)| unsafe { api::CFEqual(*v, object as CFTypeRef) != 0 })
+                .map(|(k, _)| k)
+                .collect()
+        } else {
+            return std::ptr::null_mut();
+        };
     // SAFETY: a fresh object holding live ones.
     unsafe {
         api::CFAutorelease(collections::new_array(
@@ -1741,19 +1762,25 @@ unsafe extern "C" fn objects_for_keys_not_found_marker(
     keys: Id,
     marker: Id,
 ) -> Id {
-    // SAFETY: a dictionary.
-    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
-        return std::ptr::null_mut();
-    };
     // SAFETY: an array if it is one of ours.
-    let Some(keys) = (unsafe { collections::array(keys as CFTypeRef) }) else {
+    let Some(keys) = (unsafe { elements_of(keys) }) else {
         objc::fail!("-[NSDictionary objectsForKeys:notFoundMarker:]: the keys are not an array");
     };
-    let values: Vec<CFTypeRef> = keys
-        .values
-        .iter()
-        .map(|key| d.get(*key).unwrap_or(marker as CFTypeRef))
-        .collect();
+    let values: Vec<CFTypeRef> =
+        if let Some(d) = unsafe { collections::dictionary(receiver as CFTypeRef) } {
+            keys.iter()
+                .map(|key| d.get(*key).unwrap_or(marker as CFTypeRef))
+                .collect()
+        } else if unsafe { collections::constant_dictionary(receiver as CFTypeRef) }.is_some() {
+            keys.iter()
+                .map(|key| {
+                    unsafe { collections::constant_dictionary_get(receiver as CFTypeRef, *key) }
+                        .unwrap_or(marker as CFTypeRef)
+                })
+                .collect()
+        } else {
+            return std::ptr::null_mut();
+        };
     // SAFETY: a fresh object holding live ones.
     unsafe {
         api::CFAutorelease(collections::new_array(
@@ -1766,17 +1793,53 @@ unsafe extern "C" fn objects_for_keys_not_found_marker(
 
 /// `-isEqualToDictionary:`: the same keys, each with an equal value.
 unsafe extern "C" fn is_equal_to_dictionary(receiver: Id, _sel: Sel, other: Id) -> bool {
+    if receiver == other {
+        return true;
+    }
+    if receiver.is_null() || other.is_null() {
+        return false;
+    }
     // SAFETY: dictionaries if they are ours.
-    let (Some(a), Some(b)) = (
+    if let (Some(a), Some(b)) = (
         unsafe { collections::dictionary(receiver as CFTypeRef) },
         unsafe { collections::dictionary(other as CFTypeRef) },
-    ) else {
+    ) {
+        return a.len() == b.len()
+            && a.entries()
+                .iter()
+                .all(|(k, v)| b.get(*k).is_some_and(|w| a.values.equal(*v, w)));
+    }
+    let (Some(a), Some(b)) = (unsafe { pairs_of(receiver) }, unsafe { pairs_of(other) }) else {
         return false;
     };
-    a.len() == b.len()
-        && a.entries()
-            .iter()
-            .all(|(k, v)| b.get(*k).is_some_and(|w| a.values.equal(*v, w)))
+    if a.len() != b.len() {
+        return false;
+    }
+    // SAFETY: `-objectForKey:` is `id (id, SEL, id)` on any `NSDictionary`.
+    let lookup: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    let sel = objc::sel::get("objectForKey:");
+    a.iter().all(|&(k, v)| {
+        let w = unsafe { lookup(other, sel, k as Id) } as CFTypeRef;
+        !w.is_null() && unsafe { api::CFEqual(v, w) != 0 }
+    })
+}
+
+unsafe extern "C" fn dictionary_is_equal(receiver: Id, sel: Sel, other: Id) -> bool {
+    if receiver == other {
+        return true;
+    }
+    let Some(class) = objc::class::lookup(c"NSDictionary") else {
+        return false;
+    };
+    if other.is_null() || !unsafe { corefoundation::base::is_kind_of(other as _, class) } {
+        return false;
+    }
+    unsafe { is_equal_to_dictionary(receiver, sel, other) }
+}
+
+unsafe extern "C" fn dictionary_hash(receiver: Id, sel: Sel) -> usize {
+    unsafe { dictionary_count(receiver, sel) }
 }
 
 /// `-keyEnumerator`: a snapshot, so the dictionary may change under it.
@@ -3164,6 +3227,8 @@ pub(crate) fn install() {
         "allKeysForObject:" => all_keys_for_object, c"@24@0:8@16";
         "objectsForKeys:notFoundMarker:" => objects_for_keys_not_found_marker, c"@32@0:8@16@24";
         "isEqualToDictionary:" => is_equal_to_dictionary, c"B24@0:8@16";
+        "isEqual:" => dictionary_is_equal, c"B24@0:8@16";
+        "hash" => dictionary_hash, c"Q16@0:8";
         "keyEnumerator" => key_enumerator, c"@16@0:8";
         "objectEnumerator" => dictionary_object_enumerator, c"@16@0:8";
         "countByEnumeratingWithState:objects:count:" => dictionary_enumerate, c"Q40@0:8^{?=Q^@^QQ5}16^@24Q32";

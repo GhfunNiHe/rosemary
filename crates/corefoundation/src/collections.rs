@@ -382,6 +382,65 @@ pub unsafe fn dictionary<'a>(object: CFTypeRef) -> Option<&'a mut DictionaryCont
     unsafe { contents(object, dictionary_class()) }
 }
 
+/// The compiler's constant dictionary layout, as `Foundation` registers
+/// `NSConstantDictionary`. Read here so `CFDictionary*` APIs see `@{ ... }`
+/// literals without copying.
+#[repr(C)]
+struct ConstantDictionary {
+    isa: *const Class,
+    _options: usize,
+    count: usize,
+    keys: *const CFTypeRef,
+    objects: *const CFTypeRef,
+}
+
+/// The `(keys, objects)` slices of a compiler-emitted `NSConstantDictionary`.
+///
+/// # Safety
+///
+/// `object` must be null or an object this runtime allocated or bound.
+pub unsafe fn constant_dictionary<'a>(
+    object: CFTypeRef,
+) -> Option<(&'a [CFTypeRef], &'a [CFTypeRef])> {
+    let class = unsafe { crate::base::class_of(object) }?;
+    let constant = objc::class::lookup(c"NSConstantDictionary")?;
+    if !class.chain().any(|c| std::ptr::eq(c, constant)) {
+        return None;
+    }
+    // SAFETY: an `NSConstantDictionary` has Clang's 5-word layout.
+    let dict = unsafe { &*(object as *const ConstantDictionary) };
+    let slice = |ptr: *const CFTypeRef, count: usize| -> &'a [CFTypeRef] {
+        if count == 0 || ptr.is_null() {
+            &[]
+        } else {
+            // SAFETY: Clang emits `count` object pointers in image data.
+            unsafe { std::slice::from_raw_parts(ptr, count) }
+        }
+    };
+    Some((
+        slice(dict.keys, dict.count),
+        slice(dict.objects, dict.count),
+    ))
+}
+
+/// Look up `key` in a compiler-emitted `NSConstantDictionary`.
+///
+/// # Safety
+///
+/// `object` and `key` must be null or objects this runtime allocated or bound.
+pub unsafe fn constant_dictionary_get(object: CFTypeRef, key: CFTypeRef) -> Option<CFTypeRef> {
+    if key.is_null() {
+        return None;
+    }
+    let (keys, objects) = unsafe { constant_dictionary(object) }?;
+    for (&candidate, &value) in keys.iter().zip(objects.iter()) {
+        if candidate == key || unsafe { crate::api::CFEqual(candidate, key) } != 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
 //
 
 /// `CFNumberType`, which says how to read the sixteen bytes a number carries.
