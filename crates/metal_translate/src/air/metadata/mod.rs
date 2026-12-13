@@ -458,6 +458,7 @@ impl Metadata {
                     binding: input_binding(tag, rest, &mut next_input)?,
                     name: varying_link_name(&items).or_else(|| argument_name(&items)),
                     signed: *tag == "air.vertex_input" && signed_integer_argument(&items),
+                    condition: None,
                 }),
             }
         }

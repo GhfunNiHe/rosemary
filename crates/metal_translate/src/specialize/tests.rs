@@ -321,3 +321,122 @@ fn an_initializer_which_does_more_than_compute_constants_is_rejected() {
     let error = specialize(&mut module, &FunctionConstantValues::new()).unwrap_err();
     assert!(error.to_string().contains("fragment discard"), "{error}");
 }
+
+#[test]
+fn msl_color_attribute_resolves_derived_function_constant() {
+    let source = r#"
+        constant uint rp_output_remap_mask [[ function_constant(1) ]];
+        constant const uint rp_output_remap_0 = (rp_output_remap_mask >> 0) & 0xF;
+        struct Out { float4 color [[ color(rp_output_remap_0) ]]; };
+        fragment Out frag() {
+            Out o;
+            o.color = float4(1.0);
+            return o;
+        }
+    "#;
+    let parsed = crate::msl::parse_msl(source).unwrap();
+    let reflected = crate::entry_function_constants(&parsed);
+    assert_eq!(reflected.len(), 1);
+    assert_eq!(reflected[0].len(), 1);
+    assert_eq!(reflected[0][0].index, 1);
+
+    let mut values = FunctionConstantValues::new();
+    values
+        .set_index(1, crate::MTL_DATA_TYPE_UINT, &3u32.to_le_bytes())
+        .unwrap();
+    let mut target = TargetProfile::vulkan_1_3();
+    target.shader_draw_parameters = true;
+    let translated = crate::translate_msl_specialized(
+        source,
+        &[],
+        &target,
+        &crate::PassPipeline::default(),
+        &values,
+    )
+    .unwrap();
+    assert_eq!(translated.entries.len(), 1);
+    assert!(!translated.entries[0].words.is_empty());
+}
+
+#[test]
+fn msl_conditional_builtin_parameter_compiles_with_function_constant() {
+    let source = r#"
+        constant bool has_base_vertex_instance [[ function_constant(4) ]];
+        struct Out { float4 pos [[ position ]]; };
+        vertex Out vert(
+            uint vid [[ vertex_id ]],
+            uint base [[ base_vertex, function_constant(has_base_vertex_instance) ]]
+        ) {
+            if (has_base_vertex_instance) {
+                vid = vid - base;
+            }
+            Out o;
+            o.pos = float4(float(vid), 0.0, 0.0, 1.0);
+            return o;
+        }
+    "#;
+    // Also verify reflection sees the condition even when unused in the body.
+    let attr_only = r#"
+        constant bool has_base_vertex_instance [[ function_constant(4) ]];
+        struct Out { float4 pos [[ position ]]; };
+        vertex Out vert(
+            uint vid [[ vertex_id ]],
+            uint base [[ base_vertex, function_constant(has_base_vertex_instance) ]]
+        ) {
+            Out o;
+            o.pos = float4(float(vid), 0.0, 0.0, 1.0);
+            return o;
+        }
+    "#;
+    let parsed = crate::msl::parse_msl(attr_only).unwrap();
+    let reflected = crate::entry_function_constants(&parsed);
+    assert_eq!(reflected.len(), 1);
+    assert_eq!(reflected[0].len(), 1);
+    assert_eq!(reflected[0][0].index, 4);
+
+    // Condition == false prunes BaseVertex, so a device without DrawParameters compiles cleanly.
+    let mut disabled = FunctionConstantValues::new();
+    disabled
+        .set_index(4, crate::MTL_DATA_TYPE_BOOL, &[0])
+        .unwrap();
+    let no_draw_params = TargetProfile::vulkan_1_3();
+    assert!(!no_draw_params.shader_draw_parameters);
+    let translated_disabled = crate::translate_msl_specialized(
+        source,
+        &[],
+        &no_draw_params,
+        &crate::PassPipeline::default(),
+        &disabled,
+    )
+    .unwrap();
+    assert_eq!(translated_disabled.entries.len(), 1);
+    assert!(!translated_disabled.entries[0].words.is_empty());
+
+    // Condition == true requires DrawParameters: rejected without it, accepted with it.
+    let mut enabled = FunctionConstantValues::new();
+    enabled
+        .set_index(4, crate::MTL_DATA_TYPE_BOOL, &[1])
+        .unwrap();
+    assert!(
+        crate::translate_msl_specialized(
+            source,
+            &[],
+            &no_draw_params,
+            &crate::PassPipeline::default(),
+            &enabled,
+        )
+        .is_err()
+    );
+    let mut with_draw_params = TargetProfile::vulkan_1_3();
+    with_draw_params.shader_draw_parameters = true;
+    let translated_enabled = crate::translate_msl_specialized(
+        source,
+        &[],
+        &with_draw_params,
+        &crate::PassPipeline::default(),
+        &enabled,
+    )
+    .unwrap();
+    assert_eq!(translated_enabled.entries.len(), 1);
+    assert!(!translated_enabled.entries[0].words.is_empty());
+}

@@ -159,11 +159,27 @@ pub fn entry_function_constants(module: &ir::Module) -> Vec<Vec<FunctionConstant
         .entries
         .iter()
         .map(|entry| {
+            let binding_globals = entry
+                .outputs
+                .iter()
+                .map(|output| &output.binding)
+                .chain(entry.inputs.iter().map(|input| &input.binding))
+                .filter_map(|binding| match binding {
+                    ir::StageBinding::RenderTargetGlobal { global } => Some(*global as usize),
+                    _ => None,
+                })
+                .chain(
+                    entry
+                        .inputs
+                        .iter()
+                        .filter_map(|input| input.condition.map(|cond| cond.global as usize)),
+                );
             let used: BTreeSet<_> = module
                 .functions
                 .get(entry.function)
                 .into_iter()
                 .flat_map(function_globals)
+                .chain(binding_globals)
                 .flat_map(|index| dependencies[index].iter().copied())
                 .collect();
             module

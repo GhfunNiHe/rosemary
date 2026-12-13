@@ -179,6 +179,12 @@ impl Emitter {
         function: &Function,
     ) -> Result<(), TranslateError> {
         for input in &entry.inputs {
+            if let Some(cond) = input.condition {
+                return Err(TranslateError::one(Diagnostic::new(
+                    Phase::Specialization,
+                    format!("unresolved stage input condition global {}", cond.global),
+                )));
+            }
             let parameter = function
                 .parameters
                 .get(input.argument as usize)
@@ -268,6 +274,12 @@ impl Emitter {
                     Decoration::Location,
                     [SpirvOperand::LiteralBit32(index)],
                 );
+            }
+            StageBinding::RenderTargetGlobal { global } => {
+                return Err(TranslateError::one(Diagnostic::new(
+                    Phase::Specialization,
+                    format!("unresolved render target index global {global}"),
+                )));
             }
             StageBinding::Builtin(builtin) => {
                 let builtin = self.spirv_builtin(builtin, stage)?;

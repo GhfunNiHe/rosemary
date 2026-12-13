@@ -2895,6 +2895,7 @@ fn a_signed_vertex_attribute_is_declared_signed() {
                 },
                 name: Some("ids".to_string()),
                 signed: true,
+                condition: None,
             }],
             outputs: Vec::new(),
         }],

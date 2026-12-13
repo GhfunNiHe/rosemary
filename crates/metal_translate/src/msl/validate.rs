@@ -13,8 +13,36 @@ fn undefined(value: &Operand) -> bool {
     }
 }
 
-fn undefined_globals(module: &Module, function: &Function) -> Vec<usize> {
+fn undefined_globals(
+    module: &Module,
+    entry: &crate::ir::EntryPoint,
+    function: &Function,
+) -> Vec<usize> {
     let mut missing = BTreeSet::new();
+    let mut check_global = |global: u32| {
+        let global = global as usize;
+        if let Some(var) = module.globals.get(global)
+            && var.space == crate::ir::AddressSpace::Constant
+            && var.initializer.as_ref().is_none_or(undefined)
+        {
+            missing.insert(global);
+        }
+    };
+    for binding in entry
+        .outputs
+        .iter()
+        .map(|output| &output.binding)
+        .chain(entry.inputs.iter().map(|input| &input.binding))
+    {
+        if let crate::ir::StageBinding::RenderTargetGlobal { global } = *binding {
+            check_global(global);
+        }
+    }
+    for input in &entry.inputs {
+        if let Some(cond) = input.condition {
+            check_global(cond.global);
+        }
+    }
     for block in &function.blocks {
         let operands = block
             .instructions
@@ -98,7 +126,7 @@ pub(crate) fn reject_undefined_entries(
         let Some(function) = module.functions.get(entry.function) else {
             continue;
         };
-        let missing = undefined_globals(module, function);
+        let missing = undefined_globals(module, entry, function);
         if let Some(index) = missing
             .iter()
             .copied()
