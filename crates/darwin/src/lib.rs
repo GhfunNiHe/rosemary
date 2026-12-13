@@ -56,7 +56,10 @@ pub mod errno;
 pub mod exe;
 pub mod exit;
 pub mod fcntl;
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod fenv;
 pub mod filesec;
 pub mod fmtcheck;
@@ -443,7 +446,7 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     syslog::MODULE,
     #[cfg(not(target_os = "macos"))]
     asl::MODULE,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fenv::MODULE,
     acl::MODULE,
     filesec::MODULE,

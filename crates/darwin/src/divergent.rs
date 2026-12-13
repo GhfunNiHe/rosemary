@@ -127,7 +127,7 @@ pub const NAMES: &[(&str, &str)] = &[
     // `RLIMIT_*` are not the same numbers, and `RLIM_INFINITY` is a different
     // sentinel. `crate::rlimit` answers both; the entries are what stop the
     // host's own being bound instead.
-    // `crate::fenv` answers these on x86-64.
+    // `crate::fenv` answers these on x86-64 and aarch64.
     ("fegetenv", FENV),
     ("fesetenv", FENV),
     ("feholdexcept", FENV),
