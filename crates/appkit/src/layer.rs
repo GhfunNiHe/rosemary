@@ -716,10 +716,15 @@ pub(crate) fn install() {
         // Presentation here never joins a Core Animation transaction, and
         // every drawable is presented in the colour space it was drawn in.
         "setPresentsWithTransaction:" => ignore_flag, c"v20@0:8c16";
+        "presentsWithTransaction" => return_no, c"c16@0:8";
         "setColorspace:" => ignore_object, c"v24@0:8^{CGColorSpace=}16";
-        // FIXME (ACCURACY): presentation is SDR only. SDL sets this on every
-        // swapchain, and to YES only for an HDR composition it asked for.
+        "colorspace" => return_nil, c"^{CGColorSpace=}16@0:8";
+        // FIXME (ACCURACY): presentation is SDR only. SDL and Unity set these
+        // on every swapchain (typically NO / nil for SDR).
         "setWantsExtendedDynamicRangeContent:" => ignore_flag, c"v20@0:8c16";
+        "wantsExtendedDynamicRangeContent" => return_no, c"c16@0:8";
+        "setEDRMetadata:" => ignore_object, c"v24@0:8@16";
+        "EDRMetadata" => return_nil, c"@16@0:8";
     });
 }
 
@@ -728,6 +733,14 @@ unsafe extern "C" fn ignore_object(_receiver: Id, _sel: Sel, _value: Id) {}
 unsafe extern "C" fn ignore_flag(_receiver: Id, _sel: Sel, _value: u8) {}
 
 unsafe extern "C" fn ignore_integer(_receiver: Id, _sel: Sel, _value: u32) {}
+
+unsafe extern "C" fn return_no(_receiver: Id, _sel: Sel) -> u8 {
+    0
+}
+
+unsafe extern "C" fn return_nil(_receiver: Id, _sel: Sel) -> Id {
+    std::ptr::null_mut()
+}
 
 #[cfg(test)]
 mod tests {

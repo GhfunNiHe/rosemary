@@ -660,6 +660,14 @@ unsafe extern "C" fn event_with_cg_event(_class: Id, _sel: Sel, cg: *const c_voi
     })
 }
 
+unsafe extern "C" fn zero_point(_receiver: Id, _sel: Sel) -> NSPoint {
+    NSPoint { x: 0.0, y: 0.0 }
+}
+
+unsafe extern "C" fn zero_float(_receiver: Id, _sel: Sel) -> f32 {
+    0.0
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSEvent").expect("declared before its methods");
     crate::define::class_methods!(class, {
@@ -708,6 +716,12 @@ pub(crate) fn install() {
         // Pairs a tablet event with its proximity event; no tablet events are
         // delivered here, so every event is from no tablet device.
         "deviceID" => zero, c"Q16@0:8";
+        "tilt" => zero_point, c"{CGPoint=dd}16@0:8";
+        "rotation" => zero_float, c"f16@0:8";
+        "tangentialPressure" => zero_float, c"f16@0:8";
+        "isEnteringProximity" => no, c"c16@0:8";
+        "buttonMask" => zero, c"Q16@0:8";
+        "pointingDeviceType" => zero, c"Q16@0:8";
         // `NSEventSubtype`, which for a mouse or key event is zero.
         "subtype" => subtype, c"s16@0:8";
         "data1" => data1, c"q16@0:8";

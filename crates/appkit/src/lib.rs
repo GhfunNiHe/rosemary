@@ -258,6 +258,7 @@ exports::exports! {
         "CGSetLocalEventsSuppressionInterval" => screen::CGSetLocalEventsSuppressionInterval,
         "CGAssociateMouseAndMouseCursorPosition" => screen::CGAssociateMouseAndMouseCursorPosition,
         "CGEventSourceKeyState" => screen::CGEventSourceKeyState,
+        "CGEventSourceButtonState" => screen::CGEventSourceButtonState,
         "CGEventSourceCreate" => cgevent::source::CGEventSourceCreate,
         "CGEventSourceSetLocalEventsSuppressionInterval" => cgevent::source::CGEventSourceSetLocalEventsSuppressionInterval,
         "CGEventCreate" => cgevent::CGEventCreate,
@@ -659,6 +660,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_kUTTagClassFilenameExtension", "public.filename-extension"),
     // CoreGraphics names, passed back in as colour space names and as an
     // options key that is free to be ignored.
+    ("_kCGColorSpaceExtendedSRGB", "kCGColorSpaceExtendedSRGB"),
     (
         "_kCGColorSpaceExtendedLinearSRGB",
         "kCGColorSpaceExtendedLinearSRGB",

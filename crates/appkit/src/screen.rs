@@ -2501,3 +2501,14 @@ pub fn apply_mouse_association() {
 pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, _key: u16) -> u8 {
     0
 }
+
+/// `bool CGEventSourceButtonState(CGEventSourceStateID, CGMouseButton)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventSourceButtonState(_source: i32, button: u32) -> u8 {
+    if button >= 64 {
+        return 0;
+    }
+    let mask = sdl3::video::global_mouse_state()
+        .map_or(0, |(_, _, buttons)| crate::button::pressed_mask(buttons));
+    u8::from((mask >> button) & 1 != 0)
+}
