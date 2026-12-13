@@ -1192,8 +1192,183 @@ mod state {
     }
 }
 
+/// Darwin's arm64 thread-state flavours, from `<mach/arm/thread_status.h>`.
+#[cfg(target_arch = "aarch64")]
+mod state {
+    use starnix::signal::{Fpsimd, Machine};
+
+    const ARM_UNIFIED_THREAD_STATE: i32 = 1;
+    const ARM_THREAD_STATE64: i32 = 6;
+    const ARM_NEON_STATE64: i32 = 17;
+
+    /// `arm_thread_state64_t`: `x[29]`, `fp`, `lr`, `sp`, `pc`, `cpsr`, `pad`.
+    const THREAD_WORDS: usize = 68;
+    /// `arm_neon_state64_t`: `v[32]` (16-byte aligned), `fpsr`, `fpcr`, and 8 bytes trailing pad.
+    const NEON_WORDS: usize = 132;
+
+    fn words_of(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn bytes_of(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn thread(machine: &Machine) -> Vec<u32> {
+        let mut bytes = Vec::with_capacity(THREAD_WORDS * 4);
+        for reg in machine.x {
+            bytes.extend_from_slice(&reg.to_le_bytes());
+        }
+        bytes.extend_from_slice(&machine.sp.to_le_bytes());
+        bytes.extend_from_slice(&machine.pc.to_le_bytes());
+        bytes.extend_from_slice(&(machine.pstate as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        words_of(&bytes)
+    }
+
+    fn neon(machine: &Machine) -> Vec<u32> {
+        let mut bytes = Vec::with_capacity(NEON_WORDS * 4);
+        let fp = machine.fpsimd.unwrap_or(Fpsimd {
+            v: [0; 32],
+            fpsr: 0,
+            fpcr: 0,
+        });
+        for reg in fp.v {
+            bytes.extend_from_slice(&reg.to_le_bytes());
+        }
+        bytes.extend_from_slice(&fp.fpsr.to_le_bytes());
+        bytes.extend_from_slice(&fp.fpcr.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        words_of(&bytes)
+    }
+
+    /// The flavour's words, header included for `ARM_UNIFIED_THREAD_STATE`.
+    pub fn get(machine: &Machine, flavor: i32) -> Option<Vec<u32>> {
+        Some(match flavor {
+            ARM_THREAD_STATE64 => thread(machine),
+            ARM_NEON_STATE64 => neon(machine),
+            ARM_UNIFIED_THREAD_STATE => {
+                let mut words = vec![ARM_THREAD_STATE64 as u32, THREAD_WORDS as u32];
+                words.extend(thread(machine));
+                words
+            }
+            _ => return None,
+        })
+    }
+
+    /// Write a flavour's words into `machine`.
+    pub fn set(machine: &mut Machine, flavor: i32, words: &[u32]) -> bool {
+        match flavor {
+            ARM_THREAD_STATE64 if words.len() >= THREAD_WORDS => {
+                let bytes = bytes_of(&words[..THREAD_WORDS]);
+                let reg =
+                    |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+                for (i, slot) in machine.x.iter_mut().enumerate() {
+                    *slot = reg(i);
+                }
+                machine.sp = reg(31);
+                machine.pc = reg(32);
+                machine.pstate = u64::from(words[66]);
+                true
+            }
+            ARM_NEON_STATE64 if words.len() >= NEON_WORDS => {
+                let bytes = bytes_of(&words[..NEON_WORDS]);
+                let mut v = [0u128; 32];
+                for (i, slot) in v.iter_mut().enumerate() {
+                    *slot = u128::from_le_bytes(bytes[i * 16..i * 16 + 16].try_into().unwrap());
+                }
+                machine.fpsimd = Some(Fpsimd {
+                    v,
+                    fpsr: words[128],
+                    fpcr: words[129],
+                });
+                true
+            }
+            ARM_UNIFIED_THREAD_STATE if words.len() >= 2 => {
+                let (inner, count) = (words[0] as i32, words[1] as usize);
+                inner == ARM_THREAD_STATE64
+                    && words.len() >= 2 + count
+                    && set(machine, inner, &words[2..2 + count])
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn machine() -> Machine {
+            Machine {
+                x: std::array::from_fn(|i| 0x100 + i as u64),
+                sp: 0x7fff_0000,
+                pc: 0xdead_beef,
+                pstate: 0x6000_0000,
+                fault_address: 0,
+                esr: 0,
+                fpsimd: Some(Fpsimd {
+                    v: std::array::from_fn(|i| 0x1000 + i as u128),
+                    fpsr: 0x12,
+                    fpcr: 0x34,
+                }),
+            }
+        }
+
+        #[test]
+        fn thread_state_is_in_darwins_arm64_order() {
+            let words = get(&machine(), ARM_THREAD_STATE64).unwrap();
+            assert_eq!(words.len(), THREAD_WORDS);
+            let reg = |i: usize| u64::from(words[i * 2]) | (u64::from(words[i * 2 + 1]) << 32);
+            assert_eq!(reg(0), 0x100);
+            assert_eq!(reg(29), 0x100 + 29);
+            assert_eq!(reg(30), 0x100 + 30);
+            assert_eq!(reg(31), 0x7fff_0000);
+            assert_eq!(reg(32), 0xdead_beef);
+            assert_eq!(words[66], 0x6000_0000);
+            assert_eq!(words[67], 0);
+        }
+
+        #[test]
+        fn a_state_written_back_reads_the_same() {
+            let mut target = machine();
+            let mut words = get(&target, ARM_UNIFIED_THREAD_STATE).unwrap();
+            assert_eq!(words.len(), 70);
+            // sp low word, after the two header words.
+            words[2 + 62] = 0x1234;
+            words[2 + 63] = 0;
+            assert!(set(&mut target, ARM_UNIFIED_THREAD_STATE, &words));
+            assert_eq!(target.sp, 0x1234);
+            assert_eq!(get(&target, ARM_UNIFIED_THREAD_STATE).unwrap(), words);
+        }
+
+        #[test]
+        fn neon_state_round_trips() {
+            let mut target = machine();
+            let mut words = get(&target, ARM_NEON_STATE64).unwrap();
+            assert_eq!(words.len(), NEON_WORDS);
+            assert_eq!(words[128], 0x12);
+            assert_eq!(words[129], 0x34);
+            assert_eq!(words[130], 0);
+            assert_eq!(words[131], 0);
+            words[128] = 0x56;
+            assert!(set(&mut target, ARM_NEON_STATE64, &words));
+            assert_eq!(target.fpsimd.unwrap().fpsr, 0x56);
+        }
+
+        #[test]
+        fn a_short_buffer_or_unknown_flavor_is_refused() {
+            let mut target = machine();
+            assert!(!set(&mut target, ARM_THREAD_STATE64, &[0; 10]));
+            assert!(get(&target, 99).is_none());
+        }
+    }
+}
+
 /// Other architectures' flavours are not translated yet.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod state {
     use starnix::signal::Machine;
 
@@ -1206,7 +1381,11 @@ mod state {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
@@ -1286,15 +1465,20 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(COUNTER.load(Ordering::Relaxed), before, "still running");
 
-        let mut words = [0u32; 42];
+        #[cfg(target_arch = "x86_64")]
+        let (flavor, expected_words, sp_word) = (4, 42usize, 14usize);
+        #[cfg(target_arch = "aarch64")]
+        let (flavor, expected_words, sp_word) = (6, 68usize, 62usize);
+
+        let mut words = vec![0u32; expected_words];
         let mut count = words.len() as u32;
-        let rc = unsafe { thread_get_state(name, 4, words.as_mut_ptr(), &mut count) };
+        let rc = unsafe { thread_get_state(name, flavor, words.as_mut_ptr(), &mut count) };
         assert_eq!(rc, KERN_SUCCESS);
-        assert_eq!(count, 42);
-        let rsp = u64::from(words[14]) | (u64::from(words[15]) << 32);
+        assert_eq!(count, expected_words as u32);
+        let sp = u64::from(words[sp_word]) | (u64::from(words[sp_word + 1]) << 32);
         assert!(
-            rsp < stack && stack - rsp < 1 << 20,
-            "rsp {rsp:#x} vs {stack:#x}"
+            sp < stack && stack - sp < 1 << 20,
+            "sp {sp:#x} vs {stack:#x}"
         );
 
         // Nested: two suspends need two resumes.
@@ -1327,9 +1511,13 @@ mod tests {
         });
         let tid = rx.recv().unwrap();
         let name = space::insert_thread(crate::process::host_self(), tid);
-        let mut words = [0u32; 42];
+        #[cfg(target_arch = "x86_64")]
+        let (flavor, expected_words) = (4, 42usize);
+        #[cfg(target_arch = "aarch64")]
+        let (flavor, expected_words) = (6, 68usize);
+        let mut words = vec![0u32; expected_words];
         let mut count = words.len() as u32;
-        let rc = unsafe { thread_get_state(name, 4, words.as_mut_ptr(), &mut count) };
+        let rc = unsafe { thread_get_state(name, flavor, words.as_mut_ptr(), &mut count) };
         assert_eq!(rc, KERN_SUCCESS);
         assert!(!suspended(name));
         STOP.store(true, Ordering::Relaxed);
@@ -1340,9 +1528,13 @@ mod tests {
     #[test]
     fn the_calling_thread_has_no_state_to_read() {
         let name = space::insert_thread(crate::process::host_self(), crate::pthread::id() as i32);
-        let mut words = [0u32; 42];
+        #[cfg(target_arch = "x86_64")]
+        let (flavor, expected_words) = (4, 42usize);
+        #[cfg(target_arch = "aarch64")]
+        let (flavor, expected_words) = (6, 68usize);
+        let mut words = vec![0u32; expected_words];
         let mut count = words.len() as u32;
-        let rc = unsafe { thread_get_state(name, 4, words.as_mut_ptr(), &mut count) };
+        let rc = unsafe { thread_get_state(name, flavor, words.as_mut_ptr(), &mut count) };
         assert_eq!(rc, KERN_FAILURE);
     }
 }
