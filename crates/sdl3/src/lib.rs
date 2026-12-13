@@ -403,6 +403,8 @@ struct Api {
     SDL_GetAudioRecordingDevices: Option<unsafe extern "C" fn(*mut c_int) -> *mut u32>,
     SDL_CreateAudioStream:
         Option<unsafe extern "C" fn(*const AudioSpec, *const AudioSpec) -> AudioStream>,
+    SDL_GetAudioStreamFormat:
+        Option<unsafe extern "C" fn(AudioStream, *mut AudioSpec, *mut AudioSpec) -> bool>,
     SDL_SetAudioStreamFormat:
         Option<unsafe extern "C" fn(AudioStream, *const AudioSpec, *const AudioSpec) -> bool>,
     SDL_GetAudioStreamData: Option<unsafe extern "C" fn(AudioStream, *mut c_void, c_int) -> c_int>,
@@ -638,6 +640,7 @@ fn api() -> Option<&'static Api> {
             SDL_GetAudioDeviceName,
             SDL_GetAudioRecordingDevices,
             SDL_CreateAudioStream,
+            SDL_GetAudioStreamFormat,
             SDL_SetAudioStreamFormat,
             SDL_GetAudioStreamData,
             SDL_GetAudioStreamAvailable,
@@ -6390,15 +6393,43 @@ pub mod audio {
         (!stream.is_null()).then_some(stream)
     }
 
+    /// Query a stream's current `(input, output)` formats.
+    ///
     /// # Safety
     ///
     /// As [`put`].
-    pub unsafe fn set_format(stream: AudioStream, from: AudioSpec, to: AudioSpec) -> bool {
+    pub unsafe fn get_format(stream: AudioStream) -> Option<(AudioSpec, AudioSpec)> {
+        let f = api().and_then(|a| a.SDL_GetAudioStreamFormat)?;
+        let mut from = AudioSpec {
+            format: 0,
+            channels: 0,
+            freq: 0,
+        };
+        let mut to = from;
+        // SAFETY: the caller's obligation, and two writable specs.
+        unsafe { f(stream, &mut from, &mut to) }.then_some((from, to))
+    }
+
+    /// Update either or both ends of `stream`. Passing `None` leaves that side
+    /// unchanged, which is required for the device-bound end of a playback or
+    /// recording stream.
+    ///
+    /// # Safety
+    ///
+    /// As [`put`].
+    pub unsafe fn set_format(
+        stream: AudioStream,
+        from: Option<AudioSpec>,
+        to: Option<AudioSpec>,
+    ) -> bool {
         let Some(f) = api().and_then(|a| a.SDL_SetAudioStreamFormat) else {
             return false;
         };
-        // SAFETY: the caller's obligation, and two live specs.
-        unsafe { f(stream, &from, &to) }
+        let from_ptr = from.as_ref().map_or(std::ptr::null(), |s| s as *const _);
+        let to_ptr = to.as_ref().map_or(std::ptr::null(), |s| s as *const _);
+        // SAFETY: the caller's obligation; each pointer is null or borrows a
+        // live spec for the duration of the call.
+        unsafe { f(stream, from_ptr, to_ptr) }
     }
 
     /// Take converted bytes out, up to `out.len()`. The count is what was
@@ -6543,4 +6574,40 @@ fn failed_backend_surface_creation_preserves_vulkan_window_graphics_state() {
         "CPU SDL window-surface fallback is illegal after Vulkan conversion"
     );
     video::destroy_window(window);
+}
+
+#[cfg(test)]
+#[test]
+fn audio_stream_set_format_updates_one_side_only() {
+    let initial_in = AudioSpec {
+        format: audio::format::F32,
+        channels: 2,
+        freq: 44_100,
+    };
+    let initial_out = AudioSpec {
+        format: audio::format::F32,
+        channels: 2,
+        freq: 44_100,
+    };
+    let Some(stream) = audio::create_converter(initial_in, initial_out) else {
+        return;
+    };
+    let updated_in = AudioSpec {
+        format: audio::format::F32,
+        channels: 6,
+        freq: 48_000,
+    };
+    let updated_out = AudioSpec {
+        format: audio::format::S16,
+        channels: 1,
+        freq: 48_000,
+    };
+    // SAFETY: `stream` was just created above and is destroyed below.
+    unsafe {
+        assert!(audio::set_format(stream, Some(updated_in), None));
+        assert_eq!(audio::get_format(stream), Some((updated_in, initial_out)));
+        assert!(audio::set_format(stream, None, Some(updated_out)));
+        assert_eq!(audio::get_format(stream), Some((updated_in, updated_out)));
+        audio::destroy(stream);
+    }
 }

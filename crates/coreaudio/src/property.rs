@@ -293,11 +293,20 @@ unsafe fn set(
                 let format = unsafe { *(data as *const Format) };
                 return match scope {
                     scope::OUTPUT => {
-                        if crate::stream::sdl_spec(&format).is_none() {
+                        let Some(spec) = crate::stream::sdl_spec(&format) else {
                             return FORMAT_NOT_SUPPORTED;
-                        }
+                        };
                         if !unit.capture.is_null() {
-                            return CANNOT_DO_IN_CURRENT_CONTEXT;
+                            if unit.running {
+                                return CANNOT_DO_IN_CURRENT_CONTEXT;
+                            }
+                            // SAFETY: `unit.capture` was opened by `capture::open`,
+                            // and the unit is stopped so no capture callback runs.
+                            if !unsafe { sdl3::audio::set_format(unit.capture, None, Some(spec)) } {
+                                return FORMAT_NOT_SUPPORTED;
+                            }
+                            // SAFETY: as above.
+                            unsafe { sdl3::audio::clear(unit.capture) };
                         }
                         unit.capture_format = Some(format);
                         SUCCESS
@@ -342,15 +351,37 @@ unsafe fn set(
                 return INVALID_PROPERTY_VALUE;
             }
             let format = unsafe { *(data as *const Format) };
-            if crate::stream::sdl_spec(&format).is_none() {
+            let Some(spec) = crate::stream::sdl_spec(&format) else {
                 return FORMAT_NOT_SUPPORTED;
-            }
-            // A format set after the device is open would have the guest's
-            // callback filling one format while SDL converted another.
+            };
             if !unit.stream.is_null() {
-                return CANNOT_DO_IN_CURRENT_CONTEXT;
+                // Reconfiguring a running unit would race the render thread;
+                // once initialized and stopped (including before the first
+                // start), AUHAL/DefaultOutput updates its internal converter.
+                if unit.running {
+                    return CANNOT_DO_IN_CURRENT_CONTEXT;
+                }
+                // SAFETY: `unit.stream` was opened by `stream::open`, and the
+                // unit lock serializes against the callback while stopped.
+                if !unsafe { sdl3::audio::set_format(unit.stream, Some(spec), None) } {
+                    return FORMAT_NOT_SUPPORTED;
+                }
+                // SAFETY: as above.
+                unsafe { sdl3::audio::clear(unit.stream) };
             }
             unit.format = format;
+            crate::trace::say(
+                format_args!(
+                    "stream format (scope {scope}, element {element}): \
+                     {} Hz, {} channels, {} bits, flags {:#x}, {} bytes/frame",
+                    format.sample_rate,
+                    format.channels_per_frame,
+                    format.bits_per_channel,
+                    format.format_flags,
+                    format.bytes_per_frame,
+                ),
+                SUCCESS,
+            );
             SUCCESS
         }
         id if carries_a_callback(id) => {
@@ -833,6 +864,73 @@ mod tests {
         let callback = unit.lock().unwrap().callback.expect("installed");
         assert_eq!(callback.ref_con, 0x1234 as *mut c_void);
         // SAFETY: a unit this test made.
+        unsafe { crate::AudioComponentInstanceDispose(handle) };
+    }
+
+    /// Output units allow setting `kAudioUnitProperty_StreamFormat` after
+    /// `AudioUnitInitialize` while stopped (before start or after stop),
+    /// updating the SDL stream's input spec without disturbing its output end,
+    /// and refuse changes while running.
+    #[test]
+    fn the_stream_format_updates_while_initialized_and_stopped() {
+        let handle = unit();
+        let initial_spec = crate::stream::sdl_spec(&Format::default()).expect("default spec");
+        let device_spec = sdl3::AudioSpec {
+            format: sdl3::audio::format::F32,
+            channels: 2,
+            freq: 44_100,
+        };
+        let Some(stream) = sdl3::audio::create_converter(initial_spec, device_spec) else {
+            unsafe { crate::AudioComponentInstanceDispose(handle) };
+            return;
+        };
+        let state = crate::unit_for(handle).expect("a unit");
+        state.lock().unwrap().stream = stream;
+
+        let surround_48k = Format {
+            sample_rate: 48_000.0,
+            channels_per_frame: 6,
+            ..Format::default()
+        };
+        let set_fmt = |format: &Format| unsafe {
+            AudioUnitSetProperty(
+                handle,
+                STREAM_FORMAT,
+                scope::INPUT,
+                0,
+                (format as *const Format).cast(),
+                size_of::<Format>() as u32,
+            )
+        };
+
+        assert_eq!(set_fmt(&surround_48k), SUCCESS);
+        let expected_in = crate::stream::sdl_spec(&surround_48k).expect("48k 6ch spec");
+        // SAFETY: `stream` is still owned by the unit.
+        assert_eq!(
+            unsafe { sdl3::audio::get_format(stream) },
+            Some((expected_in, device_spec))
+        );
+
+        // Changing format while running is rejected and preserves the stream spec.
+        state.lock().unwrap().running = true;
+        let stereo_44k = Format::default();
+        assert_eq!(set_fmt(&stereo_44k), CANNOT_DO_IN_CURRENT_CONTEXT);
+        assert_eq!(state.lock().unwrap().format, surround_48k);
+        assert_eq!(
+            unsafe { sdl3::audio::get_format(stream) },
+            Some((expected_in, device_spec))
+        );
+
+        // Once stopped again, reconfiguring succeeds.
+        state.lock().unwrap().running = false;
+        assert_eq!(set_fmt(&stereo_44k), SUCCESS);
+        assert_eq!(state.lock().unwrap().format, stereo_44k);
+        assert_eq!(
+            unsafe { sdl3::audio::get_format(stream) },
+            Some((initial_spec, device_spec))
+        );
+
+        // SAFETY: a unit this test made; disposes the attached SDL stream.
         unsafe { crate::AudioComponentInstanceDispose(handle) };
     }
 }
