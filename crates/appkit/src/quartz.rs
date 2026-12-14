@@ -762,7 +762,7 @@ pub(crate) fn fill(context: CFTypeRef, path: &Elements, rule: sk::FillRule, stro
 }
 
 /// The stroke a graphics state's line style describes.
-fn stroke_style(line: &Line) -> sk::Stroke {
+pub(crate) fn stroke_style(line: &Line) -> sk::Stroke {
     let dash = line.dash.as_ref().and_then(|(lengths, phase)| {
         let mut lengths: Vec<f32> = lengths.iter().map(|l| *l as f32).collect();
         if lengths.len() % 2 == 1 {

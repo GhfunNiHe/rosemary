@@ -57,6 +57,8 @@ impl CGAffineTransform {
 struct Color {
     isa: *const c_void,
     components: [f64; 4],
+    /// A pattern the colour paints with, retained, or null for a solid one.
+    pattern: CFTypeRef,
 }
 
 pub fn install() {
@@ -67,7 +69,12 @@ pub fn install() {
         context_dealloc as *const c_void,
         c"v16@0:8",
     );
-    corefoundation::base::register(c"__CGColor", None, size_of::<Color>(), true);
+    let color = corefoundation::base::register(c"__CGColor", None, size_of::<Color>(), true);
+    color.replace_method(
+        objc::sel::get("dealloc"),
+        color_dealloc as *const c_void,
+        c"v16@0:8",
+    );
     crate::cgpath::install();
     crate::cgpaint::install();
 }
@@ -80,6 +87,18 @@ unsafe extern "C" fn context_dealloc(receiver: objc::object::Id, _sel: objc::sel
             drop(Box::from_raw(context.state));
             context.state = std::ptr::null_mut();
         }
+        objc::arc::finalize(receiver);
+    }
+}
+
+unsafe extern "C" fn color_dealloc(receiver: objc::object::Id, _sel: objc::sel::Sel) {
+    // SAFETY: `-dealloc` of a `__CGColor`, whose body is `Color`.
+    unsafe {
+        let color = &mut *(receiver as *mut Color);
+        if !color.pattern.is_null() {
+            corefoundation::api::CFRelease(color.pattern);
+        }
+        color.pattern = std::ptr::null();
         objc::arc::finalize(receiver);
     }
 }
@@ -449,15 +468,25 @@ fn color_of<'a>(color: CFTypeRef) -> Option<&'a Color> {
     Some(unsafe { &*(color as *const Color) })
 }
 
+/// The ink a colour paints with: its components, or the pattern it holds.
+fn color_ink(color: CFTypeRef) -> Option<Ink> {
+    let color = color_of(color)?;
+    if color.pattern.is_null() {
+        return Some(Ink::Color(color.components));
+    }
+    // SAFETY: the pattern the colour holds a reference to.
+    unsafe { pattern_ink(color.pattern, color.components.as_ptr()) }
+}
+
 pub unsafe extern "C" fn CGContextSetFillColorWithColor(context: CFTypeRef, color: CFTypeRef) {
-    if let (Some(state), Some(color)) = (gstate(context), color_of(color)) {
-        state.fill = Ink::Color(color.components);
+    if let (Some(state), Some(ink)) = (gstate(context), color_ink(color)) {
+        state.fill = ink;
     }
 }
 
 pub unsafe extern "C" fn CGContextSetStrokeColorWithColor(context: CFTypeRef, color: CFTypeRef) {
-    if let (Some(state), Some(color)) = (gstate(context), color_of(color)) {
-        state.stroke = Ink::Color(color.components);
+    if let (Some(state), Some(ink)) = (gstate(context), color_ink(color)) {
+        state.stroke = ink;
     }
 }
 
@@ -1424,11 +1453,23 @@ pub unsafe extern "C" fn CGRectApplyAffineTransform(rect: NSRect, t: CGAffineTra
 //
 
 fn new_color(components: [f64; 4]) -> CFTypeRef {
+    new_color_with(components, std::ptr::null())
+}
+
+/// A colour over a pattern, which it retains, or a solid one when `pattern` is
+/// null.
+fn new_color_with(components: [f64; 4], pattern: CFTypeRef) -> CFTypeRef {
     let class = objc::class::lookup(c"__CGColor").expect("installed during bootstrap");
     // SAFETY: `Color` is the registered class layout.
     let color = unsafe { corefoundation::base::allocate::<Color>(class) };
-    // SAFETY: a fresh allocation.
-    unsafe { (*color).components = components };
+    // SAFETY: a fresh allocation, and a pattern the caller holds.
+    unsafe {
+        (*color).components = components;
+        (*color).pattern = match pattern.is_null() {
+            true => pattern,
+            false => corefoundation::api::CFRetain(pattern),
+        };
+    }
     color as CFTypeRef
 }
 
@@ -1470,9 +1511,61 @@ pub unsafe extern "C" fn CGColorCreateCopyWithAlpha(color: CFTypeRef, alpha: f64
     match color_of(color) {
         Some(color) => {
             let [r, g, b, _] = color.components;
-            new_color([r, g, b, alpha])
+            new_color_with([r, g, b, alpha], color.pattern)
         }
         None => std::ptr::null(),
+    }
+}
+
+/// `CGColorRef CGColorCreateWithPattern(CGColorSpaceRef space, CGPatternRef
+/// pattern, const CGFloat *components)`: a colour that paints with a pattern,
+/// whose components are the colour an uncoloured pattern is drawn in.
+pub unsafe extern "C" fn CGColorCreateWithPattern(
+    space: CFTypeRef,
+    pattern: CFTypeRef,
+    components: *const f64,
+) -> CFTypeRef {
+    if pattern.is_null() {
+        return std::ptr::null();
+    }
+    let count = crate::graphics::space_components(space).unwrap_or(3).max(1);
+    // SAFETY: the space's components and an alpha, as `CGColorCreate` reads
+    // them.
+    let Some(rgba) = (unsafe { rgba_from(components, count) }) else {
+        return std::ptr::null();
+    };
+    new_color_with(rgba, pattern)
+}
+
+/// `CGPatternRef CGColorGetPattern(CGColorRef)`: the pattern a colour paints
+/// with, not retained, or NULL for a solid one.
+pub unsafe extern "C" fn CGColorGetPattern(color: CFTypeRef) -> CFTypeRef {
+    color_of(color).map_or(std::ptr::null(), |color| color.pattern)
+}
+
+/// `bool CGColorEqualToColor(CGColorRef, CGColorRef)`.
+///
+/// Components field by field, and the two patterns compared when both colours
+/// have one.
+// FIXME (ACCURACY): a colour here does not keep the space it was made in, so
+// the same components in two different spaces compare equal.
+pub unsafe extern "C" fn CGColorEqualToColor(a: CFTypeRef, b: CFTypeRef) -> u8 {
+    if a == b {
+        return 1;
+    }
+    let (Some(a), Some(b)) = (color_of(a), color_of(b)) else {
+        return 0;
+    };
+    if a.components != b.components {
+        return 0;
+    }
+    match (a.pattern.is_null(), b.pattern.is_null()) {
+        (true, true) => 1,
+        // SAFETY: two live objects a colour holds.
+        (false, false) => {
+            u8::from(unsafe { corefoundation::api::CFEqual(a.pattern, b.pattern) } != 0)
+        }
+        _ => 0,
     }
 }
 
@@ -1670,6 +1763,9 @@ exports::exports! {
         "CGColorRelease" => CGColorRelease,
         "CGColorRetain" => CGColorRetain,
         "CGColorCreateCopyWithAlpha" => CGColorCreateCopyWithAlpha,
+        "CGColorCreateWithPattern" => CGColorCreateWithPattern,
+        "CGColorGetPattern" => CGColorGetPattern,
+        "CGColorEqualToColor" => CGColorEqualToColor,
         "CGColorGetComponents" => CGColorGetComponents,
         "CGColorGetNumberOfComponents" => CGColorGetNumberOfComponents,
         "CGColorGetAlpha" => CGColorGetAlpha,

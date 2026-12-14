@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 
 use corefoundation::base::CFTypeRef;
-use foundation::geometry::{CGFloat, NSRect};
+use foundation::geometry::{CGFloat, NSPoint, NSRect};
 use objc::object::Id;
 use objc::sel::Sel;
 use static_init::dynamic;
@@ -1011,6 +1011,50 @@ pub unsafe extern "C" fn CGGetDisplaysWithRect(
                 && bounds.origin.y < rect.origin.y + rect.size.height
         })
         .collect();
+    // SAFETY: the caller's buffers, by this function's contract.
+    unsafe { write_display_list(&matching, max, list, count) }
+}
+
+/// `CGError CGGetDisplaysWithPoint(CGPoint point, uint32_t maxDisplays,
+/// CGDirectDisplayID *displays, uint32_t *matchingDisplayCount)`
+///
+/// The displays a point lies on, in CoreGraphics' top-left space. A point on a
+/// shared edge belongs to the display whose bounds begin there, the same
+/// half-open rule `CGRectContainsPoint` uses.
+///
+/// # Safety
+///
+/// As [`CGGetOnlineDisplayList`].
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGGetDisplaysWithPoint(
+    point: NSPoint,
+    max: u32,
+    list: *mut u32,
+    count: *mut u32,
+) -> i32 {
+    let matching: Vec<u32> = sdl3::video::displays()
+        .into_iter()
+        .filter(|display| {
+            // SAFETY: a display id from SDL's own list.
+            let bounds = unsafe { CGDisplayBounds(*display) };
+            point.x >= bounds.origin.x
+                && point.x < bounds.origin.x + bounds.size.width
+                && point.y >= bounds.origin.y
+                && point.y < bounds.origin.y + bounds.size.height
+        })
+        .collect();
+    // SAFETY: the caller's buffers, by this function's contract.
+    unsafe { write_display_list(&matching, max, list, count) }
+}
+
+/// Copy a matching list into the caller's buffers, on the rule
+/// [`CGGetOnlineDisplayList`] documents: a null list asks only for the count.
+///
+/// # Safety
+///
+/// `list`, when non-null, must hold `max` `CGDirectDisplayID`s, and `count`,
+/// when non-null, must be writable.
+unsafe fn write_display_list(matching: &[u32], max: u32, list: *mut u32, count: *mut u32) -> i32 {
     if list.is_null() {
         if count.is_null() {
             return CG_ILLEGAL_ARGUMENT;
@@ -1028,6 +1072,21 @@ pub unsafe extern "C" fn CGGetDisplaysWithRect(
         unsafe { count.write(room as u32) };
     }
     CG_SUCCESS
+}
+
+/// `CFArrayRef CGWindowListCopyWindowInfo(CGWindowListOption option,
+/// CGWindowID relativeToWindow)`.
+///
+/// There is no WindowServer to enumerate windows, so the list is empty - what a
+/// process that may not see other applications' windows is given. This
+/// process's own window is described by its `NSWindow`, not by this call.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGWindowListCopyWindowInfo(_option: u32, _relative: u32) -> CFTypeRef {
+    corefoundation::collections::new_array(
+        &[],
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    )
 }
 
 /// `CFUUIDRef CGDisplayCreateUUIDFromDisplayID(CGDirectDisplayID)`

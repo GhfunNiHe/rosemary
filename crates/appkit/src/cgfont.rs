@@ -486,6 +486,15 @@ pub unsafe extern "C" fn CGFontCopyTableForTag(font: CFTypeRef, tag: u32) -> CFT
     unsafe { coretext::CTFontCopyTable(font, tag, 0) }
 }
 
+/// `CFStringRef CGFontCopyFullName(CGFontRef)`.
+///
+/// A `CGFont` here is the attribute dictionary a `CTFont` is, so the answer is
+/// that font's full name.
+pub unsafe extern "C" fn CGFontCopyFullName(font: CFTypeRef) -> CFTypeRef {
+    // SAFETY: a font this runtime made, or null.
+    unsafe { coretext::CTFontCopyFullName(font) }
+}
+
 /// `CFArrayRef CGFontCopyTableTags(CGFontRef)`: the face's table tags, each
 /// stored as the array's value itself.
 pub unsafe extern "C" fn CGFontCopyTableTags(font: CFTypeRef) -> CFTypeRef {
@@ -668,6 +677,7 @@ exports::exports! {
         "CGFontGetXHeight" => CGFontGetXHeight,
         "CGFontGetGlyphAdvances" => CGFontGetGlyphAdvances,
         "CGFontCopyTableForTag" => CGFontCopyTableForTag,
+        "CGFontCopyFullName" => CGFontCopyFullName,
         "CGFontCopyTableTags" => CGFontCopyTableTags,
         "CGFontCopyVariationAxes" => CGFontCopyVariationAxes,
         "CGFontCopyVariations" => CGFontCopyVariations,

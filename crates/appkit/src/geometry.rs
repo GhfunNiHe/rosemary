@@ -1,3 +1,6 @@
+use std::ffi::c_void;
+
+use corefoundation::base::CFTypeRef;
 use foundation::geometry::{CGFloat, NSPoint, NSRect, NSSize};
 
 /// The height of the primary display, which is the origin AppKit measures from.
@@ -210,6 +213,46 @@ fn standard_rect(rect: NSRect) -> NSRect {
     }
 }
 
+/// `CGRectNull`, as CoreGraphics exports it: `{{INFINITY, INFINITY}, {0, 0}}`.
+///
+/// The published symbol is this array's address rather than a pointer to one. A
+/// guest loads the address out of its GOT and copies the four doubles from it -
+/// OfficeArt's initializer is `ldp q0, q1, [x8]` - so a cell holding a pointer
+/// would make it copy an address instead of the rectangle.
+pub(crate) static CG_RECT_NULL_DATA: [f64; 4] = [f64::INFINITY, f64::INFINITY, 0.0, 0.0];
+
+/// `CGRectNull` as a value, for the functions that answer it.
+const CG_RECT_NULL: NSRect = NSRect {
+    origin: NSPoint {
+        x: f64::INFINITY,
+        y: f64::INFINITY,
+    },
+    size: NSSize {
+        width: 0.0,
+        height: 0.0,
+    },
+};
+
+/// `CGRectInfinite`, as CoreGraphics exports it:
+/// `{{-CGFLOAT_MAX / 2, -CGFLOAT_MAX / 2}, {CGFLOAT_MAX, CGFLOAT_MAX}}`.
+///
+/// Half the largest double rather than an infinity, so that the rectangle
+/// reaches `-CGFLOAT_MAX / 2 .. CGFLOAT_MAX / 2` and arithmetic on either edge
+/// cannot overflow.
+pub(crate) static CG_RECT_INFINITE_DATA: [f64; 4] =
+    [f64::MAX / -2.0, f64::MAX / -2.0, f64::MAX, f64::MAX];
+
+const CG_RECT_INFINITE: NSRect = NSRect {
+    origin: NSPoint {
+        x: f64::MAX / -2.0,
+        y: f64::MAX / -2.0,
+    },
+    size: NSSize {
+        width: f64::MAX,
+        height: f64::MAX,
+    },
+};
+
 /// `CGRect CGRectInset(CGRect, CGFloat, CGFloat)`: standardized first, and
 /// the null rectangle when the inset swallows it.
 #[allow(non_snake_case)]
@@ -259,17 +302,131 @@ pub unsafe extern "C" fn CGRectIsEmpty(rect: NSRect) -> u8 {
     )
 }
 
-/// `CGRectNull`: an infinite origin and a zero size.
-const CG_RECT_NULL: NSRect = NSRect {
-    origin: NSPoint {
-        x: f64::INFINITY,
-        y: f64::INFINITY,
-    },
-    size: NSSize {
-        width: 0.0,
-        height: 0.0,
-    },
-};
+/// `bool CGRectIsNull(CGRect)`: only the null rectangle, whose origin is
+/// `(INFINITY, INFINITY)` and whose size is zero.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectIsNull(rect: NSRect) -> u8 {
+    u8::from(
+        rect.origin.x == CG_RECT_NULL.origin.x
+            && rect.origin.y == CG_RECT_NULL.origin.y
+            && rect.size.width == 0.0
+            && rect.size.height == 0.0,
+    )
+}
+
+/// `bool CGRectIsInfinite(CGRect)`: only the infinite rectangle, compared
+/// against the same value the data symbol publishes.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectIsInfinite(rect: NSRect) -> u8 {
+    u8::from(
+        rect.origin.x == CG_RECT_INFINITE.origin.x
+            && rect.origin.y == CG_RECT_INFINITE.origin.y
+            && rect.size.width == CG_RECT_INFINITE.size.width
+            && rect.size.height == CG_RECT_INFINITE.size.height,
+    )
+}
+
+/// `CGRect CGRectStandardize(CGRect)`: the same rectangle with non-negative
+/// extents, which moves the origin to the corner it really starts from.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectStandardize(rect: NSRect) -> NSRect {
+    standard_rect(rect)
+}
+
+/// `CGRect CGRectUnion(CGRect, CGRect)`: the smallest rectangle containing
+/// both, standardized. The null rectangle contributes nothing, which is what
+/// Apple returns; an empty one at a real origin still extends the result.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectUnion(a: NSRect, b: NSRect) -> NSRect {
+    if unsafe { CGRectIsNull(a) } != 0 {
+        return b;
+    }
+    if unsafe { CGRectIsNull(b) } != 0 {
+        return a;
+    }
+    let (ax, ay, aw, ah) = standardized(a);
+    let (bx, by, bw, bh) = standardized(b);
+    let x = ax.min(bx);
+    let y = ay.min(by);
+    let right = (ax + aw).max(bx + bw);
+    let top = (ay + ah).max(by + bh);
+    NSRect {
+        origin: NSPoint { x, y },
+        size: NSSize {
+            width: right - x,
+            height: top - y,
+        },
+    }
+}
+
+/// `bool CGRectIntersectsRect(CGRect, CGRect)`: whether the two overlap with
+/// positive area. Rectangles that only touch edges do not intersect, and the
+/// null rectangle intersects nothing.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectIntersectsRect(a: NSRect, b: NSRect) -> u8 {
+    if unsafe { CGRectIsNull(a) != 0 || CGRectIsNull(b) != 0 } {
+        return 0;
+    }
+    let (ax, ay, aw, ah) = standardized(a);
+    let (bx, by, bw, bh) = standardized(b);
+    u8::from(ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah)
+}
+
+/// `kCFNumberDoubleType`, the member type a rectangle's four numbers are
+/// stored as in a property list.
+const CF_NUMBER_DOUBLE: isize = 13;
+
+/// `bool CGRectMakeWithDictionaryRepresentation(CFDictionaryRef, CGRect *)`.
+///
+/// The keys are the names a property list uses for the four members, and every
+/// one of them has to be a number: a missing key leaves `out` untouched and
+/// answers false, as Apple does.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGRectMakeWithDictionaryRepresentation(
+    dictionary: CFTypeRef,
+    out: *mut NSRect,
+) -> u8 {
+    if dictionary.is_null() || out.is_null() {
+        return 0;
+    }
+    let mut values = [0.0f64; 4];
+    for (value, key) in values.iter_mut().zip(["X", "Y", "Width", "Height"]) {
+        let name = foundation::string::from_str(key);
+        // SAFETY: a string this call made, and a dictionary the caller owns.
+        let number =
+            unsafe { corefoundation::api::CFDictionaryGetValue(dictionary, name as CFTypeRef) };
+        objc::arc::release(name);
+        if number.is_null() {
+            return 0;
+        }
+        // SAFETY: `value` is a double this call writes; the number's type is
+        // converted rather than assumed.
+        let converted = unsafe {
+            corefoundation::api::CFNumberGetValue(
+                number,
+                CF_NUMBER_DOUBLE,
+                value as *mut f64 as *mut c_void,
+            )
+        };
+        if converted == 0 {
+            return 0;
+        }
+    }
+    // SAFETY: the caller's result pointer, checked above.
+    unsafe {
+        out.write(NSRect {
+            origin: NSPoint {
+                x: values[0],
+                y: values[1],
+            },
+            size: NSSize {
+                width: values[2],
+                height: values[3],
+            },
+        })
+    };
+    1
+}
 
 /// The eight `CGFloat CGRectGet...(CGRect)` accessors.
 ///
@@ -370,6 +527,204 @@ mod tests {
         }
     }
 
+    /// The null rectangle a guest copies out of the data symbol has to be the
+    /// one `CGRectIsNull` answers for: the same four doubles, in the same order.
+    #[test]
+    fn the_published_null_rectangle_is_the_one_the_predicate_knows() {
+        crate::bootstrap();
+        assert_eq!(size_of::<NSRect>(), 4 * size_of::<f64>());
+        // SAFETY: `CG_RECT_NULL` is this module's own constant.
+        unsafe {
+            assert_eq!(CGRectIsNull(CG_RECT_NULL), 1);
+            assert_eq!(CGRectIsNull(NSRect::default()), 0);
+            assert_eq!(CGRectIsEmpty(CG_RECT_NULL), 1);
+            assert_eq!(CGRectIsInfinite(CG_RECT_NULL), 0);
+        }
+        // Written out rather than copied from the constant, so that a change
+        // to either one is caught here.
+        assert_eq!(CG_RECT_NULL_DATA[0].to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(CG_RECT_NULL_DATA[1].to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(CG_RECT_NULL_DATA[2].to_bits(), 0.0f64.to_bits());
+        assert_eq!(CG_RECT_NULL_DATA[3].to_bits(), 0.0f64.to_bits());
+
+        let address = crate::data_symbols()
+            .into_iter()
+            .find(|(name, _)| name == "_CGRectNull")
+            .map(|(_, address)| address)
+            .expect("the data symbol is published");
+        assert_eq!(address, CG_RECT_NULL_DATA.as_ptr() as usize as u64);
+        // SAFETY: the exported address is this module's static, with the same
+        // 32-byte layout the guest reads through its GOT slot.
+        let fields = unsafe { std::slice::from_raw_parts(address as *const f64, 4) };
+        assert_eq!(fields[0].to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(fields[1].to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(fields[2].to_bits(), 0.0f64.to_bits());
+        assert_eq!(fields[3].to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn the_infinite_rectangle_is_half_the_largest_double_around_the_origin() {
+        // SAFETY: plain value arguments.
+        unsafe {
+            assert_eq!(CGRectIsInfinite(CG_RECT_INFINITE), 1);
+            assert_eq!(CGRectIsInfinite(CG_RECT_NULL), 0);
+            assert_eq!(CGRectIsEmpty(CG_RECT_INFINITE), 0);
+        }
+        assert_eq!(CG_RECT_INFINITE_DATA[2], f64::MAX);
+        assert_eq!(CG_RECT_INFINITE_DATA[0], f64::MAX / -2.0);
+    }
+
+    #[test]
+    fn union_takes_the_null_rectangle_out_of_the_answer() {
+        let rect = NSRect {
+            origin: NSPoint { x: 10.0, y: 20.0 },
+            size: NSSize {
+                width: 30.0,
+                height: 40.0,
+            },
+        };
+        let corner = NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize {
+                width: 5.0,
+                height: 5.0,
+            },
+        };
+        // SAFETY: plain value arguments.
+        unsafe {
+            assert_eq!(CGRectUnion(CG_RECT_NULL, rect), rect);
+            assert_eq!(CGRectUnion(rect, CG_RECT_NULL), rect);
+            let union = CGRectUnion(rect, corner);
+            assert_eq!(union.origin, corner.origin);
+            assert_eq!(
+                union.size,
+                NSSize {
+                    width: 40.0,
+                    height: 60.0,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn rectangles_that_only_touch_do_not_intersect() {
+        let left = NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize {
+                width: 10.0,
+                height: 10.0,
+            },
+        };
+        let touching = NSRect {
+            origin: NSPoint { x: 10.0, y: 0.0 },
+            size: NSSize {
+                width: 10.0,
+                height: 10.0,
+            },
+        };
+        let overlapping = NSRect {
+            origin: NSPoint { x: 5.0, y: 5.0 },
+            size: NSSize {
+                width: 10.0,
+                height: 10.0,
+            },
+        };
+        // SAFETY: plain value arguments.
+        unsafe {
+            assert_eq!(CGRectIntersectsRect(left, touching), 0);
+            assert_eq!(CGRectIntersectsRect(left, overlapping), 1);
+            assert_eq!(CGRectIntersectsRect(left, CG_RECT_NULL), 0);
+            assert_eq!(CGRectIntersection(left, touching), CG_RECT_NULL);
+            assert_eq!(
+                CGRectIntersection(left, overlapping).size,
+                NSSize {
+                    width: 5.0,
+                    height: 5.0,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_standardized_rectangle_starts_at_its_own_corner() {
+        let backwards = NSRect {
+            origin: NSPoint { x: 30.0, y: 40.0 },
+            size: NSSize {
+                width: -10.0,
+                height: -20.0,
+            },
+        };
+        // SAFETY: plain value arguments.
+        unsafe {
+            assert_eq!(
+                CGRectStandardize(backwards),
+                NSRect {
+                    origin: NSPoint { x: 20.0, y: 20.0 },
+                    size: NSSize {
+                        width: 10.0,
+                        height: 20.0,
+                    },
+                }
+            );
+            assert_eq!(CGRectStandardize(CG_RECT_NULL), CG_RECT_NULL);
+        }
+    }
+
+    #[test]
+    fn a_rectangle_round_trips_through_its_dictionary_representation() {
+        crate::bootstrap();
+        let rect = NSRect {
+            origin: NSPoint { x: 1.5, y: -2.5 },
+            size: NSSize {
+                width: 3.0,
+                height: 4.0,
+            },
+        };
+        // SAFETY: every object made here is released before the test ends.
+        unsafe {
+            // The dictionary compares keys by content, as a real one made by
+            // `NSValue` or by `CFDictionaryCreate` with the type callbacks does.
+            let dictionary = corefoundation::api::CFDictionaryCreateMutable(
+                std::ptr::null(),
+                0,
+                &corefoundation::callbacks::TYPE_KEY_CALLBACKS,
+                &corefoundation::callbacks::TYPE_VALUE_CALLBACKS,
+            );
+            assert!(!dictionary.is_null());
+            let mut held: Vec<CFTypeRef> = Vec::new();
+            for (name, number) in [("X", 1.5), ("Y", -2.5), ("Width", 3.0), ("Height", 4.0)] {
+                let key = foundation::string::from_str(name) as CFTypeRef;
+                let value = corefoundation::api::CFNumberCreate(
+                    std::ptr::null(),
+                    CF_NUMBER_DOUBLE,
+                    &number as *const f64 as *const c_void,
+                );
+                assert!(!key.is_null() && !value.is_null());
+                corefoundation::api::CFDictionarySetValue(dictionary, key, value);
+                held.push(key);
+                held.push(value);
+            }
+            let mut out = NSRect::default();
+            assert_eq!(
+                CGRectMakeWithDictionaryRepresentation(dictionary, &mut out),
+                1
+            );
+            assert_eq!(out, rect);
+            assert_eq!(
+                CGRectMakeWithDictionaryRepresentation(std::ptr::null(), &mut out),
+                0
+            );
+            assert_eq!(
+                CGRectMakeWithDictionaryRepresentation(dictionary, std::ptr::null_mut()),
+                0
+            );
+            for object in held {
+                corefoundation::api::CFRelease(object);
+            }
+            corefoundation::api::CFRelease(dictionary);
+        }
+    }
+
     #[test]
     fn mouse_rects_with_a_negative_extent_hold_nothing() {
         let middle = NSPoint { x: 100.0, y: 50.0 };
@@ -394,18 +749,6 @@ mod tests {
     }
 }
 
-/// `CGRectNull`, which `CGRectIntersection` answers for no overlap.
-const NULL_RECT: NSRect = NSRect {
-    origin: NSPoint {
-        x: f64::INFINITY,
-        y: f64::INFINITY,
-    },
-    size: NSSize {
-        width: 0.0,
-        height: 0.0,
-    },
-};
-
 /// `CGRect CGRectIntersection(CGRect, CGRect)`: standardized, and the null
 /// rectangle rather than the zero one when they do not meet.
 #[allow(non_snake_case)]
@@ -415,8 +758,8 @@ pub unsafe extern "C" fn CGRectIntersection(a: NSRect, b: NSRect) -> NSRect {
     let y = a.origin.y.max(b.origin.y);
     let right = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
     let top = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
-    if right < x || top < y {
-        return NULL_RECT;
+    if right <= x || top <= y {
+        return CG_RECT_NULL;
     }
     NSRect {
         origin: NSPoint { x, y },

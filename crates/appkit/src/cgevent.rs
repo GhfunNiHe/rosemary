@@ -1,4 +1,7 @@
 use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use foundation::geometry::NSPoint;
 use objc::class::Class;
@@ -319,10 +322,57 @@ pub unsafe extern "C" fn CGGetLastMouseDelta(dx: *mut i32, dy: *mut i32) {
 static COUNTS: [std::sync::atomic::AtomicU32; 32] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 32];
 
-/// Note one delivered event of `kind`, for [`CGEventSourceCounterForEventType`].
+/// When each type last arrived, in milliseconds since [`START`], for
+/// [`CGEventSourceSecondsSinceLastEventType`]. `NEVER` is the stamp of a type
+/// nothing has delivered, which is not the same as one delivered at the
+/// process's first instant.
+static LAST: [AtomicU64; 32] = [const { AtomicU64::new(NEVER) }; 32];
+
+/// The instant the stamps are measured from: the first event this process
+/// received.
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// The stamp of an event that has not happened.
+const NEVER: u64 = u64::MAX;
+
+/// Note one delivered event of `kind`, for [`CGEventSourceCounterForEventType`]
+/// and [`CGEventSourceSecondsSinceLastEventType`].
 pub(crate) fn count(kind: u64) {
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
     if let Some(counter) = COUNTS.get(kind as usize) {
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(last) = LAST.get(kind as usize) {
+        last.store(elapsed, Ordering::Relaxed);
+    }
+}
+
+/// `CFTimeInterval CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID,
+/// CGEventType)`.
+///
+/// How long ago the last event of a type arrived, which a program compares with
+/// a threshold to decide whether the user is idle. One event stream reaches
+/// this process, so every state id answers about the same one. A type that has
+/// never arrived answers `f64::MAX` - a value no threshold is above, which is
+/// the "idle" answer a caller already handles.
+#[allow(non_snake_case)]
+pub extern "C" fn CGEventSourceSecondsSinceLastEventType(_state: u32, kind: u32) -> f64 {
+    /// `kCGAnyInputEventType`.
+    const ANY_INPUT: u32 = u32::MAX;
+    let Some(start) = START.get() else {
+        return f64::MAX;
+    };
+    let now = start.elapsed().as_secs_f64();
+    let seconds_ago = |millis: u64| now - millis as f64 / 1000.0;
+    match kind {
+        ANY_INPUT => match LAST.iter().map(|t| t.load(Ordering::Relaxed)).max() {
+            Some(NEVER) | None => f64::MAX,
+            Some(last) => seconds_ago(last),
+        },
+        _ => match LAST.get(kind as usize).map(|t| t.load(Ordering::Relaxed)) {
+            Some(NEVER) | None => f64::MAX,
+            Some(last) => seconds_ago(last),
+        },
     }
 }
 
