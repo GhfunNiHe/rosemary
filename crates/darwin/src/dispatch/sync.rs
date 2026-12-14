@@ -247,6 +247,25 @@ pub unsafe extern "C" fn apply_f(iterations: usize, _queue: u64, context: u64, w
     }
 }
 
+/// `void dispatch_apply(size_t iterations, dispatch_queue_t queue,
+/// void (^block)(size_t))`.
+///
+/// Runs every iteration in order on the calling thread, like [`apply_f`], then
+/// releases the copy the block was invoked through.
+pub unsafe extern "C" fn apply(iterations: usize, _queue: u64, block: u64) {
+    if block == 0 {
+        return;
+    }
+    let Some(copied) = super::block::copy(block) else {
+        return;
+    };
+    for index in 0..iterations {
+        // SAFETY: the block's invoke takes the block and the iteration index.
+        unsafe { super::block::invoke_with(copied, index as u64) };
+    }
+    super::block::release(copied);
+}
+
 /// `void dispatch_group_async(dispatch_group_t, dispatch_queue_t, dispatch_block_t)`.
 ///
 /// The block is copied, as `dispatch_async` copies one, and run through the

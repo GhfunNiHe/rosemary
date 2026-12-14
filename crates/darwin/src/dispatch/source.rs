@@ -42,9 +42,10 @@ enum Type {
     Signal,
     Vnode,
     Timer,
+    MemoryPressure,
 }
 
-const TYPES: [Type; 8] = [
+const TYPES: [Type; 9] = [
     Type::DataAdd,
     Type::DataOr,
     Type::DataReplace,
@@ -53,10 +54,11 @@ const TYPES: [Type; 8] = [
     Type::Signal,
     Type::Vnode,
     Type::Timer,
+    Type::MemoryPressure,
 ];
 
 /// One word per type; only the addresses matter.
-static TYPE_OBJECTS: [u64; 8] = [0; 8];
+static TYPE_OBJECTS: [u64; 9] = [0; 9];
 
 fn type_object(t: Type) -> u64 {
     &TYPE_OBJECTS[t as usize] as *const u64 as u64
@@ -89,6 +91,10 @@ pub fn type_vnode() -> u64 {
 }
 pub fn type_timer() -> u64 {
     type_object(Type::Timer)
+}
+/// `__dispatch_source_type_memorypressure`.
+pub fn type_memorypressure() -> u64 {
+    type_object(Type::MemoryPressure)
 }
 
 enum Handler {
@@ -167,7 +173,7 @@ pub struct Source {
     kind: Type,
     handle: u64,
     mask: u64,
-    queue: u64,
+    queue: AtomicU64,
     /// What `dispatch_source_get_data` answers inside the handler.
     data: AtomicU64,
     state: Mutex<State>,
@@ -178,7 +184,10 @@ pub struct Source {
 impl Drop for Source {
     fn drop(&mut self) {
         // SAFETY: the reference `create` took.
-        unsafe { object::release(self.queue) };
+        let queue = self.queue.load(Ordering::Acquire);
+        if queue != 0 {
+            unsafe { object::release(queue) }
+        }
     }
 }
 
@@ -204,7 +213,7 @@ impl Source {
         let mut state = self.lock();
         state.pending = match self.kind {
             Type::DataAdd | Type::Signal | Type::Timer => state.pending.wrapping_add(value),
-            Type::DataOr | Type::Vnode => state.pending | value,
+            Type::DataOr | Type::Vnode | Type::MemoryPressure => state.pending | value,
             // Readiness reports the current amount, not a sum.
             Type::DataReplace | Type::Read | Type::Write => value,
         };
@@ -221,7 +230,8 @@ impl Source {
         object::retain(handle);
         // SAFETY: `deliver` is a `dispatch_function_t` taking the handle,
         // which holds the reference just taken.
-        unsafe { queue::async_f(self.queue, handle, deliver as *const () as u64) };
+        let queue = self.queue.load(Ordering::Acquire);
+        unsafe { queue::async_f(queue, handle, deliver as *const () as u64) };
     }
 
     /// Queue the cancel handler, once, when nothing else is in flight.
@@ -236,7 +246,8 @@ impl Source {
         };
         let work = Box::into_raw(Box::new((handler, self.context())));
         // SAFETY: `run_cancel` takes ownership of the box.
-        unsafe { queue::async_f(self.queue, work as u64, run_cancel as *const () as u64) };
+        let queue = self.queue.load(Ordering::Acquire);
+        unsafe { queue::async_f(queue, work as u64, run_cancel as *const () as u64) };
     }
 
     fn context(&self) -> u64 {
@@ -475,6 +486,26 @@ fn run_monitor(kq: c_int) {
     }
 }
 
+/// Whether `handle` names a source, for `dispatch_set_target_queue` to tell a
+/// source from a queue.
+pub(crate) fn is_source(handle: u64) -> bool {
+    // SAFETY: the guest holds a reference for the duration of the call.
+    unsafe { source(handle) }.is_some()
+}
+
+/// Retarget `handle` to `target`, which the caller has validated.
+pub(crate) fn set_target_queue(handle: u64, target: u64) {
+    let Some(s) = (unsafe { source(handle) }) else {
+        return;
+    };
+    object::retain(target);
+    let old = s.queue.swap(target, Ordering::AcqRel);
+    if old != 0 {
+        // SAFETY: the reference this source held, swapped out above.
+        unsafe { object::release(old) };
+    }
+}
+
 /// `dispatch_source_t dispatch_source_create(dispatch_source_type_t,
 /// uintptr_t handle, uintptr_t mask, dispatch_queue_t)`.
 pub unsafe extern "C" fn create(kind: u64, handle: u64, mask: u64, target: u64) -> u64 {
@@ -487,6 +518,12 @@ pub unsafe extern "C" fn create(kind: u64, handle: u64, mask: u64, target: u64) 
         // is accepted but never fires.
         ONCE.call_once(|| eprintln!("rosemary: dispatch: vnode sources never fire"));
     }
+    if kind == Type::MemoryPressure {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // FIXME (ACCURACY): the host has no Darwin memory-pressure notifications,
+        // so a memory-pressure source is accepted but never fires.
+        ONCE.call_once(|| eprintln!("rosemary: dispatch: memorypressure sources never fire"));
+    }
     let target = match target {
         // SAFETY: no flags, a valid identifier.
         0 => unsafe { queue::get_global_queue(0, 0) },
@@ -498,7 +535,7 @@ pub unsafe extern "C" fn create(kind: u64, handle: u64, mask: u64, target: u64) 
         kind,
         handle,
         mask,
-        queue: target,
+        queue: AtomicU64::new(target),
         data: AtomicU64::new(0),
         state: Mutex::new(State {
             suspended: 1,

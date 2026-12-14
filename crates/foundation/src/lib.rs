@@ -358,6 +358,16 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.extend(corefoundation::base::named_string_globals(
         NOTIFICATION_NAMES,
     ));
+    out.extend(corefoundation::base::named_string_globals(&[
+        "NSURLAuthenticationMethodDefault",
+        "NSURLAuthenticationMethodHTTPBasic",
+        "NSURLAuthenticationMethodHTTPDigest",
+        "NSURLAuthenticationMethodHTMLForm",
+        "NSURLAuthenticationMethodNTLM",
+        "NSURLAuthenticationMethodNegotiate",
+        "NSURLAuthenticationMethodClientCertificate",
+        "NSURLAuthenticationMethodServerTrust",
+    ]));
     // `const int64_t`, read as a number.
     out.push((
         "_NSURLSessionTransferSizeUnknown".to_string(),

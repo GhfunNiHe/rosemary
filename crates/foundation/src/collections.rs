@@ -35,8 +35,8 @@ unsafe extern "C" fn object_at_index(receiver: Id, _sel: Sel, index: usize) -> I
 /// `receiver` is an array.
 unsafe fn array_adding(receiver: Id, extra: &[CFTypeRef]) -> Id {
     // SAFETY: an array, by the caller.
-    let mut values = unsafe { collections::array(receiver as CFTypeRef) }
-        .map(|a| a.values.clone())
+    let mut values = unsafe { collections::array_view(receiver as CFTypeRef) }
+        .map(|a| a.values.to_vec())
         .unwrap_or_default();
     values.extend_from_slice(extra);
     // SAFETY: a fresh array holding live objects.
@@ -67,8 +67,8 @@ unsafe extern "C" fn array_by_adding_object(receiver: Id, _sel: Sel, object: Id)
 /// `array` is null or a live object.
 pub unsafe fn elements_of(array: Id) -> Option<Vec<CFTypeRef>> {
     // SAFETY: the caller's guarantee.
-    if let Some(own) = unsafe { collections::array(array as CFTypeRef) } {
-        return Some(own.values.clone());
+    if let Some(own) = unsafe { collections::array_view(array as CFTypeRef) } {
+        return Some(own.values.to_vec());
     }
     let class = objc::class::lookup(c"NSArray")?;
     // SAFETY: the caller's guarantee.
@@ -101,7 +101,7 @@ unsafe extern "C" fn subarray_with_range(
     length: usize,
 ) -> Id {
     // SAFETY: an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
     let Some(end) = location
@@ -156,11 +156,11 @@ fn sort_by_selector(values: &mut [CFTypeRef], compare: Sel) {
 
 unsafe extern "C" fn sorted_array_using_selector(receiver: Id, _sel: Sel, compare: Sel) -> Id {
     // SAFETY: an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
     // Sorted out of place: the comparison may read the array it is sorting.
-    let mut values = array.values.clone();
+    let mut values = array.values.to_vec();
     sort_by_selector(&mut values, compare);
     // SAFETY: a fresh array follows the convenience-constructor rule.
     unsafe {
@@ -205,7 +205,7 @@ unsafe extern "C" fn index_of_object_with_options_passing_test(
     block: Id,
 ) -> usize {
     // SAFETY: an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return NOT_FOUND;
     };
     // SAFETY: null or a block.
@@ -216,7 +216,7 @@ unsafe extern "C" fn index_of_object_with_options_passing_test(
     let call: unsafe extern "C" fn(Id, Id, usize, *mut bool) -> bool =
         unsafe { std::mem::transmute(invoke) };
     // A copy, because the block may mutate the array it is testing.
-    let values = array.values.clone();
+    let values = array.values.to_vec();
     let order: Box<dyn Iterator<Item = usize>> = match options & ENUMERATION_REVERSE {
         0 => Box::new(0..values.len()),
         _ => Box::new((0..values.len()).rev()),
@@ -256,10 +256,10 @@ fn array_enumerator_class() -> &'static objc::class::Class {
 /// when `reverse` is set.
 unsafe fn new_array_enumerator(receiver: Id, reverse: bool) -> Id {
     // SAFETY: an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
-    let mut values = array.values.clone();
+    let mut values = array.values.to_vec();
     if reverse {
         values.reverse();
     }
@@ -564,10 +564,10 @@ unsafe extern "C" fn sorted_array_using_function(
     context: *mut std::ffi::c_void,
 ) -> Id {
     // SAFETY: an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
-    let mut values = array.values.clone();
+    let mut values = array.values.to_vec();
     if let Some(compare) = compare {
         sort_by_function(&mut values, compare, context);
     }
@@ -603,11 +603,11 @@ unsafe fn sort_by_comparator(values: &mut [CFTypeRef], block: Id) -> bool {
 
 unsafe extern "C" fn sorted_array_using_comparator(receiver: Id, _sel: Sel, block: Id) -> Id {
     // SAFETY: an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
     // Sorted out of place: the block may read the array it is sorting.
-    let mut values = array.values.clone();
+    let mut values = array.values.to_vec();
     // SAFETY: null or an `NSComparator`.
     if !unsafe { sort_by_comparator(&mut values, block) } {
         return std::ptr::null_mut();
@@ -675,7 +675,7 @@ unsafe extern "C" fn sort_using_comparator(receiver: Id, _sel: Sel, block: Id) {
 /// as nothing, which is what a nil description would give.
 unsafe extern "C" fn components_joined_by_string(receiver: Id, _sel: Sel, separator: Id) -> Id {
     // SAFETY: an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
     // SAFETY: null or a string.
@@ -741,7 +741,7 @@ unsafe fn describe(object: Id) -> Vec<u8> {
 /// translate.
 unsafe extern "C" fn array_description(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
     let mut out: Vec<u8> = b"(\n".to_vec();
@@ -1077,7 +1077,7 @@ unsafe extern "C" fn array_value_for_key(receiver: Id, _sel: Sel, key: Id) -> Id
         );
     }
     // SAFETY: an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
     let send: unsafe extern "C" fn(Id, Sel, Id) -> Id =
@@ -1184,12 +1184,12 @@ unsafe extern "C" fn array_enumerate(
     _len: usize,
 ) -> usize {
     // SAFETY: an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return 0;
     };
     // SAFETY: the guest's own state structure, and storage that outlives the
     // loop.
-    unsafe { enumerate(state, &array.values) }
+    unsafe { enumerate(state, array.values) }
 }
 
 /// The dictionary's, which enumerates **keys** - as `for (id key in dict)` does.
@@ -1316,7 +1316,7 @@ unsafe extern "C" fn remove_object_identical_to(receiver: Id, _sel: Sel, object:
 
 unsafe extern "C" fn contains_object(receiver: Id, _sel: Sel, object: Id) -> bool {
     // SAFETY: an array.
-    let Some(a) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(a) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return false;
     };
     a.values
@@ -1325,7 +1325,7 @@ unsafe extern "C" fn contains_object(receiver: Id, _sel: Sel, object: Id) -> boo
 }
 
 unsafe extern "C" fn index_of_object(receiver: Id, _sel: Sel, object: Id) -> usize {
-    let Some(a) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(a) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return NOT_FOUND;
     };
     a.values
@@ -1335,7 +1335,7 @@ unsafe extern "C" fn index_of_object(receiver: Id, _sel: Sel, object: Id) -> usi
 }
 
 unsafe extern "C" fn index_of_object_identical_to(receiver: Id, _sel: Sel, object: Id) -> usize {
-    let Some(a) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(a) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return NOT_FOUND;
     };
     a.values
@@ -1652,10 +1652,10 @@ unsafe extern "C" fn remove_objects_for_keys(receiver: Id, _sel: Sel, keys: Id) 
         return;
     }
     // SAFETY: an array if it is one of ours.
-    let Some(array) = (unsafe { collections::array(keys as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(keys as CFTypeRef) }) else {
         objc::fail!("-[NSMutableDictionary removeObjectsForKeys:]: the argument is not an array");
     };
-    let doomed = array.values.clone();
+    let doomed = array.values.to_vec();
     for key in doomed {
         d.discard(key);
     }
@@ -1696,8 +1696,8 @@ unsafe extern "C" fn dictionary_with_objects_for_keys(
     // SAFETY: arrays if they are ours.
     let (Some(o), Some(k)) = (unsafe {
         (
-            collections::array(objects as CFTypeRef),
-            collections::array(keys as CFTypeRef),
+            collections::array_view(objects as CFTypeRef),
+            collections::array_view(keys as CFTypeRef),
         )
     }) else {
         objc::fail!("+[NSDictionary dictionaryWithObjects:forKeys:]: the arguments are not arrays");
@@ -1892,10 +1892,10 @@ unsafe extern "C" fn all_values(receiver: Id, _sel: Sel) -> Id {
 /// is really an `NSMutableArray` must not change under the copy.
 fn copy_array(receiver: Id, mutable: bool) -> Id {
     // SAFETY: the receiver is an array.
-    let Some(array) = (unsafe { collections::array(receiver as CFTypeRef) }) else {
+    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
-    let values = array.values.clone();
+    let values = array.values.to_vec();
     collections::new_array(&values, Policy::from_type_callbacks(), mutable) as Id
 }
 

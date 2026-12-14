@@ -6,6 +6,7 @@ pub mod source;
 pub mod sync;
 pub mod time;
 
+use objc::class::ptr;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -105,10 +106,23 @@ exports::exports! {
         "_dispatch_is_fork_of_multithreaded_parent" => is_fork_of_multithreaded_parent,
         "dispatch_queue_create" => queue::queue_create,
         "dispatch_queue_create_with_target" => queue::queue_create_with_target,
-        "dispatch_queue_get_label" => queue::queue_get_label,
+        "dispatch_queue_get_label" =>
+            queue::queue_get_label,
+        "dispatch_queue_get_qos_class" => queue::queue_get_qos_class,
+        "dispatch_queue_attr_make_with_qos_class" => queue::attr_make_with_qos_class,
+        "dispatch_set_target_queue" => queue::set_target_queue,
         "dispatch_get_global_queue" => queue::get_global_queue,
+        "dispatch_get_current_queue" => queue::get_current_queue,
+        "dispatch_assert_queue" => queue::assert_queue,
+        "dispatch_assert_queue_not" => queue::assert_queue_not,
+        "dispatch_queue_set_specific" => queue::set_specific,
+        "dispatch_get_specific" => queue::get_specific,
         "dispatch_async" => queue::async_,
         "dispatch_async_f" => queue::async_f,
+        "dispatch_barrier_async" => queue::barrier_async,
+        "dispatch_barrier_async_f" => queue::barrier_async_f,
+        "dispatch_barrier_sync" => queue::barrier_sync,
+        "dispatch_barrier_sync_f" => queue::barrier_sync_f,
         "dispatch_sync" => queue::sync,
         "dispatch_sync_f" => queue::sync_f,
         "dispatch_after" => queue::after,
@@ -123,12 +137,17 @@ exports::exports! {
         "dispatch_group_async_f" => sync::group_async_f,
         "dispatch_group_async" => sync::group_async,
         "dispatch_apply_f" => sync::apply_f,
+        "dispatch_apply" => sync::apply,
         "dispatch_group_wait" => sync::group_wait,
         "dispatch_semaphore_create" => sync::semaphore_create,
         "dispatch_semaphore_signal" => sync::semaphore_signal,
         "dispatch_semaphore_wait" => sync::semaphore_wait,
         "dispatch_time" => time::time,
+        "dispatch_walltime" => time::walltime,
         "dispatch_data_create" => data::create,
+        "dispatch_data_create_concat" => data::create_concat,
+        "dispatch_data_create_subrange" => data::create_subrange,
+        "dispatch_data_apply" => data::apply,
         "dispatch_data_get_size" => data::get_size,
         "dispatch_retain" => object::retain_entry,
         "dispatch_release" => object::release_entry,
@@ -149,11 +168,27 @@ exports::exports! {
         "dispatch_source_get_handle" => source::get_handle,
         "dispatch_source_get_mask" => source::get_mask,
         "dispatch_source_merge_data" => source::merge_data,
+        "dispatch_block_create" => block::block_create,
+        "dispatch_block_create_with_qos_class" => block::block_create_with_qos_class,
+        "dispatch_block_cancel" => block::block_cancel,
+        "dispatch_block_testcancel" => block::block_testcancel,
+        "dispatch_block_perform" => block::block_perform,
+        "dispatch_block_wait" => block::block_wait,
+        "dispatch_block_notify" => block::block_notify,
     }
     data {
+        "_OBJC_CLASS_$_OS_object" => ptr(objc::class::os_object_class()) as u64,
+        "_OBJC_METACLASS_$_OS_object" => ptr(objc::class::os_object_class().metaclass()) as u64,
+        "_OBJC_CLASS_$_OS_dispatch_object" => ptr(object::dispatch_class()) as u64,
+        "_OBJC_METACLASS_$_OS_dispatch_object" => ptr(object::dispatch_class().metaclass()) as u64,
+        "_OBJC_CLASS_$_OS_dispatch_queue" => ptr(object::queue_class()) as u64,
+        "_OBJC_METACLASS_$_OS_dispatch_queue" => ptr(object::queue_class().metaclass()) as u64,
+        "_OBJC_CLASS_$_OS_dispatch_source" => ptr(object::source_class()) as u64,
+        "_OBJC_METACLASS_$_OS_dispatch_source" => ptr(object::source_class().metaclass()) as u64,
         "__dispatch_main_q" => queue::main_queue(),
         "__dispatch_queue_attr_concurrent" => queue::concurrent_attr(),
         "__dispatch_data_destructor_free" => data::destructor_free(),
+        "__dispatch_data_empty" => data::empty(),
         "__dispatch_source_type_data_add" => source::type_data_add(),
         "__dispatch_source_type_data_or" => source::type_data_or(),
         "__dispatch_source_type_data_replace" => source::type_data_replace(),
@@ -162,6 +197,7 @@ exports::exports! {
         "__dispatch_source_type_signal" => source::type_signal(),
         "__dispatch_source_type_vnode" => source::type_vnode(),
         "__dispatch_source_type_timer" => source::type_timer(),
+        "__dispatch_source_type_memorypressure" => source::type_memorypressure(),
     }
 }
 

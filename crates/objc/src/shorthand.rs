@@ -205,6 +205,21 @@ pub unsafe extern "C" fn objc_copyStruct(
     unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, size as usize) };
 }
 
+/// A synthesized getter reads the same ivar a setter writes. Lock both
+/// addresses in a stable order, taking a shared stripe just once.
+pub fn copy_cpp_object_atomic(dest: *mut c_void, src: *const c_void, copy: impl FnOnce()) {
+    use std::sync::Mutex;
+    const SHARDS: usize = 64;
+    static LOCKS: [Mutex<()>; SHARDS] = [const { Mutex::new(()) }; SHARDS];
+    let stripe = |address| crate::address::mix(address) as usize % SHARDS;
+    let mut indices = [stripe(dest as u64), stripe(src as u64)];
+    indices.sort_unstable();
+    let [first, second] = indices;
+    let _first = LOCKS[first].lock().unwrap_or_else(|e| e.into_inner());
+    let _second = (first != second).then(|| LOCKS[second].lock().unwrap_or_else(|e| e.into_inner()));
+    copy();
+}
+
 /// # Safety
 ///
 /// `offset` must be an ivar offset of `receiver`'s own class.

@@ -669,9 +669,9 @@ unsafe extern "C" fn resource_values_for_keys(
         return std::ptr::null_mut();
     };
     // SAFETY: null or an array.
-    let Some(keys) =
-        (unsafe { corefoundation::collections::array(keys as corefoundation::base::CFTypeRef) })
-    else {
+    let Some(keys) = (unsafe {
+        corefoundation::collections::array_view(keys as corefoundation::base::CFTypeRef)
+    }) else {
         return std::ptr::null_mut();
     };
 
@@ -679,7 +679,7 @@ unsafe extern "C" fn resource_values_for_keys(
         corefoundation::base::CFTypeRef,
         corefoundation::base::CFTypeRef,
     )> = Vec::new();
-    for key in keys.values.clone() {
+    for &key in keys.values {
         // SAFETY: an element of a live array, which a caller of this method
         // fills with `NSString`s.
         let name =

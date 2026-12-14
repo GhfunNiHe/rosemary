@@ -432,6 +432,18 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "AuthenticationServices",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(authentication_services_data),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[framework!("Foundation"), LIBOBJC, LIBSYSTEM],
+        },
+    },
+    Framework {
         leaf: "Security",
         version: 'A',
         umbrellas: &[],
@@ -1012,6 +1024,15 @@ fn coremedia_data() -> Vec<(String, u64)> {
 
 fn corevideo_data() -> Vec<(String, u64)> {
     corefoundation::base::string_globals(CV_CONSTANTS)
+}
+
+fn authentication_services_data() -> Vec<(String, u64)> {
+    // FIXME (ACCURACY): use distinct operation identifiers for equality and
+    // copying. Their raw strings still need checking against Darwin.
+    corefoundation::base::named_string_globals(&[
+        "ASAuthorizationOperationLogin",
+        "ASAuthorizationOperationRefresh",
+    ])
 }
 
 fn avfoundation_data() -> Vec<(String, u64)> {

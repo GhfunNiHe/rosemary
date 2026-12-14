@@ -664,7 +664,7 @@ pub mod cf {
     /// The CFStrings of a CFArray as text, or `None` for null or a non-array.
     fn strings_of(array: Id) -> Option<Vec<(CFTypeRef, String)>> {
         // SAFETY: a CFArray or null.
-        let array = unsafe { corefoundation::collections::array(array as CFTypeRef) }?;
+        let array = unsafe { corefoundation::collections::array_view(array as CFTypeRef) }?;
         Some(
             array
                 .values

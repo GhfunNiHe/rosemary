@@ -1,4 +1,4 @@
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 
 use static_init::dynamic;
 
@@ -76,8 +76,22 @@ pub fn backend() -> Backend {
 pub fn symbol(name: &str) -> Option<u64> {
     match backend() {
         Backend::Native => native::symbol(name),
+        Backend::Builtin if name == "objc_copyCppObjectAtomic" => {
+            Some(copy_cpp_object_atomic as *const () as u64)
+        }
         Backend::Builtin => builtin::symbol(name),
     }
+}
+
+/// The compiler supplies the C++ constructor or assignment operator.
+unsafe extern "C" fn copy_cpp_object_atomic(
+    dest: *mut c_void,
+    src: *const c_void,
+    copy: unsafe extern "C" fn(*mut c_void, *const c_void),
+) {
+    builtin::shorthand::copy_cpp_object_atomic(dest, src, || unsafe {
+        darwin::call_as_darwin!(copy(dest, src))
+    });
 }
 
 /// The class objects the selected runtime exports as *data*, Mach-O spelling
@@ -92,7 +106,7 @@ pub fn class_data() -> Vec<(String, u64)> {
     }
 }
 
-/// The hooks each `objc_setHook_*` chain starts with, which a setter hands
+/// The hooks each runtime chain starts with, which a setter hands
 /// back to the guest as the hook replaced. Empty under `native`, whose
 /// defaults are the host libobjc's own.
 pub fn default_hooks() -> Vec<(&'static str, u64)> {

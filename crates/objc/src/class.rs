@@ -133,6 +133,7 @@ struct ClassData {
     /// or zero for a class whose instances are counted in [`crate::arc`]'s
     /// table. See [`Class::count_inline`].
     inline_count: AtomicUsize,
+    os_object: AtomicBool,
 }
 
 /// The header words of a compiled `objc_class` before [`adopt_pair`] took
@@ -329,6 +330,7 @@ impl Class {
             compiled: None,
             lazy_name: OnceLock::new(),
             inline_count: AtomicUsize::new(0),
+            os_object: AtomicBool::new(false),
         };
         match at {
             // SAFETY: the caller's obligation.
@@ -457,6 +459,11 @@ impl Class {
         let p = self.superclass.load(Ordering::Acquire);
         // SAFETY: null, or a leaked `Class` that outlives the process.
         (!p.is_null()).then(|| unsafe { &*(p as *const Class) })
+    }
+
+    /// Instances use the OS object header for both allocation and ARC.
+    pub(crate) fn is_os_object(&self) -> bool {
+        self.data().os_object.load(Ordering::Acquire)
     }
 
     /// The metaclass, which is where class methods live.
@@ -1051,6 +1058,9 @@ unsafe fn pair(
     if let Some(offset) = superclass.and_then(|s| s.inline_count_offset()) {
         class.data().inline_count.store(offset, Ordering::Release);
     }
+    if superclass.is_some_and(Class::is_os_object) {
+        class.data().os_object.store(true, Ordering::Release);
+    }
 
     // The metaclass's superclass is the superclass's metaclass, and a root
     // metaclass's superclass is the root class itself - which is what makes
@@ -1242,24 +1252,15 @@ pub fn method_implementation(class: &'static Class, sel: Sel) -> Imp {
         .map_or(std::ptr::null(), |m| m.implementation())
 }
 
-/// `OS_object`: the class the runtime's own non-Objective-C objects wear.
-///
-/// Darwin's dispatch objects are Objective-C objects - `dispatch_queue_t` is
-/// `id`-compatible, and ARC emits `objc_storeStrong`, `objc_retain` and
-/// `objc_release` for one - so a guest that puts a queue in a strong variable
-/// hands it to this runtime's ARC. Reaching ARC with a null `isa` is
-/// indistinguishable from reaching it with zeroed garbage, which is what the
-/// hardening's `isa` check is there to catch; wearing a class of this
-/// runtime's own is what tells the two apart.
-///
-/// A root class with no methods is all that is needed. It carries no
-/// behaviour: a message actually sent to one of these still fails, but by
-/// selector rather than on a null `isa`.
+/// Dispatch and XPC objects inherit NSObject methods and own their allocation.
 pub fn os_object_class() -> &'static Class {
     static CLASS: OnceLock<&'static Class> = OnceLock::new();
     CLASS.get_or_init(|| {
-        let class = allocate_pair(None, c"OS_object", 0)
+        crate::bootstrap();
+        let root = lookup(c"NSObject").expect("bootstrap installs NSObject");
+        let class = allocate_pair(Some(root), c"OS_object", 0)
             .unwrap_or_else(|| crate::fail!("objc: the OS_object class name is already taken"));
+        class.data().os_object.store(true, Ordering::Release);
         register_pair(class);
         class
     })

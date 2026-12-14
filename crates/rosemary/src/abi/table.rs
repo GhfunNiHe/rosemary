@@ -1774,6 +1774,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("OSAtomicCompareAndSwapIntBarrier", BOOL, I32, I32, P),
     sig!("OSAtomicCompareAndSwapPtr", BOOL, P, P, P),
     sig!("OSAtomicCompareAndSwapPtrBarrier", BOOL, P, P, P),
+    sig!("OSAtomicDecrement32Barrier", I32, P),
+    sig!("OSAtomicIncrement32Barrier", I32, P),
     sig!("OSMemoryBarrier", V),
     // `OSSpinLock` is a bare `int32_t` the guest allocates itself, and the
     // host's implementation operates on it in place - the same arrangement as
@@ -2078,8 +2080,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `void *tlv_allocate(tlv_descriptor *)`: the slow path of this runtime's
     // guest-code `tlv_get_addr`. See `crate::tls`.
     sig!("rosemary_tlv_allocate", P, P),
-    // The builtin objc runtime's default `objc_setHook_*` hooks, which a guest
+    // The builtin objc runtime's default hooks, which a guest
     // calls as the hook it replaced. See `objc::default_hooks`.
+    sig!("rosemary_objc_default_exception_preprocessor", P, P),
     sig!("rosemary_objc_default_getClass_hook", U8, P, P),
     sig!("rosemary_objc_default_getImageName_hook", U8, P, P),
     sig!("rosemary_objc_default_lazyClassNamer_hook", P, P),
@@ -4370,8 +4373,33 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // and a bare function, rather than a literal carrying both.
     cbsig!([2], "dispatch_async_f", V, P, P, P),
     cbsig!([2], "dispatch_sync_f", V, P, P, P),
+    cbsig!([2], "dispatch_barrier_async_f", V, P, P, P),
+    cbsig!([2], "dispatch_barrier_sync_f", V, P, P, P),
     cbsig!([3], "dispatch_after_f", V, U64, P, P, P),
     cbsig!([1], "dispatch_set_finalizer_f", V, P, P),
+    sig!("dispatch_set_target_queue", V, P, P),
+    sig!("dispatch_get_current_queue", P),
+    sig!("dispatch_assert_queue", V, P),
+    sig!("dispatch_assert_queue_not", V, P),
+    sig!("dispatch_queue_set_specific", V, P, P, P, P),
+    sig!("dispatch_get_specific", P, P),
+    sig!("dispatch_apply", V, U64, P, P),
+    sig!("dispatch_walltime", U64, P, I64),
+    sig!("dispatch_data_create_concat", P, P, P),
+    sig!("dispatch_data_create_subrange", P, P, U64, U64),
+    sig!("dispatch_data_apply", BOOL, P, P),
+    sig!("dispatch_queue_attr_make_with_qos_class", P, P, I32, I32),
+    sig!("dispatch_queue_get_qos_class", I32, P),
+    // `dispatch_block_create` and `_with_qos_class` return a block that the
+    // caller passes back to `dispatch_block_cancel` and friends, so the block
+    // never crosses back into the guest's code space.
+    sig!("dispatch_block_create", P, U64, P),
+    sig!("dispatch_block_create_with_qos_class", P, U64, I32, I32, P),
+    sig!("dispatch_block_cancel", V, P),
+    sig!("dispatch_block_testcancel", I64, P),
+    sig!("dispatch_block_perform", V, U64, P),
+    sig!("dispatch_block_wait", I64, P, U64),
+    sig!("dispatch_block_notify", V, P, P, P),
     sig!("dispatch_group_enter", V, P),
     sig!("dispatch_group_leave", V, P),
     sig!("dispatch_queue_get_label", P, P),

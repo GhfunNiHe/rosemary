@@ -7,8 +7,8 @@ pub type Id = *mut c_void;
 
 /// Allocate and zero an instance of `class`, with `extra` bytes after the ivars.
 ///
-/// Null if the class was never registered: an unregistered class has no fixed
-/// size, and an instance of one would be a wrong program with no diagnostic.
+/// Null for unregistered classes or OS objects, whose constructors must also
+/// initialize the dispatch header used by ARC.
 #[track_caller]
 pub fn create_instance(class: &'static Class, extra: usize) -> Id {
     allocate_instance(class, extra, true)
@@ -37,7 +37,7 @@ pub fn create_instance_unzeroed(class: &'static Class) -> Id {
 
 #[track_caller]
 fn allocate_instance(class: &'static Class, extra: usize, zeroed: bool) -> Id {
-    if !class.is_registered() {
+    if !class.is_registered() || class.is_os_object() {
         return std::ptr::null_mut();
     }
     let Some(size) = class.instance_size().checked_add(extra) else {

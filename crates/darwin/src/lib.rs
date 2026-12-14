@@ -554,6 +554,7 @@ pub mod library {
     pub const UNWIND: &str = "/usr/lib/system/libunwind.dylib";
     pub const XPC: &str = "/usr/lib/system/libxpc.dylib";
     pub const OBJC: &str = "/usr/lib/libobjc.A.dylib";
+    pub const RESOLV: &str = "/usr/lib/libresolv.9.dylib";
     pub const CXXABI: &str = "/usr/lib/libc++abi.dylib";
     pub const CORE_FOUNDATION: &str =
         "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
@@ -678,6 +679,7 @@ pub const LIBRARY_NAMES: &[&str] = &[
     "/usr/lib/libdbm.dylib",
     "/usr/lib/librpcsvc.dylib",
     "/usr/lib/libgcc_s.1.dylib",
+    "/usr/lib/libresolv.9.dylib",
     // OpenPAM, which `crate::pam` is on hosts without a Darwin one.
     "/usr/lib/libpam.2.dylib",
     "/usr/lib/libpam.dylib",

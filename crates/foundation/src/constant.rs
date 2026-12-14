@@ -131,6 +131,32 @@ accessors!(integers, |r| unsafe { integer_of(r) }, |r: Id| {
     unsafe { (*(r as *const ConstantInteger)).encoding }
 });
 
+fn install_constant_collection(class: &'static Class) {
+    unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: Id) -> Id {
+        receiver
+    }
+
+    unsafe extern "C" fn retain(receiver: Id, _sel: Sel) -> Id {
+        receiver
+    }
+
+    unsafe extern "C" fn release(_receiver: Id, _sel: Sel) {}
+
+    unsafe extern "C" fn retain_count(_receiver: Id, _sel: Sel) -> usize {
+        usize::MAX
+    }
+
+    methods!(class, {
+        "copy" => retain, c"@16@0:8";
+        "copyWithZone:" => copy_with_zone, c"@24@0:8^{_NSZone=}16";
+        "retain" => retain, c"@16@0:8";
+        "autorelease" => retain, c"@16@0:8";
+        "release" => release, c"v16@0:8";
+        "dealloc" => release, c"v16@0:8";
+        "retainCount" => retain_count, c"Q16@0:8"
+    });
+}
+
 mod dictionary {
     use super::*;
     use corefoundation::base::CFTypeRef;
@@ -239,20 +265,6 @@ mod dictionary {
         unsafe { mutable_copy(receiver, sel) }
     }
 
-    unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: Id) -> Id {
-        receiver
-    }
-
-    unsafe extern "C" fn retain(receiver: Id, _sel: Sel) -> Id {
-        receiver
-    }
-
-    unsafe extern "C" fn release(_receiver: Id, _sel: Sel) {}
-
-    unsafe extern "C" fn retain_count(_receiver: Id, _sel: Sel) -> usize {
-        usize::MAX
-    }
-
     pub(super) fn install() {
         let dict =
             objc::class::lookup(c"NSDictionary").expect("CoreFoundation registered NSDictionary");
@@ -270,16 +282,10 @@ mod dictionary {
             "allValues" => all_values, c"@16@0:8";
             "keyEnumerator" => key_enumerator, c"@16@0:8";
             "objectEnumerator" => object_enumerator, c"@16@0:8";
-            "copy" => retain, c"@16@0:8";
-            "copyWithZone:" => copy_with_zone, c"@24@0:8^{_NSZone=}16";
             "mutableCopy" => mutable_copy, c"@16@0:8";
-            "mutableCopyWithZone:" => mutable_copy_with_zone, c"@24@0:8^{_NSZone=}16";
-            "retain" => retain, c"@16@0:8";
-            "autorelease" => retain, c"@16@0:8";
-            "release" => release, c"v16@0:8";
-            "dealloc" => release, c"v16@0:8";
-            "retainCount" => retain_count, c"Q16@0:8"
+            "mutableCopyWithZone:" => mutable_copy_with_zone, c"@24@0:8^{_NSZone=}16"
         });
+        install_constant_collection(class);
     }
 }
 
@@ -288,6 +294,7 @@ pub const CLASSES: &[&str] = &[
     "NSConstantDoubleNumber",
     "NSConstantFloatNumber",
     "NSConstantIntegerNumber",
+    "NSConstantArray",
     "NSConstantDictionary",
 ];
 
@@ -295,12 +302,22 @@ pub(crate) fn install() {
     doubles::install(c"NSConstantDoubleNumber", size_of::<ConstantDouble>());
     floats::install(c"NSConstantFloatNumber", size_of::<ConstantFloat>());
     integers::install(c"NSConstantIntegerNumber", size_of::<ConstantInteger>());
+    let array = objc::class::lookup(c"NSArray").expect("CoreFoundation registered NSArray");
+    install_constant_collection(corefoundation::base::register(
+        c"NSConstantArray",
+        Some(array),
+        size_of::<corefoundation::collections::ConstantArray>(),
+        false,
+    ));
     dictionary::install();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use corefoundation::api;
+    use corefoundation::base::CFTypeRef;
+    use corefoundation::collections::ConstantArray;
 
     /// The shapes are the compiler's, so the sizes are asserted rather than
     /// chosen: a wrong one reads the value out of the wrong word.
@@ -309,6 +326,9 @@ mod tests {
         assert_eq!(size_of::<ConstantDouble>(), 16);
         assert_eq!(size_of::<ConstantFloat>(), 16);
         assert_eq!(size_of::<ConstantInteger>(), 24);
+        assert_eq!(size_of::<ConstantArray>(), 24);
+        assert_eq!(std::mem::offset_of!(ConstantArray, count), 8);
+        assert_eq!(std::mem::offset_of!(ConstantArray, objects), 16);
         assert_eq!(size_of::<ConstantDictionary>(), 40);
         assert_eq!(std::mem::offset_of!(ConstantDouble, value), 8);
         assert_eq!(std::mem::offset_of!(ConstantFloat, value), 8);
@@ -318,6 +338,86 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ConstantDictionary, count), 16);
         assert_eq!(std::mem::offset_of!(ConstantDictionary, keys), 24);
         assert_eq!(std::mem::offset_of!(ConstantDictionary, objects), 32);
+    }
+
+    #[test]
+    fn a_constant_array_bridges_to_cf_and_copies_independently() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSConstantArray").expect("registered");
+        let values = ["one", "two"].map(|s| crate::string::from_str(s) as CFTypeRef);
+        let literal = ConstantArray {
+            isa: objc::class::ptr(class),
+            count: values.len(),
+            objects: values.as_ptr(),
+        };
+        let array = &raw const literal as Id;
+        let cf = array as CFTypeRef;
+        // SAFETY: both the literal and its two strings outlive these calls.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let count: unsafe extern "C" fn(Id, Sel) -> usize =
+                std::mem::transmute(objc::msg::entry());
+            let at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            assert_eq!(api::CFGetTypeID(cf), api::CFArrayGetTypeID());
+            assert_eq!(api::CFArrayGetCount(cf), 2);
+            assert_eq!(count(array, objc::sel::get("count")), 2);
+            assert_eq!(
+                at(array, objc::sel::get("objectAtIndex:"), 0),
+                values[0] as Id
+            );
+            assert_eq!(
+                at(array, objc::sel::get("objectAtIndexedSubscript:"), 1),
+                values[1] as Id
+            );
+            // The class is published as data under its Mach-O spelling, which
+            // is what a guest's literal binds.
+            let (_, address) = crate::class_data()
+                .into_iter()
+                .find(|(symbol, _)| symbol == "_OBJC_CLASS_$_NSConstantArray")
+                .expect("_OBJC_CLASS_$_NSConstantArray published");
+            assert_eq!(address, objc::class::ptr(class) as usize as u64);
+            let probe = crate::string::from_str("two");
+            assert_eq!(api::CFArrayContainsValue(cf, 0, 2, probe as CFTypeRef), 1);
+            objc::arc::release(probe);
+            let copy = send(array, objc::sel::get("copy"));
+            assert_eq!(copy, array);
+            objc::arc::release(copy);
+            let mutable = send(array, objc::sel::get("mutableCopy")) as CFTypeRef;
+            api::CFArrayRemoveValueAtIndex(mutable, 0);
+            assert_eq!(api::CFArrayGetCount(mutable), 1);
+            assert_eq!(api::CFArrayGetValueAtIndex(mutable, 0), values[1]);
+            api::CFRelease(mutable);
+            assert_eq!(crate::elements_of(array).unwrap(), values);
+        }
+        for value in values {
+            objc::arc::release(value as Id);
+        }
+    }
+
+    #[test]
+    fn an_empty_constant_array_answers_zero_without_reading_objects() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSConstantArray").expect("registered");
+        // Clang emits a null `objects` pointer for `@[]`; reading it would fault.
+        let literal = ConstantArray {
+            isa: objc::class::ptr(class),
+            count: 0,
+            objects: std::ptr::null(),
+        };
+        let array = &raw const literal as Id;
+        // SAFETY: the literal outlives these calls and holds no elements.
+        unsafe {
+            let count: unsafe extern "C" fn(Id, Sel) -> usize =
+                std::mem::transmute(objc::msg::entry());
+            let at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            assert_eq!(count(array, objc::sel::get("count")), 0);
+            assert_eq!(api::CFArrayGetCount(array as CFTypeRef), 0);
+            assert!(at(array, objc::sel::get("objectAtIndex:"), 0).is_null());
+            assert_eq!(crate::elements_of(array).unwrap(), Vec::<CFTypeRef>::new());
+        }
     }
 
     #[test]
