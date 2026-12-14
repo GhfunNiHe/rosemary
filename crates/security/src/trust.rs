@@ -19,9 +19,13 @@ type OSStatus = i32;
 const SUCCESS: OSStatus = 0;
 /// `errSecParam`.
 const PARAM: OSStatus = -50;
+/// `errSecUnimplemented`: a call this runtime knows by name and refuses.
+const UNIMPLEMENTED: OSStatus = -4;
 
 /// `SecTrustResultType`.
 mod result {
+    /// `kSecTrustResultProceed`: trusted, and the user said to go ahead.
+    pub const PROCEED: u32 = 1;
     /// `kSecTrustResultUnspecified`: trusted, with no explicit user setting.
     pub const UNSPECIFIED: u32 = 4;
     /// `kSecTrustResultRecoverableTrustFailure`: untrusted, but well formed.
@@ -34,7 +38,6 @@ mod result {
 const NO_TRUST_SETTINGS: OSStatus = -25263;
 /// `errSecItemNotFound`.
 const ITEM_NOT_FOUND: OSStatus = -25300;
-
 /// `kSecTrustSettingsDomainSystem`: the system's own roots, which on this host
 /// are its CA bundle. The user and admin domains hold no settings here.
 const DOMAIN_SYSTEM: u32 = 2;
@@ -73,6 +76,13 @@ enum Payload {
     Trust {
         chain: Vec<Vec<u8>>,
         options: u32,
+        /// `SecTrustSetAnchorCertificates`: the anchor certificates the caller
+        /// named, as DER. `None` for the built-in roots, which is what Apple
+        /// restores when that call is handed null.
+        anchors: Option<Vec<Vec<u8>>>,
+        /// `SecTrustSetAnchorCertificatesOnly`: whether `anchors` replaces the
+        /// built-in roots instead of joining them.
+        anchors_only: bool,
     },
 }
 
@@ -393,7 +403,14 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
         return PARAM;
     }
     // SAFETY: writable, checked above.
-    unsafe { trust.write(new(Payload::Trust { chain, options: 0 })) };
+    unsafe {
+        trust.write(new(Payload::Trust {
+            chain,
+            options: 0,
+            anchors: None,
+            anchors_only: false,
+        }))
+    };
     SUCCESS
 }
 
@@ -423,12 +440,37 @@ impl webpki::ExtendedKeyUsageValidator for AnyUsage {
     }
 }
 
-/// Evaluate `chain` (leaf first) against the built-in roots under `options`.
+/// The anchors a caller named, parsed against their own DER.
 ///
-/// FIXME (ACCURACY): the anchors are Mozilla's root program (`webpki-roots`),
-/// not the keychain's. The two sets largely agree for public servers; a root
-/// only Apple ships is untrusted here.
-fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
+/// A certificate that will not parse as an anchor is dropped rather than
+/// widened: a set with a hole in it verifies less than the caller asked for,
+/// which is the direction a failure has to go.
+fn caller_anchors(anchors: Option<&[Vec<u8>]>) -> Vec<rustls_pki_types::TrustAnchor<'static>> {
+    anchors
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|der| {
+            webpki::anchor_from_trusted_cert(&CertificateDer::from(der.as_slice()))
+                .ok()
+                .map(|anchor| anchor.to_owned())
+        })
+        .collect()
+}
+
+/// Evaluate `chain` (leaf first) against the roots under `options`.
+///
+/// `anchors` is the set `SecTrustSetAnchorCertificates` was handed, and
+/// `anchors_only` says whether it replaces the built-in roots or joins them.
+///
+/// FIXME (ACCURACY): the built-in anchors are Mozilla's root program
+/// (`webpki-roots`), not the keychain's. The two sets largely agree for public
+/// servers; a root only Apple ships is untrusted here.
+fn evaluate(
+    chain: &[Vec<u8>],
+    options: u32,
+    anchors: Option<&[Vec<u8>]>,
+    anchors_only: bool,
+) -> u32 {
     let Some((leaf, rest)) = chain.split_first() else {
         return result::FATAL;
     };
@@ -440,6 +482,14 @@ fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
         .iter()
         .map(|der| CertificateDer::from(der.as_slice()))
         .collect();
+    // The built-in roots are part of the answer unless the caller replaced them
+    // with its own set, which is what `SecTrustSetAnchorCertificatesOnly(true)`
+    // asks for.
+    let mut roots: Vec<rustls_pki_types::TrustAnchor<'static>> = Vec::new();
+    if !anchors_only {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().map(|a| a.to_owned()));
+    }
+    roots.extend(caller_anchors(anchors));
     let mut time = UnixTime::now();
     // An allowed expiry is honoured by asking again at the moment the expired
     // certificate was last valid - a few times, since each step back can land
@@ -447,7 +497,7 @@ fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
     for _ in 0..4 {
         let verified = end_entity.verify_for_usage(
             webpki::ALL_VERIFICATION_ALGS,
-            webpki_roots::TLS_SERVER_ROOTS,
+            &roots,
             &intermediates,
             time,
             AnyUsage,
@@ -474,10 +524,16 @@ fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
 /// `trust` is null or a live object, and `out` is null or writable.
 pub unsafe extern "C" fn SecTrustEvaluate(trust: CFTypeRef, out: *mut u32) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    let Some(Payload::Trust { chain, options }) = (unsafe { payload(trust) }) else {
+    let Some(Payload::Trust {
+        chain,
+        options,
+        anchors,
+        anchors_only,
+    }) = (unsafe { payload(trust) })
+    else {
         return PARAM;
     };
-    let verdict = evaluate(chain, *options);
+    let verdict = evaluate(chain, *options, anchors.as_deref(), *anchors_only);
     if !out.is_null() {
         // SAFETY: writable, per the caller.
         unsafe { out.write(verdict) };
@@ -752,6 +808,549 @@ pub unsafe extern "C" fn SecCertificateCopyValues(
     out
 }
 
+/// `CFTypeID SecCertificateGetTypeID(void)`.
+///
+/// One class for every handle this module makes - a certificate, a policy and a
+/// trust object are one object with different payloads - so one type ID, and the
+/// one `CFGetTypeID` reports for any of them. Distinct IDs here would fail a
+/// caller's own type check on an object it made itself.
+pub extern "C" fn SecCertificateGetTypeID() -> usize {
+    corefoundation::base::type_id(class())
+}
+
+/// `CFTypeID SecTrustGetTypeID(void)`, for the reason above.
+pub extern "C" fn SecTrustGetTypeID() -> usize {
+    corefoundation::base::type_id(class())
+}
+
+/// `2.5.4.3`, the `commonName` attribute type.
+const OID_COMMON_NAME: &str = "2.5.4.3";
+
+/// `OSStatus SecCertificateCopyCommonName(SecCertificateRef, CFStringRef *)`.
+///
+/// # Safety
+///
+/// `certificate` is null or a live object; `common_name` is null or writable.
+pub unsafe extern "C" fn SecCertificateCopyCommonName(
+    certificate: CFTypeRef,
+    common_name: *mut CFTypeRef,
+) -> OSStatus {
+    if common_name.is_null() {
+        return PARAM;
+    }
+    // SAFETY: writable, checked above.
+    unsafe { common_name.write(std::ptr::null()) };
+    // SAFETY: the caller's guarantee.
+    let Some(der) = (unsafe { der_of(certificate) }) else {
+        return PARAM;
+    };
+    let Some((_, subject)) = parse_cert_names(der) else {
+        return PARAM;
+    };
+    match subject.iter().find(|(oid, _)| oid == OID_COMMON_NAME) {
+        Some((_, value)) => {
+            // SAFETY: writable, checked above.
+            unsafe { common_name.write(cf_string(value)) };
+            SUCCESS
+        }
+        None => ITEM_NOT_FOUND,
+    }
+}
+
+/// `CFStringRef SecCertificateCopySubjectSummary(SecCertificateRef)`.
+///
+/// Apple's answer is the subject's common name when it has one, and null when it
+/// has none - which is what a caller's fallback to the certificate's hash
+/// exists for.
+///
+/// # Safety
+///
+/// `certificate` is null or a live object.
+pub unsafe extern "C" fn SecCertificateCopySubjectSummary(certificate: CFTypeRef) -> CFTypeRef {
+    // SAFETY: the caller's guarantee.
+    let Some(der) = (unsafe { der_of(certificate) }) else {
+        return std::ptr::null();
+    };
+    let Some((_, subject)) = parse_cert_names(der) else {
+        return std::ptr::null();
+    };
+    match subject.iter().find(|(oid, _)| oid == OID_COMMON_NAME) {
+        Some((_, value)) => cf_string(value),
+        None => std::ptr::null(),
+    }
+}
+
+/// Read one DER item as `(the whole item, its content, the rest)`.
+///
+/// [`der_tlv`] drops the header, and a caller serialising an item back wants it:
+/// an `INTEGER`'s tag and length are part of the number's encoding.
+fn der_item(input: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let (_, body, rest) = der_tlv(input)?;
+    let consumed = input.len() - rest.len();
+    Some((&input[..consumed], body, rest))
+}
+
+/// A certificate's serial number and issuer, as whole DER items.
+///
+/// The same walk [`parse_cert_names`] does, stopping earlier: version if it is
+/// there, serial number, signature algorithm, issuer.
+fn serial_and_issuer(der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let (_, certificate, _) = der_tlv(der)?;
+    let (_, mut tbs, _) = der_tlv(certificate)?;
+    if tbs.first().copied() == Some(ASN1_TAG_CONTEXT_CONSTRUCTED_0) {
+        tbs = der_tlv(tbs)?.2;
+    }
+    let (serial, _, tbs) = der_item(tbs)?;
+    // Signature algorithm, which this runtime does not report.
+    let (_, _, tbs) = der_tlv(tbs)?;
+    let (issuer, issuer_body, _) = der_item(tbs)?;
+    Some((serial, issuer, issuer_body))
+}
+
+/// `CFDataRef SecCertificateCopyNormalizedIssuerSequence(SecCertificateRef)`.
+///
+/// The issuer `Name` as one DER item, which is what the call is for: two
+/// certificates whose issuers are the same name have the same bytes, whatever
+/// their encodings' incidental choices were.
+///
+/// # Safety
+///
+/// `certificate` is null or a live object.
+pub unsafe extern "C" fn SecCertificateCopyNormalizedIssuerSequence(
+    certificate: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: the caller's guarantee.
+    let Some(der) = (unsafe { der_of(certificate) }) else {
+        return std::ptr::null();
+    };
+    match serial_and_issuer(der) {
+        Some((_, issuer, _)) => corefoundation::collections::new_data(issuer.to_vec()),
+        None => std::ptr::null(),
+    }
+}
+
+/// `CFDataRef SecCertificateCopyNormalizedIssuerContent(SecCertificateRef)`,
+/// the issuer `Name` without its tag and length.
+///
+/// # Safety
+///
+/// `certificate` is null or a live object.
+pub unsafe extern "C" fn SecCertificateCopyNormalizedIssuerContent(
+    certificate: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: the caller's guarantee.
+    let Some(der) = (unsafe { der_of(certificate) }) else {
+        return std::ptr::null();
+    };
+    match serial_and_issuer(der) {
+        Some((_, _, content)) => corefoundation::collections::new_data(content.to_vec()),
+        None => std::ptr::null(),
+    }
+}
+
+/// `CFDataRef SecCertificateCopySerialNumberData(SecCertificateRef,
+/// CFErrorRef *)`.
+///
+/// The serial number's DER `INTEGER`, tag and length included, which is what the
+/// call documents.
+///
+/// # Safety
+///
+/// `certificate` is null or a live object; `error` is null or writable.
+pub unsafe extern "C" fn SecCertificateCopySerialNumberData(
+    certificate: CFTypeRef,
+    error: *mut CFTypeRef,
+) -> CFTypeRef {
+    if !error.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { error.write(std::ptr::null()) };
+    }
+    // SAFETY: the caller's guarantee.
+    let Some(der) = (unsafe { der_of(certificate) }) else {
+        return std::ptr::null();
+    };
+    match serial_and_issuer(der) {
+        Some((serial, _, _)) => corefoundation::collections::new_data(serial.to_vec()),
+        None => std::ptr::null(),
+    }
+}
+
+/// `CSSM_DATA *SecCertificateCopySerialNumber(SecCertificateRef, CFErrorRef *)`.
+///
+/// Refused: the answer is a `malloc`ed struct the caller frees with `free`, and
+/// its `Data` points into a copy of the certificate this runtime does not keep -
+/// so the three words it would hand back cannot be made to outlive the call.
+/// `SecCertificateCopySerialNumberData` above is the same bytes in a `CFData`
+/// the guest can own.
+///
+/// # Safety
+///
+/// `error` is null or writable.
+pub unsafe extern "C" fn SecCertificateCopySerialNumber(
+    _certificate: CFTypeRef,
+    error: *mut CFTypeRef,
+) -> *mut c_void {
+    if !error.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { error.write(std::ptr::null()) };
+    }
+    std::ptr::null_mut()
+}
+
+/// `SecKeyRef SecCertificateCopyKey(SecCertificateRef)` and its older spelling
+/// `SecCertificateCopyPublicKey`.
+///
+/// Refused: this runtime has no key objects, and a `SecKeyRef` that is not one
+/// would be worse than null - the next call on it would read another type's
+/// memory.
+///
+/// # Safety
+///
+/// None beyond being called as the C function it is.
+pub unsafe extern "C" fn SecCertificateCopyKey(_certificate: CFTypeRef) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `OSStatus SecCertificateCopyPublicKey(SecCertificateRef, SecKeyRef *)`, the
+/// deprecated form of [`SecCertificateCopyKey`].
+///
+/// # Safety
+///
+/// `key` is null or writable.
+pub unsafe extern "C" fn SecCertificateCopyPublicKey(
+    _certificate: CFTypeRef,
+    key: *mut CFTypeRef,
+) -> OSStatus {
+    if !key.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { key.write(std::ptr::null()) };
+    }
+    UNIMPLEMENTED
+}
+
+/// `OSStatus SecCertificateAddToKeychain(SecCertificateRef, SecKeychainRef)`.
+///
+/// Refused by name: this runtime's item store holds passwords, and an item it
+/// accepted under a certificate's identity would be one `SecItemCopyMatching`
+/// then answered with a certificate that no call here can produce.
+///
+/// # Safety
+///
+/// Neither argument is dereferenced.
+pub unsafe extern "C" fn SecCertificateAddToKeychain(
+    _certificate: CFTypeRef,
+    _keychain: CFTypeRef,
+) -> OSStatus {
+    UNIMPLEMENTED
+}
+
+/// The certificates in `chain`, as an array the caller owns.
+fn certificate_array(chain: &[Vec<u8>]) -> CFTypeRef {
+    let certificates: Vec<CFTypeRef> = chain
+        .iter()
+        .map(|der| new(Payload::Certificate(der.clone())))
+        .collect();
+    let array = corefoundation::collections::new_array(
+        &certificates,
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    for certificate in certificates {
+        // SAFETY: the array took its own reference.
+        unsafe { corefoundation::api::CFRelease(certificate) };
+    }
+    array
+}
+
+/// `CFIndex SecTrustGetCertificateCount(SecTrustRef)`.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustGetCertificateCount(trust: CFTypeRef) -> isize {
+    // SAFETY: the caller's guarantee.
+    match unsafe { payload(trust) } {
+        Some(Payload::Trust { chain, .. }) => chain.len() as isize,
+        _ => 0,
+    }
+}
+
+/// `SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef, CFIndex)`.
+///
+/// A retained copy where Apple hands back a borrowed one: a caller that keeps
+/// this past the trust object's life gets an object that is still whole, and a
+/// caller that releases it - which Apple's documentation forbids and which this
+/// runtime tolerates - does not make the trust object's own chain dangle.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustGetCertificateAtIndex(
+    trust: CFTypeRef,
+    index: isize,
+) -> CFTypeRef {
+    if index < 0 {
+        return std::ptr::null();
+    }
+    // SAFETY: the caller's guarantee.
+    let Some(Payload::Trust { chain, .. }) = (unsafe { payload(trust) }) else {
+        return std::ptr::null();
+    };
+    match chain.get(index as usize) {
+        Some(der) => new(Payload::Certificate(der.clone())),
+        None => std::ptr::null(),
+    }
+}
+
+/// `CFArrayRef SecTrustCopyCertificateChain(SecTrustRef)`.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustCopyCertificateChain(trust: CFTypeRef) -> CFTypeRef {
+    // SAFETY: the caller's guarantee.
+    match unsafe { payload(trust) } {
+        Some(Payload::Trust { chain, .. }) => certificate_array(chain),
+        _ => std::ptr::null(),
+    }
+}
+
+/// The verdict for `trust`, as [`SecTrustEvaluate`] would compute it.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+unsafe fn verdict_of(trust: CFTypeRef) -> Option<u32> {
+    // SAFETY: the caller's guarantee.
+    let Some(Payload::Trust {
+        chain,
+        options,
+        anchors,
+        anchors_only,
+    }) = (unsafe { payload(trust) })
+    else {
+        return None;
+    };
+    Some(evaluate(chain, *options, anchors.as_deref(), *anchors_only))
+}
+
+/// `OSStatus SecTrustGetResult(SecTrustRef, SecTrustResultType *, CFArrayRef *,
+/// CFDictionaryRef *)`.
+///
+/// The deprecated form of the two calls above, and the one `Netlib` uses: the
+/// verdict, the chain it was reached with, and no details.
+///
+/// # Safety
+///
+/// `trust` is null or a live object; each out-parameter is null or writable.
+pub unsafe extern "C" fn SecTrustGetResult(
+    trust: CFTypeRef,
+    result: *mut u32,
+    chain: *mut CFTypeRef,
+    details: *mut CFTypeRef,
+) -> OSStatus {
+    if !details.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { details.write(std::ptr::null()) };
+    }
+    let Some(verdict) = (unsafe { verdict_of(trust) }) else {
+        return PARAM;
+    };
+    if !result.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { result.write(verdict) };
+    }
+    if !chain.is_null() {
+        // SAFETY: writable, per the caller.
+        match unsafe { payload(trust) } {
+            Some(Payload::Trust { chain: der, .. }) => unsafe {
+                chain.write(certificate_array(der))
+            },
+            _ => unsafe { chain.write(std::ptr::null()) },
+        }
+    }
+    SUCCESS
+}
+
+/// `OSStatus SecTrustGetTrustResult(SecTrustRef, SecTrustResultType *)`.
+///
+/// # Safety
+///
+/// `trust` is null or a live object; `result` is null or writable.
+pub unsafe extern "C" fn SecTrustGetTrustResult(trust: CFTypeRef, result: *mut u32) -> OSStatus {
+    let Some(verdict) = (unsafe { verdict_of(trust) }) else {
+        return PARAM;
+    };
+    if !result.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { result.write(verdict) };
+    }
+    SUCCESS
+}
+
+/// `bool SecTrustEvaluateWithError(SecTrustRef, CFErrorRef *)`.
+///
+/// # Safety
+///
+/// `trust` is null or a live object; `error` is null or writable.
+pub unsafe extern "C" fn SecTrustEvaluateWithError(
+    trust: CFTypeRef,
+    error: *mut CFTypeRef,
+) -> bool {
+    if !error.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { error.write(std::ptr::null()) };
+    }
+    match unsafe { verdict_of(trust) } {
+        Some(verdict) => verdict == result::PROCEED || verdict == result::UNSPECIFIED,
+        None => false,
+    }
+}
+
+/// `OSStatus SecTrustSetAnchorCertificates(SecTrustRef, CFArrayRef)`.
+///
+/// Stored, and used: an anchor a caller names is an anchor this runtime verifies
+/// against, which is what makes a pinning caller's pin mean something. Null
+/// restores the built-in roots, as Apple documents.
+///
+/// # Safety
+///
+/// `trust` is null or a live object; `certificates` is null or an array of
+/// certificates.
+pub unsafe extern "C" fn SecTrustSetAnchorCertificates(
+    trust: CFTypeRef,
+    certificates: CFTypeRef,
+) -> OSStatus {
+    // SAFETY: the caller's guarantee.
+    let Some(Payload::Trust { anchors, .. }) = (unsafe { payload(trust) }) else {
+        return PARAM;
+    };
+    if certificates.is_null() {
+        *anchors = None;
+        return SUCCESS;
+    }
+    let mut ders = Vec::new();
+    // SAFETY: the caller's guarantee, and each element of a live array.
+    for certificate in unsafe { one_or_many(certificates) } {
+        match unsafe { der_of(certificate) } {
+            Some(der) => ders.push(der.to_vec()),
+            // An object that is not a certificate would be an anchor this
+            // runtime cannot check anything against.
+            None => return PARAM,
+        }
+    }
+    *anchors = Some(ders);
+    SUCCESS
+}
+
+/// `OSStatus SecTrustSetAnchorCertificatesOnly(SecTrustRef, Boolean)`.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustSetAnchorCertificatesOnly(
+    trust: CFTypeRef,
+    only: bool,
+) -> OSStatus {
+    // SAFETY: the caller's guarantee.
+    match unsafe { payload(trust) } {
+        Some(Payload::Trust { anchors_only, .. }) => {
+            *anchors_only = only;
+            SUCCESS
+        }
+        _ => PARAM,
+    }
+}
+
+/// `OSStatus SecTrustSetNetworkFetchAllowed(SecTrustRef, Boolean)`.
+///
+/// Answered success and remembered nowhere: no evaluation here fetches anything,
+/// so a policy about fetching changes no answer. The alternative - refusing -
+/// would turn a caller's optimisation into a failed trust setup.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustSetNetworkFetchAllowed(
+    trust: CFTypeRef,
+    _allow: bool,
+) -> OSStatus {
+    // SAFETY: the caller's guarantee.
+    match unsafe { payload(trust) } {
+        Some(Payload::Trust { .. }) => SUCCESS,
+        _ => PARAM,
+    }
+}
+
+/// `CFDataRef SecTrustCopyExceptions(SecTrustRef)`.
+///
+/// Null: an exception is a serialised verdict that narrows what a certificate is
+/// trusted for, and this runtime has none to hand out. A caller that gets null
+/// keeps the strict evaluation it started with.
+///
+/// # Safety
+///
+/// None beyond being called as the C function it is.
+pub unsafe extern "C" fn SecTrustCopyExceptions(_trust: CFTypeRef) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `Boolean SecTrustSetExceptions(SecTrustRef, CFDataRef)`.
+///
+/// False, because nothing was recorded: the exceptions a caller is trying to
+/// apply would loosen the evaluation, and claiming they were applied while
+/// evaluating strictly is a failure that would surface far from this call. False
+/// sends the caller back to the verdict it can see.
+///
+/// # Safety
+///
+/// Neither argument is dereferenced.
+pub unsafe extern "C" fn SecTrustSetExceptions(_trust: CFTypeRef, _exceptions: CFTypeRef) -> bool {
+    false
+}
+
+/// `kSecTrustResultValue`, the key Apple's result dictionary uses.
+const TRUST_RESULT_VALUE: &str = "TrustResultValue";
+/// `kSecTrustCertificateChain`, the other key a caller reads.
+const TRUST_CERTIFICATE_CHAIN: &str = "CertificateChain";
+
+/// `CFDictionaryRef SecTrustCopyResult(SecTrustRef)`.
+///
+/// The two keys a caller reads: the verdict as a number, and the chain as an
+/// array. Apple also reports evaluation and revocation dates, which this runtime
+/// has no facts for and does not invent.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustCopyResult(trust: CFTypeRef) -> CFTypeRef {
+    let Some(verdict) = (unsafe { verdict_of(trust) }) else {
+        return std::ptr::null();
+    };
+    // SAFETY: the caller's guarantee.
+    let Some(Payload::Trust { chain, .. }) = (unsafe { payload(trust) }) else {
+        return std::ptr::null();
+    };
+    let key_result = cf_string(TRUST_RESULT_VALUE);
+    let value_result = corefoundation::collections::new_number(
+        corefoundation::collections::Number::Integer(i64::from(verdict)),
+    );
+    let key_chain = cf_string(TRUST_CERTIFICATE_CHAIN);
+    let value_chain = certificate_array(chain);
+    let result = corefoundation::collections::new_dictionary(
+        &[(key_result, value_result), (key_chain, value_chain)],
+        corefoundation::callbacks::Policy::from_key_callbacks(),
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    for object in [key_result, value_result, key_chain, value_chain] {
+        // SAFETY: objects this call made, and the dictionary took its own
+        // references.
+        unsafe { corefoundation::api::CFRelease(object) };
+    }
+    result
+}
+
 exports::exports! {
     functions {
         "SecCertificateCreateWithData" => SecCertificateCreateWithData,
@@ -767,6 +1366,29 @@ exports::exports! {
         "SecPolicyCopyProperties" => SecPolicyCopyProperties,
         "SecCertificateCopyData" => SecCertificateCopyData,
         "SecCertificateGetData" => SecCertificateGetData,
+        "SecCertificateGetTypeID" => SecCertificateGetTypeID,
+        "SecCertificateCopyCommonName" => SecCertificateCopyCommonName,
+        "SecCertificateCopySubjectSummary" => SecCertificateCopySubjectSummary,
+        "SecCertificateCopyNormalizedIssuerSequence" => SecCertificateCopyNormalizedIssuerSequence,
+        "SecCertificateCopyNormalizedIssuerContent" => SecCertificateCopyNormalizedIssuerContent,
+        "SecCertificateCopySerialNumber" => SecCertificateCopySerialNumber,
+        "SecCertificateCopySerialNumberData" => SecCertificateCopySerialNumberData,
+        "SecCertificateCopyKey" => SecCertificateCopyKey,
+        "SecCertificateCopyPublicKey" => SecCertificateCopyPublicKey,
+        "SecCertificateAddToKeychain" => SecCertificateAddToKeychain,
+        "SecTrustGetTypeID" => SecTrustGetTypeID,
+        "SecTrustGetCertificateCount" => SecTrustGetCertificateCount,
+        "SecTrustGetCertificateAtIndex" => SecTrustGetCertificateAtIndex,
+        "SecTrustCopyCertificateChain" => SecTrustCopyCertificateChain,
+        "SecTrustGetResult" => SecTrustGetResult,
+        "SecTrustGetTrustResult" => SecTrustGetTrustResult,
+        "SecTrustEvaluateWithError" => SecTrustEvaluateWithError,
+        "SecTrustSetAnchorCertificates" => SecTrustSetAnchorCertificates,
+        "SecTrustSetAnchorCertificatesOnly" => SecTrustSetAnchorCertificatesOnly,
+        "SecTrustSetNetworkFetchAllowed" => SecTrustSetNetworkFetchAllowed,
+        "SecTrustCopyExceptions" => SecTrustCopyExceptions,
+        "SecTrustSetExceptions" => SecTrustSetExceptions,
+        "SecTrustCopyResult" => SecTrustCopyResult,
     }
 }
 

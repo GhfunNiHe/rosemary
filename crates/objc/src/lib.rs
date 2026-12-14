@@ -318,6 +318,16 @@ mod tests {
             symbol("_objc_autoreleasePoolPop"),
             symbol("objc_autoreleasePoolPop")
         );
+        // Published Mach-O spellings: the exports macro adds one leading `_`,
+        // so the `_objc_*` aliases above publish the double-underscore names.
+        let mut published = exports::Recording::default();
+        provide(&mut published);
+        for name in [
+            "__objc_autoreleasePoolPush",
+            "__objc_autoreleasePoolPop",
+        ] {
+            assert!(published.symbols().contains(&name), "not published: {name}");
+        }
     }
 
     #[test]

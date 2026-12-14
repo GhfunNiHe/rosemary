@@ -107,6 +107,8 @@ const P: T = T::Pointer;
 
 /// The runtime surface a guest reaches, **sorted by name**.
 pub(super) static RUNTIME: &[Runtime] = &[
+    rt!("_objc_autoreleasePoolPop", V, P),
+    rt!("_objc_autoreleasePoolPush", P),
     // What a Swift runtime asks of this one. A Swift class's metadata stays the
     // guest's, so the class handed to `_objc_realizeClassFromSwift` crosses
     // untranslated.

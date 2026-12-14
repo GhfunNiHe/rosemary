@@ -1352,6 +1352,63 @@ unsafe fn digest_bytes(algorithm: u32, input: &[u8], output: &mut [u8]) -> bool 
     true
 }
 
+/// The digest algorithms a caller outside this module can name.
+///
+/// `MD2` is missing on purpose: `CC_MD2` exists, but [`digest_bytes`] never grew
+/// a case for it, and an algorithm that answers nothing is better absent than
+/// silently refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Digest {
+    Md5,
+    Sha1,
+    Sha224,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl Digest {
+    /// CommonCrypto's own number for it, the `kCCHmacAlg*` family that
+    /// `digest_bytes` dispatches on.
+    fn number(self) -> u32 {
+        match self {
+            Digest::Md5 => KCC_HMAC_ALG_MD5,
+            Digest::Sha1 => KCC_HMAC_ALG_SHA1,
+            Digest::Sha224 => KCC_HMAC_ALG_SHA224,
+            Digest::Sha256 => KCC_HMAC_ALG_SHA256,
+            Digest::Sha384 => KCC_HMAC_ALG_SHA384,
+            Digest::Sha512 => KCC_HMAC_ALG_SHA512,
+        }
+    }
+
+    /// The digest's length in bytes.
+    pub fn len(self) -> usize {
+        match self {
+            Digest::Md5 => CC_MD5_DIGEST_LENGTH,
+            Digest::Sha1 => CC_SHA1_DIGEST_LENGTH,
+            Digest::Sha224 => CC_SHA224_DIGEST_LENGTH,
+            Digest::Sha256 => CC_SHA256_DIGEST_LENGTH,
+            Digest::Sha384 => CC_SHA384_DIGEST_LENGTH,
+            Digest::Sha512 => CC_SHA512_DIGEST_LENGTH,
+        }
+    }
+}
+
+/// One hash of `input`.
+///
+/// Public because Security's CSSM layer answers `CSSM_DigestData*` and has to
+/// compute the same algorithms, and the alternative - looking this crate's
+/// export up by name and calling through the address - would be a cast per call
+/// and a second table to keep true.
+pub fn digest(kind: Digest, input: &[u8]) -> Vec<u8> {
+    let mut output = vec![0u8; kind.len()];
+    // SAFETY: `digest_bytes` writes exactly its algorithm's length for a known
+    // algorithm, and the buffer is that long.
+    let written = unsafe { digest_bytes(kind.number(), input, &mut output) };
+    debug_assert!(written, "a digest this module names is one it implements");
+    output
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct HmacContext {

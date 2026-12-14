@@ -338,9 +338,13 @@ mod tests {
                     "{name} is both a passthrough and a substitution"
                 );
                 // Promotable exactly when it also cannot dispatch.
+                // `abi_of` asks its question about the C name, not the Mach-O
+                // spelling: a `_`-prefixed row is an alias that only the
+                // synthetic dylib publishes, and it is never promoted.
+                let c_name = name.strip_prefix('_').unwrap_or(name);
                 assert_eq!(
-                    abi_of(name).is_some(),
-                    NEVER_DISPATCHES.binary_search(&name).is_ok(),
+                    abi_of(c_name).is_some(),
+                    NEVER_DISPATCHES.binary_search(&c_name).is_ok(),
                     "{name}"
                 );
             }
