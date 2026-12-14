@@ -28,8 +28,11 @@ mod cell;
 pub mod cgcontext;
 pub mod cgevent;
 pub mod cgfont;
+pub mod cggradient;
 pub mod cgpaint;
 pub mod cgpath;
+pub mod cgpdf;
+pub mod cgtransform;
 pub mod classes;
 mod collection;
 pub mod color;
@@ -237,6 +240,8 @@ exports::exports! {
         "CGDisplayRegisterReconfigurationCallback" => screen::CGDisplayRegisterReconfigurationCallback,
         "CGDisplayRemoveReconfigurationCallback" => screen::CGDisplayRemoveReconfigurationCallback,
         "CGGetDisplaysWithRect" => screen::CGGetDisplaysWithRect,
+        "CGGetDisplaysWithPoint" => screen::CGGetDisplaysWithPoint,
+        "CGWindowListCopyWindowInfo" => screen::CGWindowListCopyWindowInfo,
         "CGDisplayCreateUUIDFromDisplayID" => screen::CGDisplayCreateUUIDFromDisplayID,
         "CGDisplayGetDisplayIDFromUUID" => screen::CGDisplayGetDisplayIDFromUUID,
         "NSBitsPerSampleFromDepth" => screen::NSBitsPerSampleFromDepth,
@@ -275,6 +280,7 @@ exports::exports! {
         "CGGetLastMouseDelta" => cgevent::CGGetLastMouseDelta,
         "CGEventSourceFlagsState" => cgevent::CGEventSourceFlagsState,
         "CGEventSourceCounterForEventType" => cgevent::CGEventSourceCounterForEventType,
+        "CGEventSourceSecondsSinceLastEventType" => cgevent::CGEventSourceSecondsSinceLastEventType,
         "CGEventTapCreate" => cgevent::CGEventTapCreate,
         "CGDisplayModeCopyPixelEncoding" => screen::CGDisplayModeCopyPixelEncoding,
         "CGColorSpaceCreateWithName" => graphics::CGColorSpaceCreateWithName,
@@ -302,6 +308,44 @@ exports::exports! {
         "CGImageGetBitsPerComponent" => graphics::CGImageGetBitsPerComponent,
         "CGImageGetAlphaInfo" => graphics::CGImageGetAlphaInfo,
         "CGImageGetColorSpace" => graphics::CGImageGetColorSpace,
+        "CGImageGetBitmapInfo" => graphics::CGImageGetBitmapInfo,
+        "CGImageGetBitsPerPixel" => graphics::CGImageGetBitsPerPixel,
+        "CGImageGetBytesPerRow" => graphics::CGImageGetBytesPerRow,
+        "CGImageGetDataProvider" => graphics::CGImageGetDataProvider,
+        "CGImageGetDecode" => graphics::CGImageGetDecode,
+        "CGImageGetRenderingIntent" => graphics::CGImageGetRenderingIntent,
+        "CGImageGetShouldInterpolate" => graphics::CGImageGetShouldInterpolate,
+        "CGImageCreateCopy" => graphics::CGImageCreateCopy,
+        "CGImageCreateWithJPEGDataProvider" => graphics::CGImageCreateWithJPEGDataProvider,
+        "CGImageCreateWithMask" => graphics::CGImageCreateWithMask,
+        "CGImageCreateWithMaskingColors" => graphics::CGImageCreateWithMaskingColors,
+        "CGDataProviderCopyData" => graphics::CGDataProviderCopyData,
+        "CGDataProviderCreateDirect" => graphics::CGDataProviderCreateDirect,
+        "CGDataProviderCreateSequential" => graphics::CGDataProviderCreateSequential,
+        "CGDataProviderCreateWithFilename" => graphics::CGDataProviderCreateWithFilename,
+        "CGDataProviderCreateWithURL" => graphics::CGDataProviderCreateWithURL,
+        "CGDataProviderRetain" => graphics::CGDataProviderRetain,
+        "CGDataConsumerCreate" => graphics::CGDataConsumerCreate,
+        "CGDataConsumerCreateWithCFData" => graphics::CGDataConsumerCreateWithCFData,
+        "CGDataConsumerRelease" => graphics::CGDataConsumerRelease,
+        "CGDataConsumerRetain" => graphics::CGDataConsumerRetain,
+        "CGImageSourceCreateWithURL" => graphics::CGImageSourceCreateWithURL,
+        "CGImageSourceCreateWithDataProvider" => graphics::CGImageSourceCreateWithDataProvider,
+        "CGImageSourceCreateIncremental" => graphics::CGImageSourceCreateIncremental,
+        "CGImageSourceUpdateData" => graphics::CGImageSourceUpdateData,
+        "CGImageSourceGetCount" => graphics::CGImageSourceGetCount,
+        "CGImageSourceGetStatusAtIndex" => graphics::CGImageSourceGetStatusAtIndex,
+        "CGImageSourceGetType" => graphics::CGImageSourceGetType,
+        "CGImageSourceCopyProperties" => graphics::CGImageSourceCopyProperties,
+        "CGImageSourceCopyPropertiesAtIndex" => graphics::CGImageSourceCopyPropertiesAtIndex,
+        "CGImageSourceRemoveCacheAtIndex" => graphics::CGImageSourceRemoveCacheAtIndex,
+        "CGImageSourceCreateThumbnailAtIndex" => graphics::CGImageSourceCreateThumbnailAtIndex,
+        "CGImageDestinationCreateWithURL" => graphics::CGImageDestinationCreateWithURL,
+        "CGImageDestinationAddImage" => graphics::CGImageDestinationAddImage,
+        "CGImageDestinationSetProperties" => graphics::CGImageDestinationSetProperties,
+        "CGImageDestinationFinalize" => graphics::CGImageDestinationFinalize,
+        "CGColorSpaceCreateIndexed" => graphics::CGColorSpaceCreateIndexed,
+        "CGColorSpaceRetain" => graphics::CGColorSpaceRetain,
         "CGImageSourceCreateWithData" => graphics::CGImageSourceCreateWithData,
         "CGImageSourceCopyTypeIdentifiers" => graphics::CGImageSourceCopyTypeIdentifiers,
         "CGImageDestinationCopyTypeIdentifiers" => graphics::CGImageDestinationCopyTypeIdentifiers,
@@ -338,6 +382,12 @@ exports::exports! {
         "CGRectIntegral" => geometry::CGRectIntegral,
         "CGRectIsEmpty" => geometry::CGRectIsEmpty,
         "CGRectIntersection" => geometry::CGRectIntersection,
+        "CGRectUnion" => geometry::CGRectUnion,
+        "CGRectIntersectsRect" => geometry::CGRectIntersectsRect,
+        "CGRectIsNull" => geometry::CGRectIsNull,
+        "CGRectIsInfinite" => geometry::CGRectIsInfinite,
+        "CGRectStandardize" => geometry::CGRectStandardize,
+        "CGRectMakeWithDictionaryRepresentation" => geometry::CGRectMakeWithDictionaryRepresentation,
         "CGRectContainsPoint" => geometry::CGRectContainsPoint,
         "CGRectContainsRect" => geometry::CGRectContainsRect,
         "NSContainsRect" => geometry::NSContainsRect,
@@ -404,6 +454,9 @@ exports::exports! {
         cgcontext,
         cgpath,
         cgpaint,
+        cggradient,
+        cgpdf,
+        cgtransform,
     }
 }
 
@@ -414,8 +467,6 @@ pub fn ns_app_cell() -> u64 {
 // CoreGraphics exports these structures themselves, rather than pointers to
 // them. A guest loads their addresses from its GOT and copies the fields.
 static CG_AFFINE_TRANSFORM_IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-/// `{{-CGFLOAT_MAX / 2, -CGFLOAT_MAX / 2}, {CGFLOAT_MAX, CGFLOAT_MAX}}`.
-static CG_RECT_INFINITE: [f64; 4] = [f64::MAX / -2.0, f64::MAX / -2.0, f64::MAX, f64::MAX];
 
 pub fn data_symbols() -> Vec<(String, u64)> {
     bootstrap();
@@ -432,7 +483,14 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     ));
     out.push((
         "_CGRectInfinite".to_string(),
-        CG_RECT_INFINITE.as_ptr() as usize as u64,
+        geometry::CG_RECT_INFINITE_DATA.as_ptr() as usize as u64,
+    ));
+    // `CGRectNull` is `{{INFINITY, INFINITY}, {0, 0}}`, read in place for the
+    // same reason: OfficeArt's initializer copies its 32 bytes through the GOT
+    // slot, so a cell holding a pointer would fault inside the guest instead.
+    out.push((
+        "_CGRectNull".to_string(),
+        geometry::CG_RECT_NULL_DATA.as_ptr() as usize as u64,
     ));
     let srgb = foundation::notification::name_object("kCGColorSpaceSRGB");
     out.push((
@@ -667,6 +725,66 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ),
     // SDL's GPU swapchain table reads it whenever the OS version says it exists.
     ("_kCGColorSpaceITUR_2100_PQ", "kCGColorSpaceITUR_2100_PQ"),
+    // The other colour-space names, whose value is the symbol's own name.
+    ("_kCGColorSpaceGenericCMYK", "kCGColorSpaceGenericCMYK"),
+    ("_kCGColorSpaceGenericGray", "kCGColorSpaceGenericGray"),
+    (
+        "_kCGColorSpaceGenericRGBLinear",
+        "kCGColorSpaceGenericRGBLinear",
+    ),
+    // ImageIO's option keys are spelled with the prefix, unlike the property
+    // keys below: an options dictionary prints as `kCGImageSourceShouldCache`,
+    // a property dictionary as `PixelWidth`.
+    ("_kCGImageSourceShouldCache", "kCGImageSourceShouldCache"),
+    (
+        "_kCGImageSourceShouldCacheImmediately",
+        "kCGImageSourceShouldCacheImmediately",
+    ),
+    (
+        "_kCGImageSourceCreateThumbnailFromImageAlways",
+        "kCGImageSourceCreateThumbnailFromImageAlways",
+    ),
+    (
+        "_kCGImageSourceCreateThumbnailWithTransform",
+        "kCGImageSourceCreateThumbnailWithTransform",
+    ),
+    (
+        "_kCGImageSourceThumbnailMaxPixelSize",
+        "kCGImageSourceThumbnailMaxPixelSize",
+    ),
+    (
+        "_kCGImageSourceSubsampleFactor",
+        "kCGImageSourceSubsampleFactor",
+    ),
+    (
+        "_kCGImageDestinationLossyCompressionQuality",
+        "kCGImageDestinationLossyCompressionQuality",
+    ),
+    // Property keys, in the spelling ImageIO puts in the dictionaries it
+    // returns; the GIF dictionary is the one that is not its own name.
+    ("_kCGImagePropertyPixelWidth", "PixelWidth"),
+    ("_kCGImagePropertyPixelHeight", "PixelHeight"),
+    ("_kCGImagePropertyOrientation", "Orientation"),
+    ("_kCGImagePropertyHasAlpha", "HasAlpha"),
+    ("_kCGImagePropertyDPIWidth", "DPIWidth"),
+    ("_kCGImagePropertyDPIHeight", "DPIHeight"),
+    ("_kCGImagePropertyGIFDictionary", "{GIF}"),
+    ("_kCGImagePropertyGIFLoopCount", "LoopCount"),
+    ("_kCGImagePropertyGIFDelayTime", "DelayTime"),
+    (
+        "_kCGImagePropertyGIFUnclampedDelayTime",
+        "UnclampedDelayTime",
+    ),
+    ("_kCGImagePropertyGIFHasGlobalColorMap", "HasGlobalColorMap"),
+    // A PDF context's page media box.
+    ("_kCGPDFContextMediaBox", "MediaBox"),
+    // The keys of a window-list entry; their value is the name itself.
+    ("_kCGWindowNumber", "kCGWindowNumber"),
+    ("_kCGWindowOwnerName", "kCGWindowOwnerName"),
+    ("_kCGWindowOwnerPID", "kCGWindowOwnerPID"),
+    ("_kCGWindowBounds", "kCGWindowBounds"),
+    ("_kCGWindowAlpha", "kCGWindowAlpha"),
+    ("_kCGWindowSharingState", "kCGWindowSharingState"),
     (
         "_kCGDisplayShowDuplicateLowResolutionModes",
         "kCGDisplayShowDuplicateLowResolutionModes",
