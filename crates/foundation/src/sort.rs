@@ -196,7 +196,7 @@ unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: *const c_voi
 fn sorted(values: &[CFTypeRef], descriptors: Id) -> Vec<CFTypeRef> {
     // SAFETY: an array or nil.
     let descriptors: Vec<Id> =
-        unsafe { corefoundation::collections::array(descriptors as CFTypeRef) }
+        unsafe { corefoundation::collections::array_view(descriptors as CFTypeRef) }
             .map(|a| a.values.iter().map(|v| *v as Id).collect())
             .unwrap_or_default();
     let sel = objc::sel::get("compareObject:toObject:");
@@ -220,8 +220,8 @@ fn sorted(values: &[CFTypeRef], descriptors: Id) -> Vec<CFTypeRef> {
 
 unsafe extern "C" fn sorted_array(receiver: Id, _sel: Sel, descriptors: Id) -> Id {
     // SAFETY: an array.
-    let values = unsafe { corefoundation::collections::array(receiver as CFTypeRef) }
-        .map(|a| a.values.clone())
+    let values = unsafe { corefoundation::collections::array_view(receiver as CFTypeRef) }
+        .map(|a| a.values.to_vec())
         .unwrap_or_default();
     let values = sorted(&values, descriptors);
     // SAFETY: a fresh array follows the convenience-constructor rule.

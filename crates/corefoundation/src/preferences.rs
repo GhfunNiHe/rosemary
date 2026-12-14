@@ -527,8 +527,8 @@ pub unsafe extern "C" fn CFPreferencesCopyMultiple(
     };
     let keys = if keys.is_null() { owned_keys } else { keys };
     let mut pairs = Vec::new();
-    if let Some(keys) = unsafe { crate::collections::array(keys) } {
-        for &key in &keys.values {
+    if let Some(keys) = unsafe { crate::collections::array_view(keys) } {
+        for &key in keys.values {
             let value = unsafe { CFPreferencesCopyValue(key, application, user, host) };
             if !value.is_null() {
                 pairs.push((key, value));
@@ -569,8 +569,8 @@ pub unsafe extern "C" fn CFPreferencesSetMultiple(
     _user: CFTypeRef,
     _host: CFTypeRef,
 ) {
-    if let Some(remove) = unsafe { crate::collections::array(keys_to_remove) } {
-        for key in remove.values.clone() {
+    if let Some(remove) = unsafe { crate::collections::array_view(keys_to_remove) } {
+        for &key in remove.values {
             // SAFETY: a key from the caller's array and the caller's domain.
             unsafe { CFPreferencesSetAppValue(key, std::ptr::null(), application) };
         }

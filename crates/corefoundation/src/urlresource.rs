@@ -580,11 +580,11 @@ pub unsafe extern "C" fn CFURLCopyResourcePropertiesForKeys(
         return std::ptr::null();
     };
     // SAFETY: as above - a `CFArray` or null.
-    let Some(keys) = (unsafe { crate::collections::array(keys) }) else {
+    let Some(keys) = (unsafe { crate::collections::array_view(keys) }) else {
         return std::ptr::null();
     };
     let mut pairs: Vec<(CFTypeRef, CFTypeRef)> = Vec::new();
-    for key in keys.values.clone() {
+    for &key in keys.values {
         // SAFETY: a value from the caller's array.
         let Some(name) = (unsafe { text_of(key) }) else {
             continue;

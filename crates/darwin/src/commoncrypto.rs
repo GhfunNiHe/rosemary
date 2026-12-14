@@ -8,19 +8,27 @@ use des::{Des, TdesEde3};
 use rc2::Rc2;
 use rc4::Rc4;
 
+use sha1::{Digest as _, Sha1};
+use sha2::{Sha224, Sha256, Sha384, Sha512};
+
 const CC_MD5_DIGEST_LENGTH: usize = 16;
 const CC_SHA1_DIGEST_LENGTH: usize = 20;
+const CC_MD2_DIGEST_LENGTH: usize = 16;
+const CC_MD4_DIGEST_LENGTH: usize = 16;
 const CC_SHA224_DIGEST_LENGTH: usize = 28;
 const CC_SHA256_DIGEST_LENGTH: usize = 32;
 const CC_SHA384_DIGEST_LENGTH: usize = 48;
 const CC_SHA512_DIGEST_LENGTH: usize = 64;
 
 const CC_MD5_BLOCK_BYTES: usize = 64;
+const CC_MD2_BLOCK_BYTES: usize = 48;
+const CC_MD4_BLOCK_BYTES: usize = 64;
 const CC_SHA1_BLOCK_BYTES: usize = 64;
 const CC_SHA256_BLOCK_BYTES: usize = 64;
 const CC_SHA512_BLOCK_BYTES: usize = 128;
 
 const MD5_INITIAL_STATE: [u32; 4] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
+const MD4_INITIAL_STATE: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
 const SHA1_INITIAL_STATE: [u32; 5] = [
     0x6745_2301,
     0xEFCD_AB89,
@@ -73,6 +81,23 @@ const SHA512_INITIAL_STATE: [u64; 8] = [
 const PADDING_MARKER: u8 = 0x80;
 const BITS_PER_BYTE: u128 = u8::BITS as u128;
 
+/// The RFC 1319 S table: a fixed permutation of 0..=255.
+const MD2_S: [u8; 256] = [
+    41, 46, 67, 201, 162, 216, 124, 1, 61, 54, 84, 161, 236, 240, 6, 19, 98, 167, 5, 243, 192, 199,
+    115, 140, 152, 147, 43, 217, 188, 76, 130, 202, 30, 155, 87, 60, 253, 212, 224, 22, 103, 66,
+    111, 24, 138, 23, 229, 18, 190, 78, 196, 214, 218, 158, 222, 73, 160, 251, 245, 142, 187, 47,
+    238, 122, 169, 104, 121, 145, 21, 178, 7, 63, 148, 194, 16, 137, 11, 34, 95, 33, 128, 127, 93,
+    154, 90, 144, 50, 39, 53, 62, 204, 231, 191, 247, 151, 3, 255, 25, 48, 179, 72, 165, 181, 209,
+    215, 94, 146, 42, 172, 86, 170, 198, 79, 184, 56, 210, 150, 164, 125, 182, 118, 252, 107, 226,
+    156, 116, 4, 241, 69, 157, 112, 89, 100, 113, 135, 32, 134, 91, 207, 101, 230, 45, 168, 2, 27,
+    96, 37, 173, 174, 176, 185, 246, 28, 70, 97, 105, 52, 64, 126, 15, 85, 71, 163, 35, 221, 81,
+    175, 58, 195, 92, 249, 206, 186, 197, 234, 38, 44, 83, 13, 110, 133, 40, 132, 9, 211, 223, 205,
+    244, 65, 129, 77, 82, 106, 220, 55, 200, 108, 193, 171, 250, 36, 225, 123, 8, 12, 189, 177, 74,
+    120, 136, 149, 139, 227, 99, 232, 109, 233, 203, 213, 254, 59, 0, 29, 57, 242, 239, 183, 14,
+    102, 88, 208, 228, 166, 119, 114, 248, 235, 117, 75, 10, 49, 68, 80, 180, 143, 237, 31, 26,
+    219, 153, 141, 51, 159, 17, 131, 20,
+];
+
 /// The guest's CC_*_CTX holds all digest state, so contexts can be copied and dropped freely.
 trait DigestContext<const BLOCK: usize>: Copy {
     const LENGTH_FIELD_BYTES: usize;
@@ -91,6 +116,26 @@ struct Md5Context {
     state: [u32; 4],
     bit_count: [u32; 2],
     data: [u8; CC_MD5_BLOCK_BYTES],
+    num: u32,
+}
+
+/// `CC_MD2_CTX`: state[16], count[2], data[16].
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Md2Context {
+    state: [u8; 16],
+    checksum: [u8; 16],
+    count: [u8; 2],
+    data: [u8; CC_MD2_BLOCK_BYTES],
+}
+
+/// `CC_MD4_CTX`: A-D, Nl, Nh, data[16], num (same layout as Apple's CC_MD4_CTX).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Md4Context {
+    state: [u32; 4],
+    bit_count: [u32; 2],
+    data: [u8; CC_MD4_BLOCK_BYTES],
     num: u32,
 }
 
@@ -133,6 +178,183 @@ fn join_u32(words: [u32; 2]) -> u128 {
 
 fn buffered_bytes<const BLOCK: usize>(bits: u128) -> usize {
     ((bits / BITS_PER_BYTE) % BLOCK as u128) as usize
+}
+
+impl Md2Context {
+    fn new() -> Self {
+        Self {
+            state: [0; 16],
+            checksum: [0; 16],
+            count: [0; 2],
+            data: [0; CC_MD2_BLOCK_BYTES],
+        }
+    }
+
+    fn absorb(&mut self, mut input: &[u8]) {
+        // Finish a partially filled block first.
+        if self.count[0] != 0 {
+            let used = self.count[0] as usize;
+            let taken = input.len().min(CC_MD2_BLOCK_BYTES - used);
+            self.data[used..used + taken].copy_from_slice(&input[..taken]);
+            input = &input[taken..];
+            if used + taken == CC_MD2_BLOCK_BYTES {
+                let block = self.data;
+                self.compress(&block);
+                self.count[0] = 0;
+            } else {
+                self.count[0] = (used + taken) as u8;
+                return;
+            }
+        }
+        while input.len() >= CC_MD2_BLOCK_BYTES {
+            let mut block = [0u8; CC_MD2_BLOCK_BYTES];
+            block.copy_from_slice(&input[..CC_MD2_BLOCK_BYTES]);
+            self.compress(&block);
+            input = &input[CC_MD2_BLOCK_BYTES..];
+        }
+        self.data[..input.len()].copy_from_slice(input);
+        self.count[0] = input.len() as u8;
+    }
+
+    fn compress(&mut self, block: &[u8; CC_MD2_BLOCK_BYTES]) {
+        // MD2 works on a 48-byte state: first 16 bytes are the digest, the next
+        // 16 the current block, and the last 16 their pairwise XOR.
+        let mut x = [0u8; 48];
+        x[..16].copy_from_slice(&self.state);
+        x[16..32].copy_from_slice(&block[..16]);
+        for i in 0..16 {
+            x[32 + i] = x[16 + i] ^ x[i];
+        }
+
+        let mut t = 0u8;
+        for round in 0..18u8 {
+            for byte in x.iter_mut() {
+                *byte ^= MD2_S[t as usize];
+                t = *byte;
+            }
+            t = t.wrapping_add(round);
+        }
+        self.state.copy_from_slice(&x[..16]);
+
+        let mut last = self.checksum[15];
+        for i in 0..16 {
+            self.checksum[i] ^= MD2_S[(block[i] ^ last) as usize];
+            last = self.checksum[i];
+        }
+    }
+
+    fn finish(mut self, output: &mut [u8]) {
+        let count = self.count[0] as usize;
+        let mut block = [0u8; CC_MD2_BLOCK_BYTES];
+        block[..count].copy_from_slice(&self.data[..count]);
+        block[count] = PADDING_MARKER;
+        block[count + 1..CC_MD2_BLOCK_BYTES - 1].fill(0);
+        block[CC_MD2_BLOCK_BYTES - 1] = count as u8;
+        self.compress(&block);
+        let mut checksum_block = [0u8; CC_MD2_BLOCK_BYTES];
+        checksum_block[..16].copy_from_slice(&self.checksum);
+        self.compress(&checksum_block);
+        output[..CC_MD2_DIGEST_LENGTH].copy_from_slice(&self.state);
+    }
+
+}
+
+impl Md4Context {
+    fn new() -> Self {
+        Self {
+            state: MD4_INITIAL_STATE,
+            bit_count: [0; 2],
+            data: [0; CC_MD4_BLOCK_BYTES],
+            num: 0,
+        }
+    }
+}
+
+impl DigestContext<CC_MD4_BLOCK_BYTES> for Md4Context {
+    const LENGTH_FIELD_BYTES: usize = size_of::<u64>();
+    fn message_bits(&self) -> u128 {
+        join_u32(self.bit_count)
+    }
+    fn set_message_bits(&mut self, bits: u128) {
+        self.bit_count = split_u64(bits);
+        self.num = buffered_bytes::<CC_MD4_BLOCK_BYTES>(bits) as u32;
+    }
+    fn buffer(&mut self) -> &mut [u8; CC_MD4_BLOCK_BYTES] {
+        &mut self.data
+    }
+    fn compress(&mut self, blocks: &[[u8; CC_MD4_BLOCK_BYTES]]) {
+        for block in blocks {
+            let mut x = [0u32; 16];
+            for (word, bytes) in x.iter_mut().zip(block.chunks_exact(4)) {
+                *word = u32::from_le_bytes(bytes.try_into().unwrap());
+            }
+            let [mut a, mut b, mut c, mut d] = self.state;
+
+            // Round 1: F = (b & c) | (!b & d).
+            for i in (0..16).step_by(4) {
+                let (na, nb, nc, nd) = md4_round(a, b, c, d, x[i], 3, 0);
+                let (na, nb, nc, nd) = md4_round(na, nb, nc, nd, x[i + 1], 7, 0);
+                let (na, nb, nc, nd) = md4_round(na, nb, nc, nd, x[i + 2], 11, 0);
+                (a, b, c, d) = md4_round(na, nb, nc, nd, x[i + 3], 19, 0);
+            }
+            // Round 2: G = (b & c) | (b & d) | (c & d).
+            for i in 0..16 {
+                let idx = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15][i];
+                let shift = [3, 5, 9, 13][i % 4];
+                let (na, nb, nc, nd) = md4_round_g(a, b, c, d, x[idx], shift, 0x5a82_7999);
+                (a, b, c, d) = (na, nb, nc, nd);
+            }
+            // Round 3: H = b ^ c ^ d.
+            for i in 0..16 {
+                let idx = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15][i];
+                let shift = [3, 9, 11, 15][i % 4];
+                let (na, nb, nc, nd) = md4_round_h(a, b, c, d, x[idx], shift, 0x6ed9_eba1);
+                (a, b, c, d) = (na, nb, nc, nd);
+            }
+            self.state[0] = self.state[0].wrapping_add(a);
+            self.state[1] = self.state[1].wrapping_add(b);
+            self.state[2] = self.state[2].wrapping_add(c);
+            self.state[3] = self.state[3].wrapping_add(d);
+        }
+    }
+    fn write_length(field: &mut [u8], bits: u128) {
+        field.copy_from_slice(&(bits as u64).to_le_bytes());
+    }
+    fn write_digest(&self, output: &mut [u8]) {
+        for (bytes, word) in output.chunks_exact_mut(4).zip(self.state) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+fn md4_round(a: u32, b: u32, c: u32, d: u32, x: u32, shift: u32, k: u32) -> (u32, u32, u32, u32) {
+    let next = a
+        .wrapping_add((b & c) | (!b & d))
+        .wrapping_add(x)
+        .wrapping_add(k)
+        .rotate_left(shift);
+    (d, next, b, c)
+}
+
+#[inline]
+fn md4_round_g(a: u32, b: u32, c: u32, d: u32, x: u32, shift: u32, k: u32) -> (u32, u32, u32, u32) {
+    let next = a
+        .wrapping_add((b & c) | (b & d) | (c & d))
+        .wrapping_add(x)
+        .wrapping_add(k)
+        .rotate_left(shift);
+    (d, next, b, c)
+}
+
+#[inline]
+fn md4_round_h(a: u32, b: u32, c: u32, d: u32, x: u32, shift: u32, k: u32) -> (u32, u32, u32, u32) {
+    let next = a
+        .wrapping_add(b ^ c ^ d)
+        .wrapping_add(x)
+        .wrapping_add(k)
+        .rotate_left(shift);
+    (d, next, b, c)
 }
 
 impl Md5Context {
@@ -362,6 +584,46 @@ unsafe fn final_<const BLOCK: usize, C: DigestContext<BLOCK>>(
     1
 }
 
+unsafe fn md2_update(context: *mut c_void, input: *const c_void, len: u32) -> i32 {
+    let Some(input) = (unsafe { guest_input(input, len) }) else {
+        return 0;
+    };
+    if context.is_null() {
+        return 0;
+    }
+    let context = context.cast::<Md2Context>();
+    let mut state = unsafe { context.read_unaligned() };
+    state.absorb(input);
+    unsafe { context.write_unaligned(state) };
+    1
+}
+
+unsafe extern "C" fn md2_init(context: *mut c_void) -> i32 {
+    unsafe { init::<Md2Context>(context, Md2Context::new()) }
+}
+
+unsafe extern "C" fn md2_final(output: *mut u8, context: *mut c_void) -> i32 {
+    if output.is_null() || context.is_null() {
+        return 0;
+    }
+    let state = unsafe { context.cast::<Md2Context>().read_unaligned() };
+    state.finish(unsafe { std::slice::from_raw_parts_mut(output, CC_MD2_DIGEST_LENGTH) });
+    1
+}
+
+unsafe extern "C" fn md2(input: *const c_void, len: u32, output: *mut u8) -> *mut u8 {
+    let Some(input) = (unsafe { guest_input(input, len) }) else {
+        return std::ptr::null_mut();
+    };
+    if output.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut context = Md2Context::new();
+    context.absorb(input);
+    context.finish(unsafe { std::slice::from_raw_parts_mut(output, CC_MD2_DIGEST_LENGTH) });
+    output
+}
+
 macro_rules! digest_api {
     ($i:ident, $u:ident, $f:ident, $one:ident, $context:ty, $initial:expr, $length:expr) => {
         unsafe extern "C" fn $i(context: *mut c_void) -> i32 {
@@ -389,6 +651,15 @@ macro_rules! digest_api {
         }
     };
 }
+digest_api!(
+    md4_init,
+    md4_update,
+    md4_final,
+    md4,
+    Md4Context,
+    Md4Context::new(),
+    CC_MD4_DIGEST_LENGTH
+);
 digest_api!(
     md5_init,
     md5_update,
@@ -467,6 +738,17 @@ const KCC_BUFFER_TOO_SMALL: i32 = -4301;
 const KCC_ALIGNMENT_ERROR: i32 = -4303;
 const KCC_DECODE_ERROR: i32 = -4304;
 const KCC_UNIMPLEMENTED: i32 = -4305;
+
+/// CommonCrypto algorithm selectors, as declared in `CommonDigest.h` / `CommonHMAC.h`.
+const KCC_HMAC_ALG_MD5: u32 = 0;
+const KCC_HMAC_ALG_SHA1: u32 = 1;
+const KCC_HMAC_ALG_SHA256: u32 = 2;
+const KCC_HMAC_ALG_SHA384: u32 = 3;
+const KCC_HMAC_ALG_SHA512: u32 = 4;
+const KCC_HMAC_ALG_SHA224: u32 = 5;
+
+const KCC_PBKDF2: u32 = 2;
+
 const KCC_ENCRYPT: u32 = 0;
 const KCC_DECRYPT: u32 = 1;
 const KCC_OPTION_PKCS7_PADDING: u32 = 1;
@@ -1014,8 +1296,265 @@ unsafe extern "C" fn crypt(
     }
     status
 }
+fn hash_len(algorithm: u32) -> Option<u32> {
+    match algorithm {
+        KCC_HMAC_ALG_MD5 => Some(16),
+        KCC_HMAC_ALG_SHA1 => Some(20),
+        KCC_HMAC_ALG_SHA224 => Some(28),
+        KCC_HMAC_ALG_SHA256 => Some(32),
+        KCC_HMAC_ALG_SHA384 => Some(48),
+        KCC_HMAC_ALG_SHA512 => Some(64),
+        _ => None,
+    }
+}
+
+unsafe fn digest_bytes(algorithm: u32, input: &[u8], output: &mut [u8]) -> bool {
+    match algorithm {
+        KCC_HMAC_ALG_MD5 => {
+            use md5::Digest as _;
+            if output.len() < 16 {
+                return false;
+            }
+            output[..16].copy_from_slice(&md5::Md5::digest(input));
+        }
+        KCC_HMAC_ALG_SHA1 => {
+            if output.len() < 20 {
+                return false;
+            }
+            output[..20].copy_from_slice(&Sha1::digest(input));
+        }
+        KCC_HMAC_ALG_SHA224 => {
+            if output.len() < 28 {
+                return false;
+            }
+            output[..28].copy_from_slice(&Sha224::digest(input));
+        }
+        KCC_HMAC_ALG_SHA256 => {
+            if output.len() < 32 {
+                return false;
+            }
+            output[..32].copy_from_slice(&Sha256::digest(input));
+        }
+        KCC_HMAC_ALG_SHA384 => {
+            if output.len() < 48 {
+                return false;
+            }
+            output[..48].copy_from_slice(&Sha384::digest(input));
+        }
+        KCC_HMAC_ALG_SHA512 => {
+            if output.len() < 64 {
+                return false;
+            }
+            output[..64].copy_from_slice(&Sha512::digest(input));
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HmacContext {
+    algorithm: u32,
+    key: [u8; 128],
+    key_len: usize,
+    inner: [u8; 128],
+    inner_len: usize,
+    outer: [u8; 128],
+}
+
+const HMAC_BLOCK_LENGTHS: [usize; 6] = [64, 64, 64, 64, 128, 64];
+
+unsafe extern "C" fn hmac_init(
+    context: *mut c_void,
+    algorithm: u32,
+    key: *const c_void,
+    key_length: usize,
+) {
+    if context.is_null() || (key.is_null() && key_length != 0) {
+        return;
+    }
+    let Some(&block) = HMAC_BLOCK_LENGTHS.get(algorithm as usize) else {
+        return;
+    };
+    let Some(digest_len) = hash_len(algorithm) else {
+        return;
+    };
+    let key = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_length) };
+    let mut effective = vec![0u8; block];
+    if key.len() > block {
+        let mut hash = [0u8; 64];
+        if !unsafe { digest_bytes(algorithm, key, &mut hash) } {
+            return;
+        }
+        effective[..digest_len as usize].copy_from_slice(&hash[..digest_len as usize]);
+    } else {
+        effective[..key.len()].copy_from_slice(key);
+    }
+    let mut state = HmacContext {
+        algorithm,
+        key: [0; 128],
+        key_len: 0,
+        inner: [0x36; 128],
+        inner_len: block,
+        outer: [0x5c; 128],
+    };
+    for (pad, byte) in state.inner[..block].iter_mut().zip(effective.iter()) {
+        *pad ^= byte;
+    }
+    for (pad, byte) in state.outer[..block].iter_mut().zip(effective.iter()) {
+        *pad ^= byte;
+    }
+    unsafe { context.cast::<HmacContext>().write_unaligned(state) };
+}
+
+unsafe extern "C" fn hmac_update(context: *mut c_void, data: *const c_void, data_length: usize) {
+    let Some(data) = (unsafe { guest_input(data, data_length as u32) }) else {
+        return;
+    };
+    if context.is_null() {
+        return;
+    }
+    let context = unsafe { context.cast::<HmacContext>().as_mut().unwrap_unchecked() };
+    let mut state = *context;
+    let end = state.inner_len + data.len();
+    if end > state.inner.len() {
+        return;
+    }
+    state.inner[state.inner_len..end].copy_from_slice(data);
+    state.inner_len = end;
+    *context = state;
+}
+
+unsafe extern "C" fn hmac_final(output: *mut u8, output_length: *mut u32, context: *mut c_void) {
+    if context.is_null() || output.is_null() {
+        return;
+    }
+    let state = unsafe { context.cast::<HmacContext>().read_unaligned() };
+    let Some(digest_len) = hash_len(state.algorithm) else {
+        return;
+    };
+    let digest_len = digest_len as usize;
+    let mut digest = [0u8; 64];
+    if !unsafe { digest_bytes(state.algorithm, &state.inner[..state.inner_len], &mut digest) } {
+        return;
+    }
+    let block = HMAC_BLOCK_LENGTHS[state.algorithm as usize];
+    let mut outer = [0u8; 192];
+    outer[..block].copy_from_slice(&state.outer[..block]);
+    outer[block..block + digest_len].copy_from_slice(&digest[..digest_len]);
+    if !unsafe { digest_bytes(state.algorithm, &outer[..block + digest_len], &mut digest) } {
+        return;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(digest.as_ptr(), output, digest_len);
+        if !output_length.is_null() {
+            output_length.write(digest_len as u32);
+        }
+    }
+}
+
+unsafe extern "C" fn hmac(
+    algorithm: u32,
+    key: *const c_void,
+    key_length: usize,
+    data: *const c_void,
+    data_length: usize,
+    output: *mut u8,
+    output_length: *mut u32,
+) {
+    let mut context = std::mem::MaybeUninit::<HmacContext>::zeroed();
+    unsafe {
+        hmac_init(context.as_mut_ptr().cast(), algorithm, key, key_length);
+        hmac_update(context.as_mut_ptr().cast(), data, data_length);
+        hmac_final(output, output_length, context.as_mut_ptr().cast());
+    }
+}
+
+unsafe extern "C" fn key_derivation_pbkdf(
+    algorithm: u32,
+    prf: u32,
+    password: *const c_void,
+    password_length: usize,
+    salt: *const c_void,
+    salt_length: usize,
+    rounds: u32,
+    output: *mut u8,
+    output_length: usize,
+) -> i32 {
+    if algorithm != KCC_PBKDF2
+        || password.is_null()
+        || salt.is_null()
+        || output.is_null()
+        || rounds == 0
+        || output_length == 0
+    {
+        return KCC_PARAM_ERROR;
+    }
+    let hmac_algorithm = match prf {
+        0 | 6 => KCC_HMAC_ALG_MD5,
+        1 => KCC_HMAC_ALG_SHA1,
+        2 => KCC_HMAC_ALG_SHA224,
+        3 => KCC_HMAC_ALG_SHA256,
+        4 => KCC_HMAC_ALG_SHA384,
+        5 => KCC_HMAC_ALG_SHA512,
+        _ => return KCC_PARAM_ERROR,
+    };
+    let digest_len = hash_len(hmac_algorithm).unwrap() as usize;
+    let password = unsafe { std::slice::from_raw_parts(password.cast::<u8>(), password_length) };
+    let salt = unsafe { std::slice::from_raw_parts(salt.cast::<u8>(), salt_length) };
+    let output = unsafe { std::slice::from_raw_parts_mut(output, output_length) };
+    let mut index = 1u32;
+    for chunk in output.chunks_mut(digest_len) {
+        let mut input = Vec::with_capacity(salt.len() + 4);
+        input.extend_from_slice(salt);
+        input.extend_from_slice(&index.to_be_bytes());
+        let mut u = [0u8; 64];
+        unsafe {
+            hmac(
+                hmac_algorithm,
+                password.as_ptr().cast(),
+                password.len(),
+                input.as_ptr().cast(),
+                input.len(),
+                u.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+        }
+        let mut accumulator = [0u8; 64];
+        accumulator[..digest_len].copy_from_slice(&u[..digest_len]);
+        for _ in 1..rounds {
+            unsafe {
+                hmac(
+                    hmac_algorithm,
+                    password.as_ptr().cast(),
+                    password.len(),
+                    u.as_ptr().cast(),
+                    digest_len,
+                    u.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                );
+            }
+            for (acc, byte) in accumulator[..digest_len].iter_mut().zip(u.iter()) {
+                *acc ^= byte;
+            }
+        }
+        chunk.copy_from_slice(&accumulator[..chunk.len()]);
+        index += 1;
+    }
+    KCC_SUCCESS
+}
+
 exports::exports! {
     functions in crate::library::COMMONCRYPTO {
+        "CC_MD2_Init"=>md2_init,
+        "CC_MD2_Update"=>md2_update,
+        "CC_MD2_Final"=>md2_final,
+        "CC_MD2"=>md2,
+        "CC_MD4_Init"=>md4_init,
+        "CC_MD4_Update"=>md4_update,
+        "CC_MD4_Final"=>md4_final,
+        "CC_MD4"=>md4,
         "CC_MD5_Init"=>md5_init,
         "CC_MD5_Update"=>md5_update,
         "CC_MD5_Final"=>md5_final,
@@ -1049,6 +1588,11 @@ exports::exports! {
         "CCCryptorReset"=>cryptor_reset,
         "CCCrypt"=>crypt,
         "CCRandomGenerateBytes"=>cc_random_generate_bytes,
+        "CCHmacInit"=>hmac_init,
+        "CCHmacUpdate"=>hmac_update,
+        "CCHmacFinal"=>hmac_final,
+        "CCHmac"=>hmac,
+        "CCKeyDerivationPBKDF"=>key_derivation_pbkdf,
     }
 }
 
@@ -1056,6 +1600,100 @@ exports::exports! {
 mod tests {
     use super::*;
     /// Mirrors Apple's CommonRandom.c zero-size and invalid pointer cases.
+    #[test]
+    fn md2_and_md4_match_known_vectors() {
+        let mut digest = [0u8; CC_MD2_DIGEST_LENGTH];
+        unsafe {
+            md4(c"".as_ptr().cast(), 0, digest.as_mut_ptr());
+        }
+        assert_eq!(
+            &digest[..CC_MD4_DIGEST_LENGTH],
+            &[
+                0x31, 0xd6, 0xcf, 0xe0, 0xd1, 0x6a, 0xe9, 0x31, 0xb7, 0x3c, 0x59, 0xd7, 0xe0,
+                0xc0, 0x89, 0xc0,
+            ]
+        );
+        unsafe {
+            md4(c"abc".as_ptr().cast(), 3, digest.as_mut_ptr());
+        }
+        assert_eq!(
+            &digest[..CC_MD4_DIGEST_LENGTH],
+            &[
+                0xa4, 0x48, 0x01, 0x7a, 0xaf, 0x21, 0xd8, 0x52, 0x5f, 0xc1, 0x0a, 0xe8, 0x7a,
+                0xa6, 0x72, 0x9d,
+            ]
+        );
+    }
+
+    #[test]
+    fn digest_bytes_dispatches_to_the_right_algorithm() {
+        let mut digest = [0u8; 32];
+        assert!(unsafe { digest_bytes(KCC_HMAC_ALG_SHA256, b"abc", &mut digest) });
+        assert_eq!(
+            digest,
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad
+            ]
+        );
+    }
+
+    #[test]
+    fn hmac_and_pbkdf2_match_rfc_vectors() {
+        // RFC 4231 test case 1, HMAC-SHA256 with a 20-byte key.
+        let key = [0x0bu8; 20];
+        let message = b"Hi There";
+        let mut digest = [0u8; 32];
+        let mut digest_len = 0u32;
+        unsafe {
+            hmac(
+                KCC_HMAC_ALG_SHA256,
+                key.as_ptr().cast(),
+                key.len(),
+                message.as_ptr().cast(),
+                message.len(),
+                digest.as_mut_ptr(),
+                &mut digest_len,
+            );
+        }
+        assert_eq!(digest_len, 32);
+        assert_eq!(
+            digest,
+            [
+                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf,
+                0x0b, 0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9,
+                0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7,
+            ]
+        );
+
+        // RFC 6070 PBKDF2-HMAC-SHA1 test case 1.
+        let mut derived = [0u8; 20];
+        assert_eq!(
+            unsafe {
+                key_derivation_pbkdf(
+                    KCC_PBKDF2,
+                    KCC_HMAC_ALG_SHA1,
+                    c"password".as_ptr().cast(),
+                    8,
+                    c"salt".as_ptr().cast(),
+                    4,
+                    1,
+                    derived.as_mut_ptr(),
+                    derived.len(),
+                )
+            },
+            KCC_SUCCESS
+        );
+        assert_eq!(
+            derived,
+            [
+                0x0c, 0x60, 0xc8, 0x0f, 0x96, 0x1f, 0x0e, 0x71, 0xf3, 0xa9, 0xb5, 0x24, 0xaf,
+                0x60, 0x12, 0x06, 0x2f, 0xe0, 0x37, 0xa6,
+            ]
+        );
+    }
+
     #[test]
     fn common_random_rejects_invalid_buffers_and_fills_valid_buffers() {
         let null = std::ptr::null_mut();

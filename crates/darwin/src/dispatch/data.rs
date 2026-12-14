@@ -143,6 +143,80 @@ pub unsafe extern "C" fn get_size(handle: u64) -> usize {
     bytes(handle).map(|(_, len)| len).unwrap_or(0)
 }
 
+/// A new data object that owns a copy of `content`, with the default
+/// destructor's queue.
+fn owned(content: Vec<u8>) -> u64 {
+    let size = content.len();
+    let data = Data {
+        header: Header::new(Kind::Data),
+        owned: content,
+        borrowed: std::ptr::null(),
+        size,
+        destructor: 0,
+        queue: hold_queue(0),
+    };
+    Box::into_raw(Box::new(data)) as u64
+}
+
+/// `_dispatch_data_empty`: the process-wide zero-length data object.
+pub fn empty() -> u64 {
+    static EMPTY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EMPTY.get_or_init(|| {
+        let handle = owned(Vec::new());
+        // SAFETY: just allocated by this module.
+        unsafe { super::object::make_global(handle) };
+        handle
+    })
+}
+
+fn copy_bytes(handle: u64) -> Vec<u8> {
+    match bytes(handle) {
+        Some((at, len)) if len != 0 && !at.is_null() => {
+            // SAFETY: `bytes` reports the readable extent of this live object.
+            unsafe { std::slice::from_raw_parts(at, len) }.to_vec()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `dispatch_data_t dispatch_data_create_concat(dispatch_data_t first,
+/// dispatch_data_t second)`.
+pub unsafe extern "C" fn create_concat(first: u64, second: u64) -> u64 {
+    let mut out = copy_bytes(first);
+    out.extend_from_slice(&copy_bytes(second));
+    owned(out)
+}
+
+/// `dispatch_data_t dispatch_data_create_subrange(dispatch_data_t data,
+/// size_t offset, size_t length)`.
+pub unsafe extern "C" fn create_subrange(handle: u64, offset: usize, length: usize) -> u64 {
+    let content = copy_bytes(handle);
+    if offset >= content.len() {
+        return owned(Vec::new());
+    }
+    let end = offset.saturating_add(length).min(content.len());
+    owned(content[offset..end].to_vec())
+}
+
+/// `bool dispatch_data_apply(dispatch_data_t data, dispatch_data_apply_t applier)`.
+///
+/// The data is one contiguous range here, so the applier is called once - and
+/// not at all for an empty object, which has no regions.
+pub unsafe extern "C" fn apply(handle: u64, applier: u64) -> bool {
+    if applier == 0 {
+        return false;
+    }
+    let Some((at, len)) = bytes(handle) else {
+        return false;
+    };
+    if len == 0 {
+        return true;
+    }
+    // SAFETY: the block is `bool (^)(dispatch_data_t, size_t, const void *, size_t)`
+    // and runs synchronously before this returns.
+    unsafe { super::block::invoke_applier4(applier, handle, 0, at as u64, len as u64) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::object;
@@ -188,5 +262,28 @@ mod tests {
         let handle = unsafe { create(buffer, 8, 0, destructor_free()) };
         // SAFETY: the release frees the buffer through the destructor.
         unsafe { object::release(handle) };
+    }
+
+    #[test]
+    fn concat_subrange_and_empty_compose_bytes() {
+        let a = unsafe { create(b"foo".as_ptr() as *const c_void, 3, 0, 0) };
+        let b = unsafe { create(b"bar".as_ptr() as *const c_void, 3, 0, 0) };
+        let cat = unsafe { create_concat(a, b) };
+        let (at, len) = bytes(cat).expect("a data object");
+        // SAFETY: the object owns these bytes.
+        assert_eq!(unsafe { std::slice::from_raw_parts(at, len) }, b"foobar");
+        let sub = unsafe { create_subrange(cat, 2, 3) };
+        let (at, len) = bytes(sub).expect("a data object");
+        // SAFETY: the object owns these bytes.
+        assert_eq!(unsafe { std::slice::from_raw_parts(at, len) }, b"oba");
+        assert_eq!(unsafe { get_size(empty()) }, 0);
+        assert_eq!(unsafe { get_size(create_subrange(cat, 99, 3)) }, 0);
+        // SAFETY: giving up every create reference.
+        unsafe {
+            object::release(sub);
+            object::release(cat);
+            object::release(b);
+            object::release(a);
+        }
     }
 }

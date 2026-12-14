@@ -68,15 +68,30 @@ pub fn make<T>(class: &'static Class, contents: T) -> CFTypeRef {
 ///
 /// `object` must be null or an object this runtime allocated, and `class` one
 /// [`register`] made for `T`.
-pub unsafe fn contents<'a, T>(object: CFTypeRef, class: &'static Class) -> Option<&'a mut T> {
+unsafe fn contents_ptr<T>(object: CFTypeRef, class: &'static Class) -> *mut T {
     if !unsafe { crate::base::is_kind_of(object, class) } {
-        return None;
+        return std::ptr::null_mut();
     }
-    // SAFETY: an instance of `class` is a `Body<T>` with a live `contents`.
-    unsafe {
-        let body = object as *mut Body<T>;
-        (!(*body).contents.is_null()).then(|| &mut *(*body).contents)
-    }
+    // SAFETY: an instance of `class` is a `Body<T>`.
+    unsafe { (*(object as *const Body<T>)).contents }
+}
+
+/// # Safety
+///
+/// `object` must be null or a live object. `class` must be registered for `T`,
+/// and the contents must be exclusively borrowed for `'a`.
+pub unsafe fn contents<'a, T>(object: CFTypeRef, class: &'static Class) -> Option<&'a mut T> {
+    unsafe { contents_ptr::<T>(object, class).as_mut() }
+}
+
+/// # Safety
+///
+/// As [`contents_ptr`]. The contents must remain live and unmodified for `'a`.
+pub(crate) unsafe fn contents_ref<'a, T>(
+    object: CFTypeRef,
+    class: &'static Class,
+) -> Option<&'a T> {
+    unsafe { contents_ptr::<T>(object, class).as_ref() }
 }
 
 #[cfg(test)]

@@ -46,6 +46,16 @@ pub unsafe extern "C" fn OSAtomicAdd32Barrier(amount: i32, value: *mut c_void) -
 }
 
 #[allow(non_snake_case)]
+pub unsafe extern "C" fn OSAtomicIncrement32Barrier(value: *mut c_void) -> i32 {
+    unsafe { OSAtomicAdd32Barrier(1, value) }
+}
+
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn OSAtomicDecrement32Barrier(value: *mut c_void) -> i32 {
+    unsafe { OSAtomicAdd32Barrier(-1, value) }
+}
+
+#[allow(non_snake_case)]
 pub unsafe extern "C" fn OSAtomicAdd64(amount: i64, value: *mut c_void) -> i64 {
     unsafe { atomic_i64(value) }
         .fetch_add(amount, Ordering::Relaxed)
@@ -211,6 +221,8 @@ exports::exports! {
     functions in crate::library::SYSTEM_PLATFORM {
         "OSAtomicAdd32" => OSAtomicAdd32,
         "OSAtomicAdd32Barrier" => OSAtomicAdd32Barrier,
+        "OSAtomicIncrement32Barrier" => OSAtomicIncrement32Barrier,
+        "OSAtomicDecrement32Barrier" => OSAtomicDecrement32Barrier,
         "OSAtomicAdd64" => OSAtomicAdd64,
         "OSAtomicAdd64Barrier" => OSAtomicAdd64Barrier,
         "OSAtomicCompareAndSwap32" => OSAtomicCompareAndSwap32,

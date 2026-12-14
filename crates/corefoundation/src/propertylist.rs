@@ -176,8 +176,8 @@ unsafe fn value_at(object: CFTypeRef, depth: usize) -> Option<Value> {
         if let Some(bytes) = collections::data(object) {
             return Some(Value::Data(bytes.clone()));
         }
-        if let Some(array) = collections::array(object) {
-            let values = array.values.clone();
+        if let Some(array) = collections::array_view(object) {
+            let values = array.values.to_vec();
             return values
                 .iter()
                 .map(|v| value_at(*v, depth + 1))

@@ -27,6 +27,12 @@ pub(crate) fn install() {
     add(meta, "superclass", superclass as Imp, c"#16@0:8");
     add(
         meta,
+        "isSubclassOfClass:",
+        is_subclass_of_class as Imp,
+        c"B24@0:8#16",
+    );
+    add(
+        meta,
         "instancesRespondToSelector:",
         instances_respond as Imp,
         c"B24@0:8:16",
@@ -187,6 +193,12 @@ fn install_proxy() {
         c"@24@0:8^v16",
     );
     add(meta, "class", class_of_class as Imp, c"#16@0:8");
+    add(
+        meta,
+        "isSubclassOfClass:",
+        is_subclass_of_class as Imp,
+        c"B24@0:8#16",
+    );
     add(meta, "initialize", initialize as Imp, c"v16@0:8");
     add(meta, "load", initialize as Imp, c"v16@0:8");
     add(meta, "respondsToSelector:", responds as Imp, c"B24@0:8:16");
@@ -363,6 +375,27 @@ unsafe extern "C" fn instance_superclass(receiver: Id, _sel: Sel) -> Id {
     unsafe { crate::object::class_of(receiver) }
         .and_then(|c| c.superclass())
         .map_or(std::ptr::null_mut(), |c| crate::class::ptr(c) as Id)
+}
+
+/// `+isSubclassOfClass:`: whether the receiving class is `class` or descends
+/// from it. The receiver is a class object; its `isa` is a metaclass, whose own
+/// superclass chain would answer the wrong question (a root metaclass inherits
+/// from the root *class*), so the class pointer itself is the start of the
+/// chain to walk.
+///
+/// # Safety
+///
+/// `receiver` must be a class pointer and `class` a class pointer or null.
+unsafe extern "C" fn is_subclass_of_class(receiver: Id, _sel: Sel, class: Id) -> bool {
+    // SAFETY: a class pointer, or null for a class-message receiver gone wrong.
+    let Some(mine) = (unsafe { crate::class::from_ptr(receiver as *const Class) }) else {
+        return false;
+    };
+    // SAFETY: a class pointer this runtime produced, or null.
+    let Some(theirs) = (unsafe { crate::class::from_ptr(class as *const Class) }) else {
+        return false;
+    };
+    mine.chain().any(|c| std::ptr::eq(c, theirs))
 }
 
 unsafe extern "C" fn is_equal(receiver: Id, _sel: Sel, other: Id) -> bool {
@@ -631,6 +664,56 @@ mod tests {
 
         crate::arc::release(crate::object::create_instance(derived, 0));
         assert_eq!(DESTRUCTED.with(|d| d.borrow().clone()), ["derived", "base"]);
+    }
+
+    /// `+isSubclassOfClass:` is a class method, so it must walk the receiver's
+    /// class chain rather than its metaclass's: a root metaclass's superclass
+    /// is the root class, which would make unrelated classes compare equal if
+    /// the metaclass chain were used.
+    #[test]
+    fn a_class_knows_its_subclasses_and_not_its_siblings() {
+        crate::bootstrap();
+        let nsobject = crate::class::lookup(c"NSObject").expect("NSObject");
+        let base = crate::class::allocate_pair(Some(nsobject), c"RosemarySubclassBase", 0)
+            .expect("a fresh name");
+        crate::class::register_pair(base);
+        let derived = crate::class::allocate_pair(Some(base), c"RosemarySubclassDerived", 0)
+            .expect("a fresh name");
+        crate::class::register_pair(derived);
+        let sibling = crate::class::allocate_pair(Some(nsobject), c"RosemarySubclassSibling", 0)
+            .expect("a fresh name");
+        crate::class::register_pair(sibling);
+
+        // SAFETY: all three are class pointers, and `+isSubclassOfClass:` is
+        // `bool (Class, SEL, Class)`.
+        unsafe {
+            let ask = |receiver: &'static Class, candidate: &'static Class| -> bool {
+                let meta = receiver.metaclass();
+                let imp = crate::class::method_implementation(meta, sel::get("isSubclassOfClass:"));
+                assert!(!imp.is_null(), "NSObject answers +isSubclassOfClass:");
+                let f: unsafe extern "C" fn(Id, Sel, Id) -> bool = std::mem::transmute(imp);
+                f(
+                    crate::class::ptr(receiver) as Id,
+                    sel::get("isSubclassOfClass:"),
+                    crate::class::ptr(candidate) as Id,
+                )
+            };
+            assert!(ask(derived, derived));
+            assert!(ask(derived, base));
+            assert!(ask(derived, nsobject));
+            assert!(!ask(base, derived));
+            assert!(!ask(derived, sibling));
+            assert!(!ask(derived, crate::class::lookup(c"NSProxy").expect("NSProxy")));
+
+            // The same class method works on the other root's metaclass.
+            let proxy = crate::class::lookup(c"NSProxy").expect("NSProxy");
+            let proxy_child =
+                crate::class::allocate_pair(Some(proxy), c"RosemarySubclassProxyChild", 0)
+                    .expect("a fresh name");
+            crate::class::register_pair(proxy_child);
+            assert!(ask(proxy_child, proxy));
+            assert!(!ask(proxy_child, base));
+        }
     }
 
     #[test]

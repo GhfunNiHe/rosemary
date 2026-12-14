@@ -40,7 +40,7 @@ fn os_object_refcount(object: Id) -> Option<&'static OsObjectRefcount> {
     let refcount = OS_OBJECT_REFCOUNT.get()?;
     // SAFETY: a live object, whose first word is the `isa`.
     let class = unsafe { crate::object::class_of(object) }?;
-    std::ptr::eq(class, crate::class::os_object_class()).then_some(refcount)
+    class.is_os_object().then_some(refcount)
 }
 
 /// The word `object` keeps its extra references in, if its class counts
@@ -295,6 +295,7 @@ struct Pool {
 const DEAD_POOL: *mut c_void = usize::MAX as *mut c_void;
 
 pub fn pool_push() -> *mut c_void {
+    crate::api::handoff::flush();
     POOLS
         .try_with(|pools| {
             let mut pools = pools.borrow_mut();
@@ -317,6 +318,7 @@ pub fn pool_push() -> *mut c_void {
 /// Pools nest, so a token naming an outer pool pops the inner ones too - which
 /// is what happens when a `@autoreleasepool` unwinds past one.
 pub fn pool_pop(token: *mut c_void) {
+    crate::api::handoff::flush();
     if token == DEAD_POOL {
         return;
     }

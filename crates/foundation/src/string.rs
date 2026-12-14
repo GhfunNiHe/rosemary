@@ -1717,16 +1717,16 @@ fn join_path_components(components: &[Vec<u8>]) -> Vec<u8> {
 /// `+pathWithComponents:`, the inverse of `-pathComponents`.
 unsafe extern "C" fn path_with_components(_class: Id, _sel: Sel, components: Id) -> Id {
     // SAFETY: an `NSArray` of `NSString`s, or nil.
-    let parts: Vec<Vec<u8>> = match unsafe { corefoundation::collections::array(components.cast()) }
-    {
-        // SAFETY: each element is an `NSString`.
-        Some(array) => array
-            .values
-            .iter()
-            .map(|part| unsafe { bytes(*part as Id) })
-            .collect(),
-        None => Vec::new(),
-    };
+    let parts: Vec<Vec<u8>> =
+        match unsafe { corefoundation::collections::array_view(components.cast()) } {
+            // SAFETY: each element is an `NSString`.
+            Some(array) => array
+                .values
+                .iter()
+                .map(|part| unsafe { bytes(*part as Id) })
+                .collect(),
+            None => Vec::new(),
+        };
     let s = corefoundation::string::from_bytes(&join_path_components(&parts), false);
     // SAFETY: a fresh object.
     unsafe { api::CFAutorelease(s) as Id }
@@ -1737,7 +1737,8 @@ unsafe extern "C" fn strings_by_appending_paths(receiver: Id, _sel: Sel, paths: 
     // SAFETY: an `NSString`, or nil.
     let base = unsafe { bytes(receiver) };
     // SAFETY: an `NSArray` of `NSString`s, or nil.
-    let tails: Vec<Vec<u8>> = match unsafe { corefoundation::collections::array(paths.cast()) } {
+    let tails: Vec<Vec<u8>> = match unsafe { corefoundation::collections::array_view(paths.cast()) }
+    {
         // SAFETY: each element is an `NSString`.
         Some(array) => array
             .values

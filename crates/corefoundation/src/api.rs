@@ -1787,7 +1787,7 @@ pub unsafe extern "C" fn CFArrayApplyFunction(
     ) else {
         return;
     };
-    let Some(values) = (unsafe { collections::array(array) })
+    let Some(values) = (unsafe { collections::array_view(array) })
         .and_then(|a| a.values.get(start..end).map(ToOwned::to_owned))
     else {
         return;
@@ -1799,11 +1799,11 @@ pub unsafe extern "C" fn CFArrayApplyFunction(
 }
 
 pub unsafe extern "C" fn CFArrayGetCount(array: CFTypeRef) -> CFIndex {
-    unsafe { collections::array(array) }.map_or(0, |a| a.values.len() as CFIndex)
+    unsafe { collections::array_view(array) }.map_or(0, |a| a.values.len() as CFIndex)
 }
 
 pub unsafe extern "C" fn CFArrayGetValueAtIndex(array: CFTypeRef, index: CFIndex) -> CFTypeRef {
-    let Some(a) = (unsafe { collections::array(array) }) else {
+    let Some(a) = (unsafe { collections::array_view(array) }) else {
         return std::ptr::null();
     };
     match collections::at(index, a.values.len()) {
@@ -1823,7 +1823,7 @@ pub unsafe extern "C" fn CFArrayGetValues(
     length: CFIndex,
     values: *mut CFTypeRef,
 ) {
-    let Some(a) = (unsafe { collections::array(array) }) else {
+    let Some(a) = (unsafe { collections::array_view(array) }) else {
         return;
     };
     let (Ok(start), Ok(length)) = (usize::try_from(location), usize::try_from(length)) else {
@@ -2568,7 +2568,7 @@ pub unsafe extern "C" fn CFArrayContainsValue(
     range_length: CFIndex,
     value: CFTypeRef,
 ) -> Boolean {
-    let Some(contents) = (unsafe { collections::array(array) }) else {
+    let Some(contents) = (unsafe { collections::array_view(array) }) else {
         return 0;
     };
     let (Ok(start), Ok(count)) = (
@@ -2596,7 +2596,7 @@ pub unsafe extern "C" fn CFArrayAppendArray(
     range_location: CFIndex,
     range_length: CFIndex,
 ) {
-    let Some(source) = (unsafe { collections::array(other) }) else {
+    let Some(source) = (unsafe { collections::array_view(other) }) else {
         return;
     };
     let (Ok(start), Ok(count)) = (
@@ -3449,7 +3449,7 @@ pub unsafe extern "C" fn CFRunLoopPerformBlock(
     let Some(l) = (unsafe { borrow::<RunLoop>(loop_) }) else {
         return;
     };
-    let modes = match unsafe { collections::array(mode) } {
+    let modes = match unsafe { collections::array_view(mode) } {
         // SAFETY: the array's elements are mode names.
         Some(array) => array
             .values
@@ -4075,10 +4075,12 @@ pub unsafe extern "C" fn CFArrayCreateCopy(
     _allocator: CFAllocatorRef,
     array: CFTypeRef,
 ) -> CFTypeRef {
-    let Some(a) = (unsafe { collections::array(array) }) else {
+    let Some(a) = (unsafe { collections::array_view(array) }) else {
         return std::ptr::null();
     };
-    collections::new_array(&a.values.clone(), a.policy, false)
+    // A custom retain callback may re-enter the source array.
+    let values = a.values.to_vec();
+    collections::new_array(&values, a.policy, false)
 }
 
 pub unsafe extern "C" fn CFArrayInsertValueAtIndex(

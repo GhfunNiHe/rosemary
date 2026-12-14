@@ -127,7 +127,7 @@ unsafe extern "C" fn set_arguments(receiver: Id, _sel: Sel, list: Id) {
         return;
     };
     // SAFETY: an `NSArray` of strings, or nil.
-    task.arguments = unsafe { corefoundation::collections::array(list as CFTypeRef) }
+    task.arguments = unsafe { corefoundation::collections::array_view(list as CFTypeRef) }
         .map(|array| {
             array
                 .values

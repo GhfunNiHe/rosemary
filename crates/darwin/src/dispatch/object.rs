@@ -1,5 +1,8 @@
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use objc::class::{self, Class};
 
 /// Which object an allocation is, so a handle can be turned back into its type.
 ///
@@ -13,8 +16,51 @@ pub enum Kind {
     Semaphore,
     Data,
     Source,
+    /// A `dispatch_queue_attr_t` from `dispatch_queue_attr_make_with_qos_class`.
+    QueueAttr,
     /// An XPC object, which on Darwin is an OS_object like these.
     Xpc,
+}
+
+fn subclass(parent: &'static Class, name: &CStr, size: usize) -> &'static Class {
+    let class = class::allocate_pair(Some(parent), name, 0)
+        .unwrap_or_else(|| objc::fail!("dispatch class {name:?} already exists"));
+    class.set_instance_size(size);
+    class::register_pair(class);
+    class
+}
+
+pub(super) fn dispatch_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        subclass(
+            class::os_object_class(),
+            c"OS_dispatch_object",
+            size_of::<Header>(),
+        )
+    })
+}
+
+pub(super) fn queue_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        subclass(
+            dispatch_class(),
+            c"OS_dispatch_queue",
+            size_of::<super::queue::Queue>(),
+        )
+    })
+}
+
+pub(super) fn source_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        subclass(
+            dispatch_class(),
+            c"OS_dispatch_source",
+            size_of::<super::source::Source>(),
+        )
+    })
 }
 
 /// The header every dispatch object begins with.
@@ -27,9 +73,7 @@ pub struct Header {
     /// also Objective-C objects. It has to be a real class of this runtime's:
     /// ARC emits `objc_storeStrong` and friends for a `dispatch_queue_t`, and
     /// the Objective-C runtime cannot tell an object with a null `isa` from a
-    /// pointer into zeroed memory. `OS_object` has no methods, so a message
-    /// actually sent to one of these still fails - by selector rather than by
-    /// misreading the fields below.
+    /// pointer into zeroed memory.
     isa: u64,
     kind: Kind,
     refs: AtomicUsize,
@@ -48,8 +92,14 @@ impl Header {
             release: |object| unsafe { release(object as u64) },
             count: |object| retain_count(object as u64),
         });
+        let class = match kind {
+            Kind::Queue => queue_class(),
+            Kind::Source => source_class(),
+            Kind::Xpc => class::os_object_class(),
+            _ => dispatch_class(),
+        };
         Header {
-            isa: objc::class::ptr(objc::class::os_object_class()) as u64,
+            isa: class::ptr(class) as u64,
             kind,
             refs: AtomicUsize::new(1),
             global: AtomicBool::new(false),
@@ -60,6 +110,10 @@ impl Header {
 
     pub fn kind(&self) -> Kind {
         self.kind
+    }
+
+    pub(super) fn is_global(&self) -> bool {
+        self.global.load(Ordering::Acquire)
     }
 }
 
@@ -107,7 +161,7 @@ pub unsafe fn typed<'a>(handle: u64, kind: Kind) -> Option<&'a Header> {
 pub fn retain(handle: u64) {
     // SAFETY: a live object, by the caller of the entry point above this.
     if let Some(h) = unsafe { header(handle) }
-        && !h.global.load(Ordering::Acquire)
+        && !h.is_global()
     {
         h.refs.fetch_add(1, Ordering::Relaxed);
     }
@@ -117,7 +171,7 @@ pub fn retain(handle: u64) {
 pub fn retain_count(handle: u64) -> usize {
     // SAFETY: a live object, by the caller of the entry point above this.
     match unsafe { header(handle) } {
-        Some(h) if h.global.load(Ordering::Acquire) => usize::MAX,
+        Some(h) if h.is_global() => usize::MAX,
         Some(h) => h.refs.load(Ordering::Relaxed),
         None => 0,
     }
@@ -133,7 +187,7 @@ pub unsafe fn release(handle: u64) {
     let Some(h) = (unsafe { header(handle) }) else {
         return;
     };
-    if h.global.load(Ordering::Acquire) {
+    if h.is_global() {
         return;
     }
     if h.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
@@ -160,6 +214,7 @@ pub unsafe fn release(handle: u64) {
             Kind::Semaphore => drop(Box::from_raw(handle as *mut super::sync::Semaphore)),
             Kind::Data => drop(Box::from_raw(handle as *mut super::data::Data)),
             Kind::Source => drop(Box::from_raw(handle as *mut super::source::Source)),
+            Kind::QueueAttr => drop(Box::from_raw(handle as *mut super::queue::Attr)),
             Kind::Xpc => drop(Box::from_raw(handle as *mut crate::xpc::object::Object)),
         }
     }
@@ -246,17 +301,28 @@ mod tests {
         wait_finalized(&finalized);
     }
 
-    /// ARC reaches these objects - a guest's `dispatch_queue_t` in a strong
-    /// variable is an `objc_storeStrong` - and the Objective-C runtime reads
-    /// the first word to decide whether it has been handed an object at all.
     #[test]
-    fn a_dispatch_object_wears_a_class_the_objc_runtime_knows() {
-        let queue = super::super::queue::create_serial("isa test");
-        // SAFETY: a live object of this module's.
+    fn dispatch_classes_match_their_instances_and_share_the_header_count() {
+        use super::super::{queue, source};
+        let q = queue::create_serial("isa test");
+        let s = unsafe { source::create(source::type_data_add(), 0, 0, q) };
+        for (handle, name) in [(q, c"OS_dispatch_queue"), (s, c"OS_dispatch_source")] {
+            let id = handle as objc::object::Id;
+            let class = class::lookup(name).unwrap();
+            let actual = unsafe { objc::object::class_of(id) }.unwrap();
+            assert!(std::ptr::eq(class, actual));
+            assert!(std::ptr::eq(class.superclass().unwrap(), dispatch_class()));
+            assert!(class.method(objc::sel::get("isKindOfClass:")).is_some());
+            assert!(objc::object::create_instance(class, 0).is_null());
+            let before = retain_count(handle);
+            objc::arc::retain(id);
+            assert_eq!(retain_count(handle), before + 1);
+            objc::arc::release(id);
+            assert_eq!(retain_count(handle), before);
+        }
         unsafe {
-            let isa = header(queue).expect("header").isa;
-            assert!(objc::class::is_known(isa as *const objc::class::Class));
-            release(queue);
+            release(s);
+            release(q);
         }
     }
 

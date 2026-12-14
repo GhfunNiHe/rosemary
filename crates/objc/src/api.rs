@@ -497,6 +497,28 @@ pub unsafe extern "C" fn class_setSuperclass(
     as_ptr(crate::class::set_superclass(cls, superclass))
 }
 
+pub type ExceptionPreprocessor = unsafe extern "C" fn(Id) -> Id;
+
+unsafe extern "C" fn default_exception_preprocessor(exception: Id) -> Id {
+    exception
+}
+
+pub(crate) static DEFAULT_EXCEPTION_PREPROCESSOR: ExceptionPreprocessor = default_exception_preprocessor;
+static EXCEPTION_PREPROCESSOR: std::sync::Mutex<ExceptionPreprocessor> =
+    std::sync::Mutex::new(DEFAULT_EXCEPTION_PREPROCESSOR);
+
+pub unsafe extern "C" fn objc_setExceptionPreprocessor(
+    new: ExceptionPreprocessor,
+) -> ExceptionPreprocessor {
+    let mut current = EXCEPTION_PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *current, new)
+}
+
+/// Take a snapshot so the callback can replace itself during a throw.
+pub fn exception_preprocessor() -> ExceptionPreprocessor {
+    *EXCEPTION_PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // The hooks a Swift runtime installs, so the Objective-C runtime can ask it
 // about Swift classes. Each setter hands back the hook it replaced, which the
 // new one calls for a class it does not know.
@@ -1291,17 +1313,22 @@ pub unsafe extern "C" fn objc_autoreleasePoolPop(token: *mut c_void) {
 /// is correct on a Mac only because the handoff keeps those objects out of the
 /// pool; without it they pile up in a pool that is never drained.
 ///
-/// The callee recognises a caller that will claim the object from the
-/// instruction at its return address, as Apple's runtime does, and leaves the
-/// object for it in a thread-local slot. The slot names the object, so a claim
-/// of anything else takes the ordinary path.
-mod handoff {
+/// A marked caller promises to claim. On arm64 a markerless claim must
+/// return exactly one instruction after the callee's return address.
+pub(crate) mod handoff {
     use std::cell::Cell;
 
     use crate::object::Id;
 
+    #[derive(Clone, Copy)]
+    enum Claim {
+        Marked,
+        #[cfg(target_arch = "aarch64")]
+        At(usize),
+    }
+
     thread_local! {
-        static PENDING: Cell<usize> = const { Cell::new(0) };
+        static PENDING: Cell<Option<(Id, Claim)>> = const { Cell::new(None) };
     }
 
     /// Whether the caller returned to at `ra` claims the object at once.
@@ -1309,8 +1336,8 @@ mod handoff {
     /// # Safety
     ///
     /// `ra` must be a return address: code that is mapped and readable.
+    #[cfg(target_arch = "x86_64")]
     unsafe fn caller_claims(ra: usize) -> bool {
-        #[cfg(target_arch = "x86_64")]
         // SAFETY: every address read is code the caller is about to run, or a
         // pointer slot that code reads.
         unsafe {
@@ -1335,43 +1362,79 @@ mod handoff {
             };
             let target = (slot as *const usize).read_unaligned();
             target == super::objc_retainAutoreleasedReturnValue as *const () as usize
+                || target == super::objc_claimAutoreleasedReturnValue as *const () as usize
                 || target == super::objc_unsafeClaimAutoreleasedReturnValue as *const () as usize
         }
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: the instruction the caller returns to.
-        unsafe {
-            // mov x29, x29: the marker a claiming caller puts after its call.
-            (ra as *const u32).read_unaligned() == 0xaa1d03fd
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            let _ = ra;
-            false
+    }
+
+    /// Return any unclaimed reference to the pool it came from.
+    pub(crate) fn flush() {
+        if let Some((object, _)) = PENDING.take() {
+            crate::arc::autorelease(object);
         }
     }
 
     /// Hand `object`, which carries a reference the caller is owed, to a
     /// claiming caller, or autorelease it.
     pub(super) unsafe extern "C" fn give(object: Id, ra: usize) -> Id {
-        // SAFETY: `ra` came from the trampoline, which read the return address.
-        if !object.is_null() && unsafe { caller_claims(ra) } {
-            let stale = PENDING.replace(object as usize);
-            if stale != 0 {
-                // A handoff nobody claimed; its reference was owed to a pool.
-                crate::arc::autorelease(stale as Id);
-            }
+        flush();
+        if object.is_null() {
             return object;
         }
-        crate::arc::autorelease(object)
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: the next instruction is mapped at the caller's return address.
+        let claim = match unsafe { (ra as *const u32).read_unaligned() } {
+            0xaa1d03fd => Claim::Marked, // mov x29, x29
+            op if op & 0xfc000000 == 0x94000000 || op & 0xfffffc1f == 0xd63f0000 => {
+                Claim::At(ra + size_of::<u32>()) // bl or blr
+            }
+            _ => return crate::arc::autorelease(object),
+        };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `ra` came from the trampoline, which read the return address.
+        let claim = if unsafe { caller_claims(ra) } {
+            Claim::Marked
+        } else {
+            return crate::arc::autorelease(object);
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = ra;
+            return crate::arc::autorelease(object);
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            PENDING.set(Some((object, claim)));
+            object
+        }
     }
 
     /// Whether `object` was handed off on this thread, taking it if so.
-    pub(super) fn claim(object: Id) -> bool {
-        if object.is_null() || PENDING.get() != object as usize {
+    pub(super) fn claim(object: Id, ra: Option<usize>) -> bool {
+        let Some((pending, claim)) = PENDING.take() else {
             return false;
+        };
+        let matches = match claim {
+            Claim::Marked => !cfg!(target_arch = "aarch64") || ra.is_none(),
+            #[cfg(target_arch = "aarch64")]
+            Claim::At(expected) => ra == Some(expected),
+        };
+        if pending == object && matches {
+            return true;
         }
-        PENDING.set(0);
-        true
+        crate::arc::autorelease(pending);
+        false
+    }
+
+    pub(super) fn retain_claim(object: Id, ra: Option<usize>) -> Id {
+        if claim(object, ra) {
+            return object;
+        }
+        crate::arc::retain(object)
+    }
+
+    pub(super) unsafe extern "C" fn claim_unmarked(object: Id, ra: usize) -> Id {
+        retain_claim(object, Some(ra))
     }
 
     pub(super) unsafe extern "C" fn retain_and_give(object: Id, ra: usize) -> Id {
@@ -1401,17 +1464,15 @@ macro_rules! with_return_address {
 
 with_return_address!(objc_autoreleaseReturnValue, handoff::give);
 with_return_address!(objc_retainAutoreleaseReturnValue, handoff::retain_and_give);
+with_return_address!(objc_claimAutoreleasedReturnValue, handoff::claim_unmarked);
 
 pub unsafe extern "C" fn objc_retainAutoreleasedReturnValue(object: Id) -> Id {
-    if handoff::claim(object) {
-        return object;
-    }
-    crate::arc::retain(object)
+    handoff::retain_claim(object, None)
 }
 
 pub unsafe extern "C" fn objc_unsafeClaimAutoreleasedReturnValue(object: Id) -> Id {
     crate::debug::validate(object, "objc_unsafeClaimAutoreleasedReturnValue");
-    if handoff::claim(object) {
+    if handoff::claim(object, None) {
         // The handoff carried a reference this caller does not keep.
         crate::arc::release(object);
     }
@@ -1511,6 +1572,52 @@ pub unsafe extern "C" fn objc_removeAssociatedObjects(object: Id) {
 
 pub unsafe extern "C" fn objc_getAssociatedObject(object: Id, key: *const c_void) -> Id {
     crate::arc::associated(object, key)
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod arm64_handoff {
+    use super::*;
+
+    #[test]
+    fn an_adjacent_claim_takes_the_returned_reference_without_a_marker() {
+        crate::bootstrap();
+        let class = crate::class::lookup(c"NSObject").unwrap();
+        let object = crate::object::create_instance(class, 0);
+        let pool = crate::arc::pool_push();
+        let claimed: Id;
+        // SAFETY: both functions take and return a live object in x0.
+        unsafe {
+            core::arch::asm!(
+                "bl {give}",
+                "bl {claim}",
+                give = sym objc_autoreleaseReturnValue,
+                claim = sym objc_claimAutoreleasedReturnValue,
+                inout("x0") object => claimed,
+                clobber_abi("C"),
+            );
+        }
+        assert_eq!(claimed, object);
+        assert_eq!(crate::arc::retain_count(object), 1);
+        crate::arc::pool_pop(pool);
+        assert_eq!(crate::arc::retain_count(object), 1);
+        crate::arc::release(object);
+    }
+
+    #[test]
+    fn an_unclaimed_return_belongs_to_the_original_pool() {
+        crate::bootstrap();
+        let class = crate::class::lookup(c"NSObject").unwrap();
+        let object = crate::object::create_instance(class, 0);
+        let pool = crate::arc::pool_push();
+        let call = 0x94000000u32; // bl
+        unsafe { handoff::retain_and_give(object, &raw const call as usize) };
+        let nested = crate::arc::pool_push();
+        crate::arc::pool_pop(nested);
+        assert_eq!(crate::arc::retain_count(object), 2);
+        crate::arc::pool_pop(pool);
+        assert_eq!(crate::arc::retain_count(object), 1);
+        crate::arc::release(object);
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

@@ -203,6 +203,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // Both implementations are already the runtime's, so nothing crosses.
     rt!("method_exchangeImplementations", V, P, P),
     rt!("method_getImplementation", P, P),
+    rt!("method_getName", P, P),
     rt!("method_getTypeEncoding", P, P),
     rtb!([1], "method_setImplementation", P, P, P),
     // ARC and the `objc_msgSend` optimisations clang emits at `-O` whether or
@@ -216,6 +217,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
     rt!("objc_autoreleasePoolPop", V, P),
     rt!("objc_autoreleasePoolPush", P),
     rtc!([0], "objc_autoreleaseReturnValue", P, P),
+    rtc!([0], "objc_claimAutoreleasedReturnValue", P, P),
     rtc!([0], "objc_constructInstance", P, P, P),
     //
     // These four are the whole of ARC's weak-reference support that SDL3's Cocoa
@@ -231,6 +233,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // a guest may legally weakly reference a class, and a class is the one
     // pointer that means something different on each side.
     rt!("objc_copyClassNamesForImage", P, P, P),
+    rtb!([2], "objc_copyCppObjectAtomic", V, P, P, P),
     rt!("objc_copyProtocolList", P, P),
     // `void objc_copyStruct(void *dest, const void *src, ptrdiff_t size,
     // BOOL atomic, BOOL hasStrong)` - a synthesized accessor of a struct-typed
@@ -321,6 +324,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
         protocols: &[],
         struct_return: None,
     },
+    rtb!([0], "objc_setExceptionPreprocessor", P, P),
     // The hook a setter writes back is guest-callable: a thunk, or a default
     // `host::default_hooks` describes.
     rtb!([0], "objc_setHook_getClass", V, P, P),
@@ -772,6 +776,7 @@ fn absent(name: &str) -> Option<u64> {
 /// exception's reason is often all that says what went wrong (PyObjC puts the
 /// Python error there).
 unsafe extern "C" fn unthrowable(exception: objc::object::Id) -> ! {
+    let exception = unsafe { preprocess_exception(exception) };
     let text = |path: &str| {
         // SAFETY: `id (id, SEL)` along a key path; nil answers nil.
         let value = path.split('.').fold(exception, |object, sel| unsafe {
@@ -798,6 +803,12 @@ unsafe extern "C" fn unthrowable(exception: objc::object::Id) -> ! {
             text("className")
         ),
     }
+}
+
+/// The preprocessor can replace the object, including its exception class.
+unsafe fn preprocess_exception(exception: objc::object::Id) -> objc::object::Id {
+    let preprocess = objc::api::exception_preprocessor();
+    unsafe { darwin::call_as_darwin!(preprocess(exception)) }
 }
 
 /// The debug overlay's seam into dispatch, and nothing where there is no overlay.
@@ -909,7 +920,8 @@ fn exception_throw(
         symbol: symbol.to_string(),
         reason,
     };
-    let object = ctx.rdi;
+    // SAFETY: objc_exception_throw takes a live exception object.
+    let object = unsafe { preprocess_exception(ctx.rdi as objc::object::Id) } as u64;
     let isa = (mem as &dyn GuestMemory).read_u64(object, symbol)?;
     // SAFETY: `objc_host_class` maps a guest class object to the one this
     // runtime registered for it, and leaves anything else alone - so the pointer
@@ -1023,6 +1035,9 @@ fn call_runtime(
     }
     if let Some((kind, first, second)) = imp_return {
         kind.hand_out(symbol, vm, ctx.rax, first, second);
+    }
+    if symbol == "objc_setExceptionPreprocessor" {
+        ctx.rax = crate::abi::Callbacks::unsubstitute(vm, ctx.rax);
     }
     Ok(())
 }

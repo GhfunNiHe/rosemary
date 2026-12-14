@@ -165,25 +165,8 @@ fn call_block(symbol: &str, host: u64, args: &[u64]) {
     }
 }
 
-/// `void dispatch_async(dispatch_queue_t queue, dispatch_block_t block)`
-fn dispatch_async(
-    symbol: &str,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
-    callbacks: &dyn Callbacks,
-) -> Result<()> {
-    let (queue, block) = (ctx.rdi, ctx.rsi);
-    if block == 0 {
-        return Err(bad_pointer(symbol, 0));
-    }
-    substitute_block(symbol, block, mem, callbacks)?;
-    let host = host_or_refuse(symbol)?;
-    call_block(symbol, host, &[queue, block]);
-    Ok(())
-}
-
-/// `void dispatch_sync(dispatch_queue_t queue, dispatch_block_t block)`
-fn dispatch_sync(
+/// `void dispatch_[barrier_]{async,sync}(dispatch_queue_t, dispatch_block_t)`
+fn queue_and_block(
     symbol: &str,
     ctx: &mut RegisterContext,
     mem: &mut dyn GuestMemory,
@@ -195,6 +178,82 @@ fn dispatch_sync(
     }
     substitute_block(symbol, block, mem, callbacks)?;
     call_block(symbol, host_or_refuse(symbol)?, &[queue, block]);
+    Ok(())
+}
+
+/// `dispatch_block_t dispatch_block_create(dispatch_block_flags_t flags,
+/// dispatch_block_t block)`
+fn block_create_shim(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (flags, block) = (ctx.rdi, ctx.rsi);
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+    }
+    let host = host_or_refuse(symbol)?;
+    // SAFETY: the two word-sized arguments, and a block pointer answer.
+    let f: extern "C" fn(u64, u64) -> u64 =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, u64) -> u64>(host) };
+    ctx.rax = f(flags, block);
+    Ok(())
+}
+
+/// `dispatch_block_t dispatch_block_create_with_qos_class(dispatch_block_flags_t
+/// flags, dispatch_qos_class_t qos, int relative_priority, dispatch_block_t block)`
+fn block_create_with_qos_class_shim(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (flags, qos, priority, block) = (ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx);
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+    }
+    let host = host_or_refuse(symbol)?;
+    // SAFETY: three word-sized arguments, a block pointer, and a pointer answer.
+    let f: extern "C" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, u64, u64, u64) -> u64>(host) };
+    ctx.rax = f(flags, qos, priority, block);
+    Ok(())
+}
+
+/// `void dispatch_block_perform(dispatch_block_flags_t flags,
+/// dispatch_block_t block)`
+fn block_perform_shim(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (flags, block) = (ctx.rdi, ctx.rsi);
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+    }
+    call_block(symbol, host_or_refuse(symbol)?, &[flags, block]);
+    Ok(())
+}
+
+/// `void dispatch_block_notify(dispatch_block_t block, dispatch_queue_t queue,
+/// dispatch_block_t notification)`
+fn block_notify_shim(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (block, queue, notification) = (ctx.rdi, ctx.rsi, ctx.rdx);
+    if notification != 0 {
+        substitute_block(symbol, notification, mem, callbacks)?;
+    }
+    call_block(
+        symbol,
+        host_or_refuse(symbol)?,
+        &[block, queue, notification],
+    );
     Ok(())
 }
 
@@ -523,9 +582,27 @@ pub type Shim = crate::signal::Shim;
 /// libdispatch.
 pub fn shim_for(name: &str) -> Option<Shim> {
     match name {
-        "dispatch_async" => Some(bind!(callback "dispatch_async" => dispatch_async)),
-        "dispatch_sync" => Some(bind!(callback "dispatch_sync" => dispatch_sync)),
+        "dispatch_async" => Some(bind!(callback "dispatch_async" => queue_and_block)),
+        "dispatch_sync" => Some(bind!(callback "dispatch_sync" => queue_and_block)),
+        "dispatch_barrier_async" => {
+            Some(bind!(callback "dispatch_barrier_async" => queue_and_block))
+        }
+        "dispatch_barrier_sync" => Some(bind!(callback "dispatch_barrier_sync" => queue_and_block)),
+        "dispatch_block_create" => {
+            Some(bind!(callback "dispatch_block_create" => block_create_shim))
+        }
+        "dispatch_block_create_with_qos_class" => Some(bind!(
+            callback "dispatch_block_create_with_qos_class" => block_create_with_qos_class_shim
+        )),
+        "dispatch_block_perform" => {
+            Some(bind!(callback "dispatch_block_perform" => block_perform_shim))
+        }
+        "dispatch_block_notify" => {
+            Some(bind!(callback "dispatch_block_notify" => block_notify_shim))
+        }
         "dispatch_after" => Some(bind!(callback "dispatch_after" => dispatch_after)),
+        // The same three-register shape as `dispatch_after`: iterations, queue, block.
+        "dispatch_apply" => Some(bind!(callback "dispatch_apply" => dispatch_after)),
         "dispatch_once" => Some(bind!(callback "dispatch_once" => dispatch_once)),
         "dispatch_data_create" => {
             Some(bind!(callback "dispatch_data_create" => dispatch_data_create))
@@ -570,6 +647,7 @@ pub fn shim_for(name: &str) -> Option<Shim> {
             Some(bind!(callback "xpc_dictionary_apply" => object_and_applier))
         }
         "xpc_array_apply" => Some(bind!(callback "xpc_array_apply" => object_and_applier)),
+        "dispatch_data_apply" => Some(bind!(callback "dispatch_data_apply" => object_and_applier)),
         "qsort_b" => Some(bind!(callback "qsort_b" => qsort_b)),
         "dyld_get_image_versions" => {
             Some(bind!(callback "dyld_get_image_versions" => dyld_get_image_versions))

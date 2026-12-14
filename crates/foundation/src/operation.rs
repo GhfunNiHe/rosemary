@@ -714,7 +714,7 @@ unsafe extern "C" fn add_operations_wait(receiver: Id, _sel: Sel, operations: Id
     // SAFETY: an array, or something that is not one - in which case there is
     // nothing to add.
     let members: Vec<Id> = match unsafe {
-        corefoundation::collections::array(operations as corefoundation::base::CFTypeRef)
+        corefoundation::collections::array_view(operations as corefoundation::base::CFTypeRef)
     } {
         Some(array) => array.values.iter().map(|v| *v as Id).collect(),
         None => return,

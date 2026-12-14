@@ -11,6 +11,7 @@ pub mod host;
 pub mod ifaddrs;
 pub mod interface;
 pub mod resolve;
+pub mod resolv;
 pub mod socket;
 pub mod sockopt;
 
@@ -19,6 +20,7 @@ exports::group! {
     socket,
     sockopt,
     resolve,
+    resolv,
     ifaddrs,
     interface,
 }

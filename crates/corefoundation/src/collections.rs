@@ -47,9 +47,14 @@ impl Drop for ArrayContents {
 pub fn array_class() -> &'static Class {
     static CLASS: OnceLock<usize> = OnceLock::new();
     let p = *CLASS.get_or_init(|| {
-        objc::class::ptr(register::<ArrayContents>(
+        // Literal arrays also report the type of NSArray, without inheriting mutation.
+        let base = crate::base::abstract_class(c"NSArray", None);
+        crate::base::note_type_class(base);
+        let mutable = crate::base::abstract_class(c"NSMutableArray", Some(base));
+        objc::class::ptr(crate::boxed::register::<ArrayContents>(
             c"__NSCFArray",
-            crate::base::mutable_pair(c"NSArray", c"NSMutableArray"),
+            Some(mutable),
+            false,
         )) as usize
     });
     // SAFETY: a leaked `Class` this crate registered.
@@ -74,6 +79,50 @@ pub fn new_array(values: &[CFTypeRef], policy: Policy, mutable: bool) -> CFTypeR
 /// As [`contents`].
 pub unsafe fn array<'a>(object: CFTypeRef) -> Option<&'a mut ArrayContents> {
     unsafe { contents(object, array_class()) }
+}
+
+/// Clang's `__objc_arrayobj` points into `__objc_arraydata` in the same image.
+#[repr(C)]
+pub struct ConstantArray {
+    pub isa: *const Class,
+    pub count: usize,
+    pub objects: *const CFTypeRef,
+}
+
+pub struct ArrayView<'a> {
+    pub values: &'a [CFTypeRef],
+    pub policy: Policy,
+}
+
+/// Borrow a heap or image-backed array without taking ownership of its elements.
+///
+/// # Safety
+///
+/// `object` must be null or a live object. Its storage must remain valid and
+/// unmodified for `'a`.
+pub unsafe fn array_view<'a>(object: CFTypeRef) -> Option<ArrayView<'a>> {
+    if let Some(array) =
+        unsafe { crate::boxed::contents_ref::<ArrayContents>(object, array_class()) }
+    {
+        return Some(ArrayView {
+            values: &array.values,
+            policy: array.policy,
+        });
+    }
+    if unsafe { crate::base::class_of(object) }?.name_str() != "NSConstantArray" {
+        return None;
+    }
+    // SAFETY: the image supplies exactly `count` pointers for a nonempty literal.
+    let array = unsafe { &*object.cast::<ConstantArray>() };
+    let values = if array.count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(array.objects, array.count) }
+    };
+    Some(ArrayView {
+        values,
+        policy: Policy::from_type_callbacks(),
+    })
 }
 
 //
