@@ -85,6 +85,15 @@ unsafe fn store(out: *mut c_void, path: PathBuf) {
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast::<u8>(), FS_REF_BYTES) };
 }
 
+/// The host path a reference this tree made names, or `None` for anything else.
+///
+/// # Safety
+///
+/// `reference` is null or readable for [`FS_REF_BYTES`].
+pub unsafe fn load_path(reference: *const c_void) -> Option<PathBuf> {
+    unsafe { load(reference) }
+}
+
 /// The path a reference this tree made names, or `None` for anything else.
 ///
 /// # Safety
@@ -466,18 +475,378 @@ pub unsafe extern "C" fn FSCreateFileUnicode(
     NO_ERR
 }
 
+/// Decode `length` UTF-16 code units at `name` into a single path leaf.
+unsafe fn unicode_leaf(name: *const u16, length: u64) -> Option<String> {
+    if name.is_null() || length == 0 {
+        return None;
+    }
+    // SAFETY: caller states `name` holds `length` UTF-16 code units.
+    let units = unsafe { std::slice::from_raw_parts(name, length as usize) };
+    let text = String::from_utf16(units).ok()?;
+    (!text.contains('/') && !text.contains('\0')).then_some(text)
+}
+
+/// `OSErr FSCreateDirectoryUnicode(const FSRef *parentRef, UniCharCount
+/// nameLength, const UniChar *name, FSCatalogInfoBitmap whichInfo, const
+/// FSCatalogInfo *catalogInfo, FSRef *newRef, FSSpecPtr newSpec, UInt32
+/// *newDirID)`
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn FSCreateDirectoryUnicode(
+    parent: *const c_void,
+    length: u64,
+    name: *const u16,
+    _which_info: u32,
+    _catalog_info: *const c_void,
+    new_ref: *mut c_void,
+    _new_spec: *mut c_void,
+    new_dir_id: *mut u32,
+) -> i16 {
+    use std::os::unix::fs::MetadataExt;
+    let Some(directory) = (unsafe { load(parent) }) else {
+        return PARAM_ERR as i16;
+    };
+    let Some(leaf) = (unsafe { unicode_leaf(name, length) }) else {
+        return PARAM_ERR as i16;
+    };
+    let path = directory.join(leaf);
+    match std::fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return DUP_FN_ERR as i16,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DIR_NF_ERR as i16,
+        Err(_) => return IO_ERR as i16,
+    }
+    if !new_dir_id.is_null() {
+        let ino = std::fs::metadata(&path).map_or(0, |m| m.ino() as u32);
+        // SAFETY: nullable out-parameter, checked above.
+        unsafe { *new_dir_id = ino };
+    }
+    if !new_ref.is_null() {
+        // SAFETY: caller states `new_ref` holds a whole `FSRef`.
+        unsafe { store(new_ref, path) };
+    }
+    NO_ERR as i16
+}
+
+/// `OSErr FSMakeFSRefUnicode(const FSRef *parentRef, UniCharCount nameLength,
+/// const UniChar *name, TextEncoding textEncodingHint, FSRef *newRef)`
+pub unsafe extern "C" fn FSMakeFSRefUnicode(
+    parent: *const c_void,
+    length: u64,
+    name: *const u16,
+    _encoding_hint: u32,
+    new_ref: *mut c_void,
+) -> i16 {
+    if new_ref.is_null() {
+        return PARAM_ERR as i16;
+    }
+    let Some(directory) = (unsafe { load(parent) }) else {
+        return PARAM_ERR as i16;
+    };
+    let Some(leaf) = (unsafe { unicode_leaf(name, length) }) else {
+        return PARAM_ERR as i16;
+    };
+    let path = directory.join(leaf);
+    let exists = std::fs::symlink_metadata(&path).is_ok()
+        || prefix::ns::to_guest(&path)
+            .and_then(|g| g.to_str().map(darwin::images::virtual_directory))
+            .unwrap_or(false);
+    if !exists {
+        return FNF_ERR as i16;
+    }
+    // SAFETY: `new_ref` checked non-null above.
+    unsafe { store(new_ref, path) };
+    NO_ERR as i16
+}
+
+/// `OSErr FSRenameUnicode(const FSRef *ref, UniCharCount nameLength, const
+/// UniChar *name, TextEncoding textEncodingHint, FSRef *newRef)`
+pub unsafe extern "C" fn FSRenameUnicode(
+    reference: *const c_void,
+    length: u64,
+    name: *const u16,
+    _encoding_hint: u32,
+    new_ref: *mut c_void,
+) -> i16 {
+    let Some(old_path) = (unsafe { load(reference) }) else {
+        return PARAM_ERR as i16;
+    };
+    let Some(parent) = old_path.parent() else {
+        return PARAM_ERR as i16;
+    };
+    let Some(leaf) = (unsafe { unicode_leaf(name, length) }) else {
+        return PARAM_ERR as i16;
+    };
+    let new_path = parent.join(leaf);
+    if new_path != old_path && std::fs::symlink_metadata(&new_path).is_ok() {
+        return DUP_FN_ERR as i16;
+    }
+    match std::fs::rename(&old_path, &new_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FNF_ERR as i16,
+        Err(_) => return IO_ERR as i16,
+    }
+    if !new_ref.is_null() {
+        // SAFETY: `new_ref` checked non-null above (and may alias `reference`).
+        unsafe { store(new_ref, new_path) };
+    }
+    NO_ERR as i16
+}
+
+/// `OSErr FSSetCatalogInfo(const FSRef *ref, FSCatalogInfoBitmap whichInfo,
+/// const FSCatalogInfo *catalogInfo)`
+///
+/// Applies POSIX mode and read-only lock changes where requested; HFS+ Finder
+/// metadata has no counterpart on non-macOS filesystems.
+pub unsafe extern "C" fn FSSetCatalogInfo(
+    reference: *const c_void,
+    which_info: u32,
+    catalog_info: *const CatalogInfo,
+) -> i16 {
+    use std::os::unix::fs::PermissionsExt;
+    if which_info != 0 && catalog_info.is_null() {
+        return PARAM_ERR as i16;
+    }
+    let Some(path) = (unsafe { load(reference) }) else {
+        return PARAM_ERR as i16;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return FNF_ERR as i16;
+    };
+    if which_info == 0 {
+        return NO_ERR as i16;
+    }
+    // SAFETY: `catalog_info` checked non-null above.
+    let info = unsafe { catalog_info.read_unaligned() };
+    if which_info & info::PERMISSIONS != 0 && info.permissions.mode != 0 {
+        let perms = std::fs::Permissions::from_mode(u32::from(info.permissions.mode) & 0o7777);
+        let _ = std::fs::set_permissions(&path, perms);
+    } else if which_info & info::NODE_FLAGS != 0 {
+        let mut perms = meta.permissions();
+        perms.set_readonly(info.node_flags & NODE_LOCKED != 0);
+        let _ = std::fs::set_permissions(&path, perms);
+    }
+    NO_ERR as i16
+}
+
+/// Pick an unused leaf inside `directory` (`name`, `stem 2.ext`, ...).
+fn free_trash_name(directory: &std::path::Path, name: &str) -> String {
+    let taken = |candidate: &str| std::fs::symlink_metadata(directory.join(candidate)).is_ok();
+    if !taken(name) {
+        return name.to_string();
+    }
+    let p = std::path::Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = p.extension().and_then(|e| e.to_str());
+    (2_u64..)
+        .map(|n| match ext {
+            Some(e) => format!("{stem} {n}.{e}"),
+            None => format!("{stem} {n}"),
+        })
+        .find(|c| !taken(c))
+        .expect("an unbounded counter finds a free name")
+}
+
+/// `OSStatus FSMoveObjectToTrashSync(const FSRef *source, FSRef *target,
+/// OptionBits options)`
+pub unsafe extern "C" fn FSMoveObjectToTrashSync(
+    source: *const c_void,
+    target: *mut c_void,
+    _options: u32,
+) -> OSStatus {
+    use std::os::unix::fs::DirBuilderExt;
+    let Some(from) = (unsafe { load(source) }) else {
+        return PARAM_ERR;
+    };
+    if std::fs::symlink_metadata(&from).is_err() {
+        return FNF_ERR;
+    }
+    let Some(leaf) = from.file_name().and_then(|n| n.to_str()) else {
+        return PARAM_ERR;
+    };
+    let trash = prefix::ns::host_path(&format!("{}/.Trash", foundation::home_directory()));
+    if std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&trash)
+        .is_err()
+    {
+        return IO_ERR;
+    }
+    let landed = trash.join(free_trash_name(&trash, leaf));
+    match std::fs::rename(&from, &landed) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FNF_ERR,
+        Err(_) => return IO_ERR,
+    }
+    if !target.is_null() {
+        // SAFETY: `target` checked non-null above.
+        unsafe { store(target, landed) };
+    }
+    NO_ERR
+}
+
+/// Open data forks (`FSForkIOParam` / `FSIORefNum` table).
+///
+/// Reference numbers start at 1 (`u32` wrapped into positive `i16`) so `0` is
+/// never a live fork.
+static FORKS: Mutex<Option<HashMap<i16, std::fs::File>>> = Mutex::new(None);
+static NEXT_FORK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `errFSBadForkRef` and `eofErr`.
+const BAD_FORK_REF: i16 = -1402;
+const EOF_ERR: i16 = -39;
+
+/// `OSErr FSOpenFork(const FSRef *ref, UniCharCount forkNameLength, const
+/// UniChar *forkName, SInt8 permissions, FSIORefNum *forkRefNum)`
+///
+/// Opens the unnamed data fork (`forkNameLength == 0`). Named HFS+ forks
+/// (such as `"RESOURCE_FORK"`) do not exist on non-macOS filesystems and
+/// fail cleanly with `fnfErr` (`-43`) when opened for reading or `ioErr` when
+/// opened for writing.
+pub unsafe extern "C" fn FSOpenFork(
+    reference: *const c_void,
+    fork_name_length: u64,
+    fork_name: *const u16,
+    permissions: i8,
+    fork_ref_num: *mut i16,
+) -> i16 {
+    if fork_ref_num.is_null() || (fork_name_length > 0 && fork_name.is_null()) {
+        return PARAM_ERR as i16;
+    }
+    // SAFETY: checked non-null above.
+    unsafe { *fork_ref_num = 0 };
+    let Some(path) = (unsafe { load(reference) }) else {
+        return PARAM_ERR as i16;
+    };
+    if fork_name_length > 0 {
+        return FNF_ERR as i16;
+    }
+    // `fsCurPerm` (0) / `fsRdPerm` (1) / `fsWrPerm` (2) / `fsRdWrPerm` (3).
+    let (read, write) = match permissions & 0x0f {
+        1 => (true, false),
+        2 => (false, true),
+        0 | 3 | 4 => (true, true),
+        _ => (true, false),
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(read)
+        .write(write)
+        .open(&path)
+        .or_else(|e| {
+            // `fsCurPerm` (0) falls back to read-only on read-only files.
+            if permissions == 0 {
+                std::fs::OpenOptions::new().read(true).open(&path)
+            } else {
+                Err(e)
+            }
+        });
+    let file = match file {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FNF_ERR as i16,
+        Err(_) => return IO_ERR as i16,
+    };
+    let raw = NEXT_FORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = ((raw % 30_000) as i16) + 1;
+    FORKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(id, file);
+    // SAFETY: checked non-null above.
+    unsafe { *fork_ref_num = id };
+    NO_ERR as i16
+}
+
+/// `OSErr FSWriteFork(FSIORefNum forkRefNum, UInt16 positionMode, SInt64
+/// positionOffset, ByteCount requestCount, const void *buffer, ByteCount
+/// *actualCount)`
+pub unsafe extern "C" fn FSWriteFork(
+    fork_ref_num: i16,
+    position_mode: u16,
+    position_offset: i64,
+    request_count: u64,
+    buffer: *const u8,
+    actual_count: *mut u64,
+) -> i16 {
+    use std::io::{Seek, SeekFrom, Write};
+    if !actual_count.is_null() {
+        // SAFETY: nullable out-parameter, checked above.
+        unsafe { *actual_count = 0 };
+    }
+    if request_count > 0 && buffer.is_null() {
+        return PARAM_ERR as i16;
+    }
+    let mut held = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(file) = held.as_mut().and_then(|m| m.get_mut(&fork_ref_num)) else {
+        return BAD_FORK_REF;
+    };
+    // Low two bits of `positionMode`: 0 = `fsAtMark`, 1 = `fsFromStart`,
+    // 2 = `fsFromLEOF`, 3 = `fsFromMark`.
+    let seek = match position_mode & 0x03 {
+        0 => None,
+        1 => u64::try_from(position_offset)
+            .ok()
+            .map(SeekFrom::Start)
+            .or(Some(SeekFrom::Start(u64::MAX))),
+        2 => Some(SeekFrom::End(position_offset)),
+        _ => Some(SeekFrom::Current(position_offset)),
+    };
+    if let Some(SeekFrom::Start(u64::MAX)) = seek {
+        return EOF_ERR;
+    }
+    if let Some(pos) = seek
+        && file.seek(pos).is_err()
+    {
+        return IO_ERR as i16;
+    }
+    let data = match request_count {
+        0 => &[][..],
+        // SAFETY: checked non-null above for `request_count > 0`.
+        n => unsafe { std::slice::from_raw_parts(buffer, n as usize) },
+    };
+    if file.write_all(data).is_err() {
+        return IO_ERR as i16;
+    }
+    if !actual_count.is_null() {
+        // SAFETY: checked non-null above.
+        unsafe { *actual_count = request_count };
+    }
+    NO_ERR as i16
+}
+
+/// `OSErr FSCloseFork(FSIORefNum forkRefNum)`
+pub unsafe extern "C" fn FSCloseFork(fork_ref_num: i16) -> i16 {
+    let removed = FORKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.remove(&fork_ref_num));
+    match removed {
+        Some(_) => NO_ERR as i16,
+        None => BAD_FORK_REF,
+    }
+}
+
 exports::exports! {
     functions {
+        "FSCloseFork" => FSCloseFork,
+        "FSCreateDirectoryUnicode" => FSCreateDirectoryUnicode,
         "FSCreateFileUnicode" => FSCreateFileUnicode,
         "FSFindFolder" => FSFindFolder,
         "FindFolder" => FindFolder,
+        "FSMakeFSRefUnicode" => FSMakeFSRefUnicode,
+        "FSMoveObjectToTrashSync" => FSMoveObjectToTrashSync,
+        "FSOpenFork" => FSOpenFork,
         "FSPathMakeRef" => FSPathMakeRef,
         "FSRefMakePath" => FSRefMakePath,
+        "FSRenameUnicode" => FSRenameUnicode,
         "FSCompareFSRefs" => FSCompareFSRefs,
         "FSIsAliasFile" => FSIsAliasFile,
         "FSResolveAliasFile" => FSResolveAliasFile,
         "FSGetCatalogInfo" => FSGetCatalogInfo,
+        "FSSetCatalogInfo" => FSSetCatalogInfo,
         "FSGetVolumeInfo" => FSGetVolumeInfo,
+        "FSWriteFork" => FSWriteFork,
     }
 }
 
@@ -675,6 +1044,103 @@ mod tests {
         };
         assert_eq!(status, NO_ERR as i16);
         assert!(name.length > 0 && name.length <= 255);
+    }
+
+    #[test]
+    fn directory_unicode_rename_and_fork_io_round_trip() {
+        let root = std::env::temp_dir().join(format!("rosemary-fsfork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut root_ref = [0_u8; FS_REF_BYTES];
+        unsafe { store(root_ref.as_mut_ptr().cast(), root.clone()) };
+
+        let sub: Vec<u16> = "sub".encode_utf16().collect();
+        let mut sub_ref = [0_u8; FS_REF_BYTES];
+        let mut dir_id = 0_u32;
+        unsafe {
+            assert_eq!(
+                FSCreateDirectoryUnicode(
+                    root_ref.as_ptr().cast(),
+                    sub.len() as u64,
+                    sub.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    sub_ref.as_mut_ptr().cast(),
+                    std::ptr::null_mut(),
+                    &mut dir_id,
+                ),
+                NO_ERR as i16
+            );
+            assert!(root.join("sub").is_dir());
+            assert_ne!(dir_id, 0);
+
+            let file_name: Vec<u16> = "draft.txt".encode_utf16().collect();
+            let mut file_ref = [0_u8; FS_REF_BYTES];
+            assert_eq!(
+                FSCreateFileUnicode(
+                    sub_ref.as_ptr().cast(),
+                    file_name.len() as u64,
+                    file_name.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    file_ref.as_mut_ptr().cast(),
+                    std::ptr::null_mut(),
+                ),
+                NO_ERR
+            );
+
+            let mut fork = 0_i16;
+            assert_eq!(
+                FSOpenFork(file_ref.as_ptr().cast(), 0, std::ptr::null(), 2, &mut fork),
+                NO_ERR as i16
+            );
+            let payload = b"hello fork";
+            let mut written = 0_u64;
+            assert_eq!(
+                FSWriteFork(
+                    fork,
+                    1,
+                    0,
+                    payload.len() as u64,
+                    payload.as_ptr(),
+                    &mut written
+                ),
+                NO_ERR as i16
+            );
+            assert_eq!(written, payload.len() as u64);
+            assert_eq!(FSCloseFork(fork), NO_ERR as i16);
+            assert_eq!(FSCloseFork(fork), BAD_FORK_REF);
+
+            let renamed: Vec<u16> = "final.txt".encode_utf16().collect();
+            let mut renamed_ref = [0_u8; FS_REF_BYTES];
+            assert_eq!(
+                FSRenameUnicode(
+                    file_ref.as_ptr().cast(),
+                    renamed.len() as u64,
+                    renamed.as_ptr(),
+                    0,
+                    renamed_ref.as_mut_ptr().cast(),
+                ),
+                NO_ERR as i16
+            );
+            let mut looked_up = [0_u8; FS_REF_BYTES];
+            assert_eq!(
+                FSMakeFSRefUnicode(
+                    sub_ref.as_ptr().cast(),
+                    renamed.len() as u64,
+                    renamed.as_ptr(),
+                    0,
+                    looked_up.as_mut_ptr().cast(),
+                ),
+                NO_ERR as i16
+            );
+            assert_eq!(
+                FSCompareFSRefs(renamed_ref.as_ptr().cast(), looked_up.as_ptr().cast()),
+                NO_ERR
+            );
+            assert_eq!(std::fs::read(root.join("sub/final.txt")).unwrap(), payload);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 

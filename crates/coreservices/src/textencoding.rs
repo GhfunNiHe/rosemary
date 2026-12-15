@@ -438,6 +438,18 @@ pub unsafe extern "C" fn GetTextEncodingBase(encoding: u32) -> u32 {
     encoding & 0xffff
 }
 
+/// `TextEncodingVariant GetTextEncodingVariant(TextEncoding encoding)` — the
+/// 10 bits starting at bit 16 that [`create_text_encoding`] packed.
+pub unsafe extern "C" fn GetTextEncodingVariant(encoding: u32) -> u32 {
+    (encoding >> 16) & 0x3ff
+}
+
+/// `TextEncodingFormat GetTextEncodingFormat(TextEncoding encoding)` — the
+/// 6 bits starting at bit 26 that [`create_text_encoding`] packed.
+pub unsafe extern "C" fn GetTextEncodingFormat(encoding: u32) -> u32 {
+    (encoding >> 26) & 0x3f
+}
+
 /// `smSingleByte`: every character [`CharacterByteType`] is ever asked about
 /// is one, since nothing in this tree implements a double-byte script's
 /// encoding (`smDoubleByte` answers "none installed" for the same reason - see
@@ -748,17 +760,342 @@ pub unsafe extern "C" fn ConvertFromUnicodeToText(
     status
 }
 
+/// Canonical IANA charset names for the encodings this tree names, reverse of
+/// [`TECGetTextEncodingFromInternetName`].
+const INTERNET_NAMES: &[(u32, &[u8])] = &[
+    (encoding::UTF8, b"utf-8"),
+    (encoding::UTF16, b"utf-16"),
+    (encoding::UTF16_BE, b"utf-16be"),
+    (encoding::UTF16_LE, b"utf-16le"),
+    (encoding::UTF32, b"utf-32"),
+    (encoding::UTF32_BE, b"utf-32be"),
+    (encoding::UTF32_LE, b"utf-32le"),
+    (encoding::ASCII, b"us-ascii"),
+    (encoding::MAC_ROMAN, b"macintosh"),
+    (encoding::WINDOWS_LATIN1, b"windows-1252"),
+    (encoding::ISO_LATIN_1, b"iso-8859-1"),
+    (0x0202, b"iso-8859-2"),
+    (0x020f, b"iso-8859-15"),
+    (0x0501, b"windows-1250"),
+    (0x0502, b"windows-1251"),
+    (0x0503, b"windows-1253"),
+    (0x0504, b"windows-1254"),
+    (0x0a01, b"shift_jis"),
+    (0x0920, b"euc-jp"),
+    (0x0930, b"gb2312"),
+    (0x0940, b"euc-kr"),
+    (0x0a03, b"big5"),
+];
+
+/// `OSStatus TECGetTextEncodingInternetName(TextEncoding textEncoding,
+/// Str255 internetName)`
+pub unsafe extern "C" fn TECGetTextEncodingInternetName(
+    text_encoding: u32,
+    internet_name: *mut u8,
+) -> OSStatus {
+    if internet_name.is_null() {
+        return PARAM_ERR;
+    }
+    let normalized = if text_encoding & 0xff00 == 0x0100 {
+        (text_encoding & 0xfc00_0000) | 0x0100
+    } else {
+        text_encoding
+    };
+    let Some((_, name)) = INTERNET_NAMES
+        .iter()
+        .find(|(code, _)| *code == text_encoding || *code == normalized)
+    else {
+        return UNSUPPORTED_ENCODING;
+    };
+    // SAFETY: the caller supplies a 256-byte `Str255` Pascal buffer.
+    unsafe {
+        internet_name.write(name.len() as u8);
+        std::ptr::copy_nonoverlapping(name.as_ptr(), internet_name.add(1), name.len());
+    }
+    NO_ERR
+}
+
+/// `OSStatus TECFlushText(TECObjectRef encodingConverter, UInt8 *outputBuffer,
+/// ByteCount outputBufferLength, ByteCount *actualOutputLength)`
+///
+/// [`TECConvertText`] converts whole characters without holding pending output,
+/// so flushing writes zero trailing bytes and resets BOM detection.
+pub unsafe extern "C" fn TECFlushText(
+    tec: *mut c_void,
+    _output_buffer: *mut u8,
+    _output_buffer_length: u64,
+    actual_output_length: *mut u64,
+) -> OSStatus {
+    if tec.is_null() {
+        return PARAM_ERR;
+    }
+    if !actual_output_length.is_null() {
+        // SAFETY: nullable out-parameter, checked above.
+        unsafe { *actual_output_length = 0 };
+    }
+    // SAFETY: `tec` is non-null and live per caller contract.
+    unsafe { TECClearConverterContextInfo(tec) }
+}
+
+/// A live `TECSnifferObjectRef`: the candidate encodings the caller asked to
+/// sniff for.
+struct Sniffer {
+    encodings: Vec<u32>,
+}
+
+/// `OSStatus TECCountAvailableSniffers(ItemCount *numberOfEncodings)`
+///
+/// No system sniffer plug-ins are installed here, so the count is zero.
+pub unsafe extern "C" fn TECCountAvailableSniffers(count: *mut u64) -> OSStatus {
+    if count.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: non-null out-parameter.
+    unsafe { *count = 0 };
+    NO_ERR
+}
+
+/// `OSStatus TECGetAvailableSniffers(TextEncoding availableSniffers[],
+/// ItemCount maxAvailableSniffers, ItemCount *actualAvailableSniffers)`
+pub unsafe extern "C" fn TECGetAvailableSniffers(
+    _available: *mut u32,
+    _max: u64,
+    actual: *mut u64,
+) -> OSStatus {
+    if actual.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: non-null out-parameter.
+    unsafe { *actual = 0 };
+    NO_ERR
+}
+
+/// `OSStatus TECCreateSniffer(TECSnifferObjectRef *encodingSniffer,
+/// TextEncoding testEncodings[], ItemCount numTextEncodings)`
+pub unsafe extern "C" fn TECCreateSniffer(
+    sniffer: *mut *mut c_void,
+    test_encodings: *const u32,
+    num_encodings: u64,
+) -> OSStatus {
+    if sniffer.is_null() || (num_encodings > 0 && test_encodings.is_null()) {
+        return PARAM_ERR;
+    }
+    let encodings = match num_encodings {
+        0 => vec![
+            encoding::UTF8,
+            encoding::UTF16_BE,
+            encoding::UTF16_LE,
+            encoding::MAC_ROMAN,
+        ],
+        // SAFETY: `test_encodings` is non-null and holds `num_encodings` words.
+        n => unsafe { std::slice::from_raw_parts(test_encodings, n as usize) }.to_vec(),
+    };
+    let boxed = Box::into_raw(Box::new(Sniffer { encodings }));
+    // SAFETY: `sniffer` is non-null.
+    unsafe { *sniffer = boxed.cast() };
+    NO_ERR
+}
+
+/// `OSStatus TECDisposeSniffer(TECSnifferObjectRef encodingSniffer)`
+pub unsafe extern "C" fn TECDisposeSniffer(sniffer: *mut c_void) -> OSStatus {
+    if sniffer.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: a `Sniffer` allocated by [`TECCreateSniffer`].
+    drop(unsafe { Box::from_raw(sniffer.cast::<Sniffer>()) });
+    NO_ERR
+}
+
+/// Count malformed sequences when `input` is decoded under `code`.
+fn sniff_errors(input: &[u8], code: u32) -> (u64, u64) {
+    let Some(supported_code) = supported(code) else {
+        return (u64::MAX, 0);
+    };
+    let (stream_code, mut at) = corefoundation::string::stream_encoding(input, supported_code);
+    let mut errors = 0_u64;
+    let mut features = u64::from(at > 0);
+    while at < input.len() {
+        match decode_one(&input[at..], stream_code) {
+            Ok((ch, used)) => {
+                if !ch.is_ascii() {
+                    features += 1;
+                }
+                at += used;
+            }
+            Err(_) => {
+                errors += 1;
+                at += 1;
+            }
+        }
+    }
+    (errors, features)
+}
+
+/// `OSStatus TECSniffTextEncoding(TECSnifferObjectRef encodingSniffer,
+/// ConstTextPtr inputBuffer, ByteCount inputBufferLength, TextEncoding
+/// testEncodings[], ItemCount numTextEncodings, ItemCount numErrsArray[],
+/// ItemCount maxErrs, ItemCount numFeaturesArray[], ItemCount maxFeatures)`
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn TECSniffTextEncoding(
+    sniffer: *mut c_void,
+    input_buffer: *const u8,
+    input_buffer_length: u64,
+    test_encodings: *mut u32,
+    num_encodings: u64,
+    num_errs: *mut u64,
+    _max_errs: u64,
+    num_features: *mut u64,
+    _max_features: u64,
+) -> OSStatus {
+    if sniffer.is_null()
+        || test_encodings.is_null()
+        || num_errs.is_null()
+        || num_features.is_null()
+        || (input_buffer_length > 0 && input_buffer.is_null())
+    {
+        return PARAM_ERR;
+    }
+    // SAFETY: a live `Sniffer` from [`TECCreateSniffer`].
+    let sniffer = unsafe { &*sniffer.cast::<Sniffer>() };
+    let input = match input_buffer_length {
+        0 => &[][..],
+        // SAFETY: checked non-null above for non-zero length.
+        n => unsafe { std::slice::from_raw_parts(input_buffer, n as usize) },
+    };
+    let count = (num_encodings as usize).min(sniffer.encodings.len());
+    let mut ranked: Vec<(u32, u64, u64)> = sniffer
+        .encodings
+        .iter()
+        .take(count)
+        .map(|&enc| {
+            let (errs, feats) = sniff_errors(input, enc);
+            (enc, errs, feats)
+        })
+        .collect();
+    // Fewest errors first, then most non-ASCII / BOM features first.
+    ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+    for (i, (enc, errs, feats)) in ranked.into_iter().enumerate() {
+        // SAFETY: caller supplied arrays of `num_encodings >= count` items.
+        unsafe {
+            *test_encodings.add(i) = enc;
+            *num_errs.add(i) = errs;
+            *num_features.add(i) = feats;
+        }
+    }
+    NO_ERR
+}
+
+/// Seconds between Carbon's 1904-01-01 00:00:00 UTC epoch and CoreFoundation's
+/// 2001-01-01 00:00:00 UTC epoch (`2082844800 + 978307200`).
+const CF_EPOCH_SINCE_1904: f64 = 3_061_152_000.0;
+
+/// `UTCDateTime` in `<UTCUtils.h>`, packed to 2-byte alignment (8 bytes total:
+/// `UInt16 highSeconds`, `UInt32 lowSeconds`, `UInt16 fraction`).
+#[repr(C, packed(2))]
+#[derive(Clone, Copy, Default)]
+pub struct UtcDateTime {
+    pub high_seconds: u16,
+    pub low_seconds: u32,
+    pub fraction: u16,
+}
+
+/// `OSStatus UCConvertCFAbsoluteTimeToUTCDateTime(CFAbsoluteTime iSeconds,
+/// UTCDateTime *oUTCDateTime)`
+pub unsafe extern "C" fn UCConvertCFAbsoluteTimeToUTCDateTime(
+    seconds: f64,
+    out: *mut UtcDateTime,
+) -> OSStatus {
+    if out.is_null() || !seconds.is_finite() {
+        return PARAM_ERR;
+    }
+    let since_1904 = seconds + CF_EPOCH_SINCE_1904;
+    if !(0.0..281_474_976_710_656.0).contains(&since_1904) {
+        return PARAM_ERR;
+    }
+    let whole = since_1904.floor();
+    let total_secs = whole as u64;
+    let frac = ((since_1904 - whole) * 65536.0).round().clamp(0.0, 65535.0) as u16;
+    // SAFETY: `out` checked non-null above.
+    unsafe {
+        out.write_unaligned(UtcDateTime {
+            high_seconds: (total_secs >> 32) as u16,
+            low_seconds: total_secs as u32,
+            fraction: frac,
+        });
+    }
+    NO_ERR
+}
+
+/// `OSStatus UCConvertUTCDateTimeToCFAbsoluteTime(const UTCDateTime
+/// *iUTCDateTime, CFAbsoluteTime *oSeconds)`
+pub unsafe extern "C" fn UCConvertUTCDateTimeToCFAbsoluteTime(
+    utc: *const UtcDateTime,
+    out: *mut f64,
+) -> OSStatus {
+    if utc.is_null() || out.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: `utc` checked non-null above.
+    let dt = unsafe { utc.read_unaligned() };
+    let total_secs = (u64::from(dt.high_seconds) << 32) | u64::from(dt.low_seconds);
+    let since_1904 = (total_secs as f64) + (f64::from(dt.fraction) / 65536.0);
+    // SAFETY: `out` checked non-null above.
+    unsafe { *out = since_1904 - CF_EPOCH_SINCE_1904 };
+    NO_ERR
+}
+
+/// `OSStatus UCConvertCFAbsoluteTimeToLongDateTime(CFAbsoluteTime iSeconds,
+/// LongDateTime *oLongDate)` (`LongDateTime` is `SInt64` seconds since 1904).
+pub unsafe extern "C" fn UCConvertCFAbsoluteTimeToLongDateTime(
+    seconds: f64,
+    out: *mut i64,
+) -> OSStatus {
+    if out.is_null() || !seconds.is_finite() {
+        return PARAM_ERR;
+    }
+    let since_1904 = (seconds + CF_EPOCH_SINCE_1904).floor();
+    if since_1904 < (i64::MIN as f64) || since_1904 >= (i64::MAX as f64) {
+        return PARAM_ERR;
+    }
+    // SAFETY: `out` checked non-null above.
+    unsafe { out.write_unaligned(since_1904 as i64) };
+    NO_ERR
+}
+
+/// `OSStatus UCConvertLongDateTimeToCFAbsoluteTime(LongDateTime iLongDate,
+/// CFAbsoluteTime *oSeconds)`
+pub unsafe extern "C" fn UCConvertLongDateTimeToCFAbsoluteTime(
+    long_date: i64,
+    out: *mut f64,
+) -> OSStatus {
+    if out.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: `out` checked non-null above.
+    unsafe { *out = (long_date as f64) - CF_EPOCH_SINCE_1904 };
+    NO_ERR
+}
+
 exports::exports! {
     functions {
         "CreateTextEncoding" => CreateTextEncoding,
         "Long2Fix" => Long2Fix,
         "UpgradeScriptInfoToTextEncoding" => UpgradeScriptInfoToTextEncoding,
         "TECGetTextEncodingFromInternetName" => TECGetTextEncodingFromInternetName,
+        "TECGetTextEncodingInternetName" => TECGetTextEncodingInternetName,
         "TECCreateConverter" => TECCreateConverter,
         "TECDisposeConverter" => TECDisposeConverter,
         "TECClearConverterContextInfo" => TECClearConverterContextInfo,
         "TECConvertText" => TECConvertText,
+        "TECFlushText" => TECFlushText,
+        "TECCountAvailableSniffers" => TECCountAvailableSniffers,
+        "TECGetAvailableSniffers" => TECGetAvailableSniffers,
+        "TECCreateSniffer" => TECCreateSniffer,
+        "TECDisposeSniffer" => TECDisposeSniffer,
+        "TECSniffTextEncoding" => TECSniffTextEncoding,
         "GetTextEncodingBase" => GetTextEncodingBase,
+        "GetTextEncodingVariant" => GetTextEncodingVariant,
+        "GetTextEncodingFormat" => GetTextEncodingFormat,
         "CharacterByteType" => CharacterByteType,
         "NumToString" => NumToString,
         "GetScriptManagerVariable" => GetScriptManagerVariable,
@@ -768,6 +1105,10 @@ exports::exports! {
         "DisposeUnicodeToTextInfo" => DisposeUnicodeToTextInfo,
         "ConvertFromTextToUnicode" => ConvertFromTextToUnicode,
         "ConvertFromUnicodeToText" => ConvertFromUnicodeToText,
+        "UCConvertCFAbsoluteTimeToUTCDateTime" => UCConvertCFAbsoluteTimeToUTCDateTime,
+        "UCConvertUTCDateTimeToCFAbsoluteTime" => UCConvertUTCDateTimeToCFAbsoluteTime,
+        "UCConvertCFAbsoluteTimeToLongDateTime" => UCConvertCFAbsoluteTimeToLongDateTime,
+        "UCConvertLongDateTimeToCFAbsoluteTime" => UCConvertLongDateTimeToCFAbsoluteTime,
     }
 }
 
@@ -1181,5 +1522,82 @@ mod tests {
         }
         assert!(to_unicode.is_null());
         assert!(to_text.is_null());
+    }
+
+    #[test]
+    fn variant_format_internet_name_and_sniffer_round_trip() {
+        let packed = unsafe { CreateTextEncoding(0x0106, 0x2ab, 0x15) };
+        unsafe {
+            assert_eq!(GetTextEncodingBase(packed), 0x0106);
+            assert_eq!(GetTextEncodingVariant(packed), 0x2ab);
+            assert_eq!(GetTextEncodingFormat(packed), 0x15);
+
+            let mut str255 = [0_u8; 256];
+            assert_eq!(
+                TECGetTextEncodingInternetName(encoding::UTF8, str255.as_mut_ptr()),
+                NO_ERR
+            );
+            assert_eq!(&str255[1..1 + usize::from(str255[0])], b"utf-8");
+
+            let mut sniffer = std::ptr::null_mut();
+            let mut candidates = [encoding::ASCII, encoding::UTF8];
+            assert_eq!(
+                TECCreateSniffer(&mut sniffer, candidates.as_ptr(), 2),
+                NO_ERR
+            );
+            let sample = "café".as_bytes();
+            let mut errs = [0_u64; 2];
+            let mut feats = [0_u64; 2];
+            assert_eq!(
+                TECSniffTextEncoding(
+                    sniffer,
+                    sample.as_ptr(),
+                    sample.len() as u64,
+                    candidates.as_mut_ptr(),
+                    2,
+                    errs.as_mut_ptr(),
+                    10,
+                    feats.as_mut_ptr(),
+                    10,
+                ),
+                NO_ERR
+            );
+            assert_eq!(candidates[0], encoding::UTF8);
+            assert_eq!(errs[0], 0);
+            assert!(errs[1] > 0);
+            assert_eq!(TECDisposeSniffer(sniffer), NO_ERR);
+        }
+    }
+
+    #[test]
+    fn uc_convert_utc_and_long_date_time_match_1904_and_2001_epochs() {
+        unsafe {
+            let mut utc = UtcDateTime::default();
+            assert_eq!(UCConvertCFAbsoluteTimeToUTCDateTime(0.5, &mut utc), NO_ERR);
+            let total = (u64::from(utc.high_seconds) << 32) | u64::from(utc.low_seconds);
+            assert_eq!(total, 3_061_152_000);
+            assert_eq!({ utc.fraction }, 32768);
+
+            let mut back = -1.0;
+            assert_eq!(
+                UCConvertUTCDateTimeToCFAbsoluteTime(&utc, &mut back),
+                NO_ERR
+            );
+            assert!((back - 0.5).abs() < 1e-6);
+
+            let mut long_dt = 0_i64;
+            assert_eq!(
+                UCConvertCFAbsoluteTimeToLongDateTime(100.0, &mut long_dt),
+                NO_ERR
+            );
+            assert_eq!(long_dt, 3_061_152_100);
+
+            let mut long_back = 0.0;
+            assert_eq!(
+                UCConvertLongDateTimeToCFAbsoluteTime(long_dt, &mut long_back),
+                NO_ERR
+            );
+            assert_eq!(long_back, 100.0);
+        }
     }
 }

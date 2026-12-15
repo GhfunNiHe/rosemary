@@ -961,6 +961,831 @@ static C_HANDLERS: std::sync::Mutex<Vec<CHandler>> = std::sync::Mutex::new(Vec::
 const EVENT_NOT_HANDLED: i16 = -1708;
 const HANDLER_NOT_FOUND: i16 = -1717;
 const PARAM_ERR: i16 = -50;
+/// `errAECoercionFail`, `errAEDescNotFound`, `errAEIllegalIndex`, `errAENotAEDesc`.
+const COERCION_FAIL: i16 = -1700;
+const DESC_NOT_FOUND: i16 = -1701;
+const NOT_AE_DESC: i16 = -1704;
+const ILLEGAL_INDEX: i16 = -1719;
+const TYPE_WILDCARD: u32 = four(b"****");
+
+/// Special handlers installed with `AEInstallSpecialHandler`.
+static SPECIAL_HANDLERS: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Write a null descriptor into `out`, without releasing anything already there.
+unsafe fn write_null_desc(out: *mut AeDesc) {
+    // SAFETY: caller states `out` is non-null and writable.
+    unsafe {
+        out.write(AeDesc {
+            descriptor_type: TYPE_NULL,
+            data_handle: std::ptr::null_mut(),
+        });
+    }
+}
+
+/// Deep-clone a `Desc` tree so C callers mutating a duplicated descriptor do
+/// not alias the original's items.
+unsafe fn clone_desc(src: &Desc) -> Desc {
+    let clone_id = |id: Id| -> Id {
+        // SAFETY: items inside `Desc` are `Descriptor` objects this module owns.
+        match unsafe { desc_of(id) } {
+            Some(inner) => wrap(unsafe { clone_desc(inner) }),
+            None => std::ptr::null_mut(),
+        }
+    };
+    Desc {
+        kind: src.kind,
+        data: src.data.clone(),
+        list: src.list.iter().copied().map(clone_id).collect(),
+        record: src.record.iter().map(|&(k, v)| (k, clone_id(v))).collect(),
+        attributes: src
+            .attributes
+            .iter()
+            .map(|&(k, v)| (k, clone_id(v)))
+            .collect(),
+        event_class: src.event_class,
+        event_id: src.event_id,
+        return_id: src.return_id,
+        transaction_id: src.transaction_id,
+    }
+}
+
+/// Helper to coerce an `Id` descriptor to `desired` (`typeWildCard` keeps its
+/// existing type) and return `(actual_type, bytes)`.
+unsafe fn desc_bytes_as(id: Id, desired: u32) -> Result<(u32, Vec<u8>), i16> {
+    // SAFETY: `id` is a `Descriptor` this module allocated.
+    let Some(d) = (unsafe { desc_of(id) }) else {
+        return Err(NOT_AE_DESC);
+    };
+    if desired == 0 || desired == TYPE_WILDCARD || desired == d.kind {
+        return Ok((d.kind, d.data.clone()));
+    }
+    coerced(d, desired)
+        .map(|c| (c.kind, c.data))
+        .ok_or(COERCION_FAIL)
+}
+
+/// `void AEInitializeDesc(AEDesc *desc)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEInitializeDesc(desc: *mut AeDesc) {
+    if !desc.is_null() {
+        // SAFETY: `desc` checked non-null above.
+        unsafe { write_null_desc(desc) };
+    }
+}
+
+/// `Boolean AECheckIsRecord(const AEDesc *theDesc)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AECheckIsRecord(desc: *const AeDesc) -> u8 {
+    if desc.is_null() {
+        return 0;
+    }
+    // SAFETY: `desc` checked non-null above.
+    let kind = unsafe { (*desc).descriptor_type };
+    u8::from(matches!(kind, TYPE_RECORD | TYPE_APPLE_EVENT))
+}
+
+/// `OSErr AEDuplicateDesc(const AEDesc *theAEDesc, AEDesc *result)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEDuplicateDesc(src: *const AeDesc, result: *mut AeDesc) -> i16 {
+    if src.is_null() || result.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: both pointers checked non-null above.
+    let src_val = unsafe { src.read() };
+    if src_val.descriptor_type == TYPE_NULL || src_val.data_handle.is_null() {
+        // SAFETY: `result` checked non-null above.
+        unsafe {
+            result.write(AeDesc {
+                descriptor_type: src_val.descriptor_type,
+                data_handle: std::ptr::null_mut(),
+            });
+        }
+        return 0;
+    }
+    // SAFETY: `data_handle` is null or an object in this runtime.
+    let Some(d) = (unsafe { desc_of(src_val.data_handle) }) else {
+        // SAFETY: `result` checked non-null above.
+        unsafe { write_null_desc(result) };
+        return NOT_AE_DESC;
+    };
+    // SAFETY: `d` is a valid `Desc`.
+    let copy = wrap(unsafe { clone_desc(d) });
+    // SAFETY: `result` checked non-null above.
+    unsafe {
+        result.write(AeDesc {
+            descriptor_type: d.kind,
+            data_handle: copy,
+        });
+    }
+    0
+}
+
+/// `OSErr AECoerceDesc(const AEDesc *theAEDesc, DescType toType, AEDesc *result)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AECoerceDesc(
+    src: *const AeDesc,
+    to_type: u32,
+    result: *mut AeDesc,
+) -> i16 {
+    if src.is_null() || result.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: checked non-null above.
+    let src_val = unsafe { src.read() };
+    if to_type == TYPE_WILDCARD || src_val.descriptor_type == to_type {
+        // SAFETY: both pointers non-null.
+        return unsafe { AEDuplicateDesc(src, result) };
+    }
+    // SAFETY: `data_handle` is null or an object in this runtime.
+    let Some(d) = (unsafe { desc_of(src_val.data_handle) }) else {
+        // SAFETY: `result` non-null.
+        unsafe { write_null_desc(result) };
+        return COERCION_FAIL;
+    };
+    let Some(converted) = coerced(d, to_type) else {
+        // SAFETY: `result` non-null.
+        unsafe { write_null_desc(result) };
+        return COERCION_FAIL;
+    };
+    // SAFETY: `result` non-null.
+    unsafe {
+        result.write(AeDesc {
+            descriptor_type: to_type,
+            data_handle: wrap(converted),
+        });
+    }
+    0
+}
+
+/// `OSErr AECreateList(const void *factoringPtr, Size factoredSize, Boolean
+/// isRecord, AEDescList *resultList)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AECreateList(
+    _factoring_ptr: *const u8,
+    _factored_size: isize,
+    is_record: u8,
+    result_list: *mut AeDesc,
+) -> i16 {
+    if result_list.is_null() {
+        return PARAM_ERR;
+    }
+    let kind = if is_record != 0 {
+        TYPE_RECORD
+    } else {
+        TYPE_LIST
+    };
+    // SAFETY: `result_list` checked non-null above.
+    unsafe {
+        result_list.write(AeDesc {
+            descriptor_type: kind,
+            data_handle: wrap(Desc {
+                kind,
+                ..Desc::default()
+            }),
+        });
+    }
+    0
+}
+
+/// `OSErr AECreateAppleEvent(AEEventClass theAEEventClass, AEEventID
+/// theAEEventID, const AEAddressDesc *target, AEReturnID returnID,
+/// AETransactionID transactionID, AppleEvent *result)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AECreateAppleEvent(
+    event_class: u32,
+    event_id: u32,
+    target: *const AeDesc,
+    return_id: i16,
+    transaction_id: i32,
+    result: *mut AeDesc,
+) -> i16 {
+    if result.is_null() {
+        return PARAM_ERR;
+    }
+    let mut desc = Desc {
+        kind: TYPE_APPLE_EVENT,
+        event_class,
+        event_id,
+        return_id,
+        transaction_id,
+        ..Desc::default()
+    };
+    for (keyword, code) in [
+        (KEY_EVENT_CLASS_ATTR, event_class),
+        (KEY_EVENT_ID_ATTR, event_id),
+    ] {
+        desc.attributes.push((
+            keyword,
+            wrap(Desc::leaf(TYPE_TYPE, code.to_ne_bytes().to_vec())),
+        ));
+    }
+    if !target.is_null() {
+        // SAFETY: `target` checked non-null; `data_handle` is null or a runtime object.
+        if let Some(addr) = unsafe { desc_of((*target).data_handle) } {
+            // SAFETY: `addr` is a valid `Desc`.
+            desc.attributes
+                .push((four(b"addr"), wrap(unsafe { clone_desc(addr) })));
+        }
+    }
+    // SAFETY: `result` checked non-null above.
+    unsafe {
+        result.write(AeDesc {
+            descriptor_type: TYPE_APPLE_EVENT,
+            data_handle: wrap(desc),
+        });
+    }
+    0
+}
+
+/// `OSErr AECountItems(const AEDescList *theAEDescList, long *theCount)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AECountItems(list: *const AeDesc, count: *mut isize) -> i16 {
+    if list.is_null() || count.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: `count` checked non-null above.
+    unsafe { *count = 0 };
+    // SAFETY: `list` checked non-null above.
+    let Some(d) = (unsafe { desc_of((*list).data_handle) }) else {
+        return NOT_AE_DESC;
+    };
+    let n = if d.keyed() {
+        d.record.len()
+    } else if d.kind == TYPE_LIST {
+        d.list.len()
+    } else {
+        return NOT_AE_DESC;
+    };
+    // SAFETY: `count` checked non-null above.
+    unsafe { *count = n as isize };
+    0
+}
+
+/// `OSErr AEPutDesc(AEDescList *theAEDescList, long index, const AEDesc *theAEDesc)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEPutDesc(list: *mut AeDesc, index: isize, item: *const AeDesc) -> i16 {
+    if list.is_null() || item.is_null() || index < 0 {
+        return PARAM_ERR;
+    }
+    // SAFETY: `item` checked non-null above.
+    let item_copy = match unsafe { desc_of((*item).data_handle) } {
+        // SAFETY: `inner` is a valid `Desc`.
+        Some(inner) => wrap(unsafe { clone_desc(inner) }),
+        None => wrap(Desc::leaf(unsafe { (*item).descriptor_type }, Vec::new())),
+    };
+    // SAFETY: `list` checked non-null above.
+    let Some(d) = (unsafe { desc_of((*list).data_handle) }) else {
+        objc::arc::release(item_copy);
+        return NOT_AE_DESC;
+    };
+    if d.kind != TYPE_LIST {
+        objc::arc::release(item_copy);
+        return NOT_AE_DESC;
+    }
+    if index == 0 || (index as usize) > d.list.len() {
+        d.list.push(item_copy);
+    } else {
+        let slot = (index as usize) - 1;
+        objc::arc::release(d.list[slot]);
+        d.list[slot] = item_copy;
+    }
+    0
+}
+
+/// `OSErr AEPutPtr(AEDescList *theAEDescList, long index, DescType typeCode,
+/// const void *dataPtr, Size dataSize)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEPutPtr(
+    list: *mut AeDesc,
+    index: isize,
+    type_code: u32,
+    data_ptr: *const u8,
+    data_size: isize,
+) -> i16 {
+    let mut temp = AeDesc {
+        descriptor_type: TYPE_NULL,
+        data_handle: std::ptr::null_mut(),
+    };
+    // SAFETY: `temp` is writable stack storage; `AECreateDesc` validates `data_ptr`/`data_size`.
+    let err = unsafe { AECreateDesc(type_code, data_ptr, data_size, &mut temp) };
+    if err != 0 {
+        return err;
+    }
+    // SAFETY: `temp` is a valid `AEDesc` and disposed right after.
+    let status = unsafe { AEPutDesc(list, index, &temp) };
+    let _ = unsafe { AEDisposeDesc(&mut temp) };
+    status
+}
+
+/// `OSErr AEGetNthDesc(const AEDescList *theAEDescList, long index, DescType
+/// desiredType, AEKeyword *theAEKeyword, AEDesc *result)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEGetNthDesc(
+    list: *const AeDesc,
+    index: isize,
+    desired_type: u32,
+    out_keyword: *mut u32,
+    result: *mut AeDesc,
+) -> i16 {
+    if list.is_null() || result.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: `result` checked non-null above.
+    unsafe { write_null_desc(result) };
+    if index <= 0 {
+        return ILLEGAL_INDEX;
+    }
+    // SAFETY: `list` checked non-null above.
+    let Some(d) = (unsafe { desc_of((*list).data_handle) }) else {
+        return NOT_AE_DESC;
+    };
+    let at = (index as usize) - 1;
+    let (kw, id) = if d.keyed() {
+        let Some(&(k, v)) = d.record.get(at) else {
+            return ILLEGAL_INDEX;
+        };
+        (k, v)
+    } else if d.kind == TYPE_LIST {
+        let Some(&v) = d.list.get(at) else {
+            return ILLEGAL_INDEX;
+        };
+        (TYPE_WILDCARD, v)
+    } else {
+        return NOT_AE_DESC;
+    };
+    // SAFETY: `id` is a `Descriptor` in this runtime.
+    let Some(item_desc) = (unsafe { desc_of(id) }) else {
+        return NOT_AE_DESC;
+    };
+    let src = AeDesc {
+        descriptor_type: item_desc.kind,
+        data_handle: id,
+    };
+    // SAFETY: `src` and `result` are valid pointers.
+    let status = unsafe { AECoerceDesc(&src, desired_type, result) };
+    if status == 0 && !out_keyword.is_null() {
+        // SAFETY: `out_keyword` checked non-null above.
+        unsafe { *out_keyword = kw };
+    }
+    status
+}
+
+/// `OSErr AEGetNthPtr(const AEDescList *theAEDescList, long index, DescType
+/// desiredType, AEKeyword *theAEKeyword, DescType *typeCode, void *dataPtr,
+/// Size maximumSize, Size *actualSize)`
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub unsafe extern "C" fn AEGetNthPtr(
+    list: *const AeDesc,
+    index: isize,
+    desired_type: u32,
+    out_keyword: *mut u32,
+    out_type: *mut u32,
+    data_ptr: *mut u8,
+    max_size: isize,
+    actual_size: *mut isize,
+) -> i16 {
+    let mut temp = AeDesc {
+        descriptor_type: TYPE_NULL,
+        data_handle: std::ptr::null_mut(),
+    };
+    // SAFETY: `temp` is writable stack storage.
+    let status = unsafe { AEGetNthDesc(list, index, desired_type, out_keyword, &mut temp) };
+    if status != 0 {
+        return status;
+    }
+    // SAFETY: `temp` is a valid descriptor from `AEGetNthDesc`.
+    let copy_status = unsafe { copy_desc_ptr(&temp, out_type, data_ptr, max_size, actual_size) };
+    let _ = unsafe { AEDisposeDesc(&mut temp) };
+    copy_status
+}
+
+unsafe fn copy_desc_ptr(
+    desc: *const AeDesc,
+    out_type: *mut u32,
+    data_ptr: *mut u8,
+    max_size: isize,
+    actual_size: *mut isize,
+) -> i16 {
+    if max_size < 0 || (max_size > 0 && data_ptr.is_null()) {
+        return PARAM_ERR;
+    }
+    // SAFETY: `desc` is non-null from caller.
+    let Some(d) = (unsafe { desc_of((*desc).data_handle) }) else {
+        return NOT_AE_DESC;
+    };
+    if !out_type.is_null() {
+        // SAFETY: checked non-null above.
+        unsafe { *out_type = d.kind };
+    }
+    if !actual_size.is_null() {
+        // SAFETY: checked non-null above.
+        unsafe { *actual_size = d.data.len() as isize };
+    }
+    let count = d.data.len().min(max_size as usize);
+    if count > 0 {
+        // SAFETY: `data_ptr` checked non-null for `max_size > 0`.
+        unsafe { std::ptr::copy_nonoverlapping(d.data.as_ptr(), data_ptr, count) };
+    }
+    0
+}
+
+unsafe fn put_keyed_desc(
+    record: *mut AeDesc,
+    keyword: u32,
+    item: *const AeDesc,
+    slot: Slot,
+) -> i16 {
+    if record.is_null() || item.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: checked non-null above.
+    let rec_id = unsafe { (*record).data_handle };
+    // SAFETY: checks against `descriptor_class`.
+    if unsafe { desc_of(rec_id) }.is_none_or(|d| !d.keyed()) {
+        return NOT_AE_DESC;
+    }
+    // SAFETY: `item` checked non-null above.
+    let copy = match unsafe { desc_of((*item).data_handle) } {
+        // SAFETY: `inner` is valid.
+        Some(inner) => wrap(unsafe { clone_desc(inner) }),
+        None => wrap(Desc::leaf(unsafe { (*item).descriptor_type }, Vec::new())),
+    };
+    // SAFETY: `rec_id` and `copy` are valid `Descriptor` objects; `set_keyed`
+    // retains `copy`, so release our +1 afterwards.
+    unsafe { set_keyed(rec_id, keyword, copy, slot) };
+    objc::arc::release(copy);
+    0
+}
+
+unsafe fn get_keyed_desc(
+    record: *const AeDesc,
+    keyword: u32,
+    desired_type: u32,
+    result: *mut AeDesc,
+    slot: Slot,
+) -> i16 {
+    if record.is_null() || result.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: `result` checked non-null above.
+    unsafe { write_null_desc(result) };
+    // SAFETY: `record` checked non-null above.
+    let rec_id = unsafe { (*record).data_handle };
+    let found = unsafe { keyed(rec_id, keyword, slot) };
+    if found.is_null() {
+        return DESC_NOT_FOUND;
+    }
+    // SAFETY: `found` is a `Descriptor` in this runtime.
+    let Some(inner) = (unsafe { desc_of(found) }) else {
+        return DESC_NOT_FOUND;
+    };
+    let src = AeDesc {
+        descriptor_type: inner.kind,
+        data_handle: found,
+    };
+    // SAFETY: `src` and `result` are valid pointers.
+    unsafe { AECoerceDesc(&src, desired_type, result) }
+}
+
+unsafe fn get_keyed_ptr(
+    record: *const AeDesc,
+    keyword: u32,
+    desired_type: u32,
+    out_type: *mut u32,
+    data_ptr: *mut u8,
+    max_size: isize,
+    actual_size: *mut isize,
+    slot: Slot,
+) -> i16 {
+    if record.is_null() || max_size < 0 || (max_size > 0 && data_ptr.is_null()) {
+        return PARAM_ERR;
+    }
+    // SAFETY: `record` checked non-null above.
+    let found = unsafe { keyed((*record).data_handle, keyword, slot) };
+    if found.is_null() {
+        return DESC_NOT_FOUND;
+    }
+    // SAFETY: `found` is a `Descriptor` in this runtime.
+    let (actual_type, bytes) = match unsafe { desc_bytes_as(found, desired_type) } {
+        Ok(pair) => pair,
+        Err(e) => return e,
+    };
+    if !out_type.is_null() {
+        // SAFETY: checked non-null above.
+        unsafe { *out_type = actual_type };
+    }
+    if !actual_size.is_null() {
+        // SAFETY: checked non-null above.
+        unsafe { *actual_size = bytes.len() as isize };
+    }
+    let count = bytes.len().min(max_size as usize);
+    if count > 0 {
+        // SAFETY: `data_ptr` checked non-null for `max_size > 0`.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr, count) };
+    }
+    0
+}
+
+/// `OSErr AEPutParamDesc(AppleEvent *theAppleEvent, AEKeyword theAEKeyword,
+/// const AEDesc *theAEDesc)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEPutParamDesc(
+    event: *mut AeDesc,
+    keyword: u32,
+    desc: *const AeDesc,
+) -> i16 {
+    unsafe { put_keyed_desc(event, keyword, desc, Slot::Param) }
+}
+
+/// `OSErr AEPutParamPtr(AppleEvent *theAppleEvent, AEKeyword theAEKeyword,
+/// DescType typeCode, const void *dataPtr, Size dataSize)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEPutParamPtr(
+    event: *mut AeDesc,
+    keyword: u32,
+    type_code: u32,
+    data_ptr: *const u8,
+    data_size: isize,
+) -> i16 {
+    let mut temp = AeDesc {
+        descriptor_type: TYPE_NULL,
+        data_handle: std::ptr::null_mut(),
+    };
+    // SAFETY: `temp` is writable stack storage.
+    let err = unsafe { AECreateDesc(type_code, data_ptr, data_size, &mut temp) };
+    if err != 0 {
+        return err;
+    }
+    // SAFETY: `temp` is valid and disposed immediately after.
+    let status = unsafe { AEPutParamDesc(event, keyword, &temp) };
+    let _ = unsafe { AEDisposeDesc(&mut temp) };
+    status
+}
+
+/// `OSErr AEGetParamDesc(const AppleEvent *theAppleEvent, AEKeyword
+/// theAEKeyword, DescType desiredType, AEDesc *result)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEGetParamDesc(
+    event: *const AeDesc,
+    keyword: u32,
+    desired_type: u32,
+    result: *mut AeDesc,
+) -> i16 {
+    unsafe { get_keyed_desc(event, keyword, desired_type, result, Slot::Param) }
+}
+
+/// `OSErr AEGetParamPtr(const AppleEvent *theAppleEvent, AEKeyword
+/// theAEKeyword, DescType desiredType, DescType *typeCode, void *dataPtr,
+/// Size maximumSize, Size *actualSize)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEGetParamPtr(
+    event: *const AeDesc,
+    keyword: u32,
+    desired_type: u32,
+    out_type: *mut u32,
+    data_ptr: *mut u8,
+    max_size: isize,
+    actual_size: *mut isize,
+) -> i16 {
+    unsafe {
+        get_keyed_ptr(
+            event,
+            keyword,
+            desired_type,
+            out_type,
+            data_ptr,
+            max_size,
+            actual_size,
+            Slot::Param,
+        )
+    }
+}
+
+/// `OSErr AEDeleteParam(AppleEvent *theAppleEvent, AEKeyword theAEKeyword)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEDeleteParam(event: *mut AeDesc, keyword: u32) -> i16 {
+    if event.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: `event` checked non-null above.
+    let id = unsafe { (*event).data_handle };
+    if unsafe { keyed(id, keyword, Slot::Param) }.is_null() {
+        return DESC_NOT_FOUND;
+    }
+    // SAFETY: passing null removes `keyword`.
+    unsafe { set_keyed(id, keyword, std::ptr::null_mut(), Slot::Param) };
+    0
+}
+
+/// `OSErr AESizeOfParam(const AppleEvent *theAppleEvent, AEKeyword
+/// theAEKeyword, DescType *typeCode, Size *dataSize)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AESizeOfParam(
+    event: *const AeDesc,
+    keyword: u32,
+    out_type: *mut u32,
+    data_size: *mut isize,
+) -> i16 {
+    if event.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: `event` checked non-null above.
+    let found = unsafe { keyed((*event).data_handle, keyword, Slot::Param) };
+    let Some(d) = (unsafe { desc_of(found) }) else {
+        return DESC_NOT_FOUND;
+    };
+    if !out_type.is_null() {
+        // SAFETY: checked non-null above.
+        unsafe { *out_type = d.kind };
+    }
+    if !data_size.is_null() {
+        // SAFETY: checked non-null above.
+        unsafe { *data_size = d.data.len() as isize };
+    }
+    0
+}
+
+/// `OSErr AEGetAttributeDesc(const AppleEvent *theAppleEvent, AEKeyword
+/// theAEKeyword, DescType desiredType, AEDesc *result)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEGetAttributeDesc(
+    event: *const AeDesc,
+    keyword: u32,
+    desired_type: u32,
+    result: *mut AeDesc,
+) -> i16 {
+    unsafe { get_keyed_desc(event, keyword, desired_type, result, Slot::Attribute) }
+}
+
+/// `OSErr AEGetAttributePtr(const AppleEvent *theAppleEvent, AEKeyword
+/// theAEKeyword, DescType desiredType, DescType *typeCode, void *dataPtr,
+/// Size maximumSize, Size *actualSize)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEGetAttributePtr(
+    event: *const AeDesc,
+    keyword: u32,
+    desired_type: u32,
+    out_type: *mut u32,
+    data_ptr: *mut u8,
+    max_size: isize,
+    actual_size: *mut isize,
+) -> i16 {
+    unsafe {
+        get_keyed_ptr(
+            event,
+            keyword,
+            desired_type,
+            out_type,
+            data_ptr,
+            max_size,
+            actual_size,
+            Slot::Attribute,
+        )
+    }
+}
+
+/// `OSErr AEInstallSpecialHandler(AEKeyword functionClass,
+/// UniversalProcPtr handler, Boolean isSysHandler)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEInstallSpecialHandler(
+    function_class: u32,
+    handler: usize,
+    _system: u8,
+) -> i16 {
+    if handler == 0 {
+        return PARAM_ERR;
+    }
+    let mut table = SPECIAL_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+    table.retain(|(k, _)| *k != function_class);
+    table.push((function_class, handler));
+    0
+}
+
+/// `OSErr AEGetSpecialHandler(AEKeyword functionClass,
+/// UniversalProcPtr *handler, Boolean isSysHandler)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEGetSpecialHandler(
+    function_class: u32,
+    out_handler: *mut usize,
+    _system: u8,
+) -> i16 {
+    if out_handler.is_null() {
+        return PARAM_ERR;
+    }
+    let found = SPECIAL_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == function_class)
+        .map(|(_, h)| *h);
+    match found {
+        Some(h) => {
+            // SAFETY: checked non-null above.
+            unsafe { *out_handler = h };
+            0
+        }
+        None => {
+            // SAFETY: checked non-null above.
+            unsafe { *out_handler = 0 };
+            HANDLER_NOT_FOUND
+        }
+    }
+}
+
+/// `OSErr AERemoveSpecialHandler(AEKeyword functionClass,
+/// UniversalProcPtr handler, Boolean isSysHandler)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AERemoveSpecialHandler(
+    function_class: u32,
+    handler: usize,
+    _system: u8,
+) -> i16 {
+    let mut table = SPECIAL_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = table.len();
+    table.retain(|(k, h)| *k != function_class || (handler != 0 && *h != handler));
+    match table.len() == before {
+        true => HANDLER_NOT_FOUND,
+        false => 0,
+    }
+}
+
+/// `OSErr AEObjectInit(void)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AEObjectInit() -> i16 {
+    0
+}
+
+/// `OSStatus AESendMessage(const AppleEvent *event, AppleEvent *reply,
+/// AESendMode sendMode, long timeOutInTicks)`
+///
+/// Cross-process Apple Events have no daemon off macOS, so this refuses
+/// cleanly with `errAEEventNotHandled` (`-1708`) and leaves a null reply.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn AESendMessage(
+    event: *const AeDesc,
+    reply: *mut AeDesc,
+    _send_mode: i32,
+    _timeout_ticks: isize,
+) -> i32 {
+    if event.is_null() {
+        return i32::from(PARAM_ERR);
+    }
+    if !reply.is_null() {
+        // SAFETY: `reply` checked non-null above.
+        unsafe { write_null_desc(reply) };
+    }
+    i32::from(EVENT_NOT_HANDLED)
+}
+
+/// `OSErr CreateObjSpecifier(DescType desiredClass, AEDesc *theContainer,
+/// DescType keyForm, AEDesc *keyData, Boolean disposeInputs,
+/// AEDesc *objSpecifier)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CreateObjSpecifier(
+    desired_class: u32,
+    the_container: *mut AeDesc,
+    key_form: u32,
+    key_data: *mut AeDesc,
+    dispose_inputs: u8,
+    obj_specifier: *mut AeDesc,
+) -> i16 {
+    if obj_specifier.is_null() || the_container.is_null() || key_data.is_null() {
+        return PARAM_ERR;
+    }
+    let mut rec = Desc {
+        kind: four(b"obj "),
+        ..Desc::default()
+    };
+    rec.record.push((
+        four(b"want"),
+        wrap(Desc::leaf(TYPE_TYPE, desired_class.to_ne_bytes().to_vec())),
+    ));
+    rec.record.push((
+        four(b"form"),
+        wrap(Desc::leaf(TYPE_ENUMERATED, key_form.to_ne_bytes().to_vec())),
+    ));
+    // SAFETY: `the_container` and `key_data` checked non-null above.
+    for (kw, ptr) in [(four(b"from"), the_container), (four(b"seld"), key_data)] {
+        let val = match unsafe { desc_of((*ptr).data_handle) } {
+            Some(inner) => wrap(unsafe { clone_desc(inner) }),
+            None => wrap(Desc::leaf(unsafe { (*ptr).descriptor_type }, Vec::new())),
+        };
+        rec.record.push((kw, val));
+    }
+    if dispose_inputs != 0 {
+        // SAFETY: checked non-null above.
+        let _ = unsafe { AEDisposeDesc(the_container) };
+        let _ = unsafe { AEDisposeDesc(key_data) };
+    }
+    // SAFETY: `obj_specifier` checked non-null above.
+    unsafe {
+        obj_specifier.write(AeDesc {
+            descriptor_type: four(b"obj "),
+            data_handle: wrap(rec),
+        });
+    }
+    0
+}
 
 /// Hand an event no Objective-C handler took to a C one, as the Apple Event
 /// Manager consults one table for both.
@@ -1109,12 +1934,37 @@ pub unsafe extern "C" fn AEGetDescData(desc: *const AeDesc, out: *mut u8, max: i
 
 exports::exports! {
     functions {
-        "AEInstallEventHandler" => AEInstallEventHandler,
-        "AERemoveEventHandler" => AERemoveEventHandler,
+        "AECheckIsRecord" => AECheckIsRecord,
+        "AECoerceDesc" => AECoerceDesc,
+        "AECountItems" => AECountItems,
+        "AECreateAppleEvent" => AECreateAppleEvent,
         "AECreateDesc" => AECreateDesc,
+        "AECreateList" => AECreateList,
+        "AEDeleteParam" => AEDeleteParam,
         "AEDisposeDesc" => AEDisposeDesc,
-        "AEGetDescDataSize" => AEGetDescDataSize,
+        "AEDuplicateDesc" => AEDuplicateDesc,
+        "AEGetAttributeDesc" => AEGetAttributeDesc,
+        "AEGetAttributePtr" => AEGetAttributePtr,
         "AEGetDescData" => AEGetDescData,
+        "AEGetDescDataSize" => AEGetDescDataSize,
+        "AEGetNthDesc" => AEGetNthDesc,
+        "AEGetNthPtr" => AEGetNthPtr,
+        "AEGetParamDesc" => AEGetParamDesc,
+        "AEGetParamPtr" => AEGetParamPtr,
+        "AEGetSpecialHandler" => AEGetSpecialHandler,
+        "AEInitializeDesc" => AEInitializeDesc,
+        "AEInstallEventHandler" => AEInstallEventHandler,
+        "AEInstallSpecialHandler" => AEInstallSpecialHandler,
+        "AEObjectInit" => AEObjectInit,
+        "AEPutDesc" => AEPutDesc,
+        "AEPutParamDesc" => AEPutParamDesc,
+        "AEPutParamPtr" => AEPutParamPtr,
+        "AEPutPtr" => AEPutPtr,
+        "AERemoveEventHandler" => AERemoveEventHandler,
+        "AERemoveSpecialHandler" => AERemoveSpecialHandler,
+        "AESendMessage" => AESendMessage,
+        "AESizeOfParam" => AESizeOfParam,
+        "CreateObjSpecifier" => CreateObjSpecifier,
     }
 }
 
@@ -1561,6 +2411,167 @@ mod tests {
                 apple_event_for_suspension_id(std::ptr::null_mut(), objc::sel::get("x"), id)
                     .is_null()
             );
+        }
+    }
+
+    #[test]
+    fn c_apple_event_lists_params_attributes_coercion_and_specifiers_round_trip() {
+        crate::bootstrap();
+        unsafe {
+            assert_eq!(AEObjectInit(), 0);
+            let mut ev = AeDesc {
+                descriptor_type: 0,
+                data_handle: std::ptr::null_mut(),
+            };
+            AEInitializeDesc(&mut ev);
+            assert_eq!(ev.descriptor_type, TYPE_NULL);
+            assert_eq!(
+                AECreateAppleEvent(
+                    CORE_EVENT_CLASS,
+                    OPEN_DOCUMENTS,
+                    std::ptr::null(),
+                    -1,
+                    0,
+                    &mut ev,
+                ),
+                0
+            );
+            assert_eq!(AECheckIsRecord(&ev), 1);
+
+            let mut attr_type = 0_u32;
+            let mut attr_code = 0_u32;
+            let mut attr_size = 0_isize;
+            assert_eq!(
+                AEGetAttributePtr(
+                    &ev,
+                    KEY_EVENT_ID_ATTR,
+                    TYPE_TYPE,
+                    &mut attr_type,
+                    (&mut attr_code as *mut u32).cast(),
+                    4,
+                    &mut attr_size,
+                ),
+                0
+            );
+            assert_eq!(attr_code, OPEN_DOCUMENTS);
+            assert_eq!(attr_size, 4);
+
+            let val: i32 = 42;
+            assert_eq!(
+                AEPutParamPtr(
+                    &mut ev,
+                    KEY_DIRECT_OBJECT,
+                    TYPE_SINT32,
+                    (&val as *const i32).cast(),
+                    4,
+                ),
+                0
+            );
+            let mut ptype = 0_u32;
+            let mut psize = 0_isize;
+            assert_eq!(
+                AESizeOfParam(&ev, KEY_DIRECT_OBJECT, &mut ptype, &mut psize),
+                0
+            );
+            assert_eq!((ptype, psize), (TYPE_SINT32, 4));
+
+            let mut out_val: i32 = 0;
+            assert_eq!(
+                AEGetParamPtr(
+                    &ev,
+                    KEY_DIRECT_OBJECT,
+                    TYPE_SINT32,
+                    std::ptr::null_mut(),
+                    (&mut out_val as *mut i32).cast(),
+                    4,
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            assert_eq!(out_val, 42);
+            assert_eq!(AEDeleteParam(&mut ev, KEY_DIRECT_OBJECT), 0);
+            assert_eq!(AEDeleteParam(&mut ev, KEY_DIRECT_OBJECT), DESC_NOT_FOUND);
+
+            let mut list = AeDesc {
+                descriptor_type: TYPE_NULL,
+                data_handle: std::ptr::null_mut(),
+            };
+            assert_eq!(AECreateList(std::ptr::null(), 0, 0, &mut list), 0);
+            assert_eq!(AECheckIsRecord(&list), 0);
+            assert_eq!(
+                AEPutPtr(&mut list, 0, TYPE_UTF8_TEXT, b"doc".as_ptr(), 3),
+                0
+            );
+            let mut count = 0_isize;
+            assert_eq!(AECountItems(&list, &mut count), 0);
+            assert_eq!(count, 1);
+
+            let mut buf = [0_u8; 8];
+            let mut actual = 0_isize;
+            assert_eq!(
+                AEGetNthPtr(
+                    &list,
+                    1,
+                    TYPE_UTF8_TEXT,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr(),
+                    8,
+                    &mut actual,
+                ),
+                0
+            );
+            assert_eq!(&buf[..actual as usize], b"doc");
+
+            let mut container = AeDesc {
+                descriptor_type: TYPE_NULL,
+                data_handle: std::ptr::null_mut(),
+            };
+            let mut key_data = AeDesc {
+                descriptor_type: TYPE_NULL,
+                data_handle: std::ptr::null_mut(),
+            };
+            let idx_one: i32 = 1;
+            assert_eq!(
+                AECreateDesc(
+                    TYPE_SINT32,
+                    (&idx_one as *const i32).cast(),
+                    4,
+                    &mut key_data,
+                ),
+                0
+            );
+            let mut spec = AeDesc {
+                descriptor_type: TYPE_NULL,
+                data_handle: std::ptr::null_mut(),
+            };
+            assert_eq!(
+                CreateObjSpecifier(
+                    four(b"docu"),
+                    &mut container,
+                    four(b"indx"),
+                    &mut key_data,
+                    1,
+                    &mut spec,
+                ),
+                0
+            );
+            assert_eq!(spec.descriptor_type, four(b"obj "));
+            assert!(key_data.data_handle.is_null());
+
+            let mut reply = AeDesc {
+                descriptor_type: TYPE_SINT32,
+                data_handle: std::ptr::null_mut(),
+            };
+            assert_eq!(
+                AESendMessage(&ev, &mut reply, 0, 0),
+                i32::from(EVENT_NOT_HANDLED)
+            );
+            assert_eq!(reply.descriptor_type, TYPE_NULL);
+
+            assert_eq!(AEDisposeDesc(&mut spec), 0);
+            assert_eq!(AEDisposeDesc(&mut list), 0);
+            assert_eq!(AEDisposeDesc(&mut ev), 0);
         }
     }
 }

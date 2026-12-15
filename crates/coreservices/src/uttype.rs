@@ -17,7 +17,7 @@ use objc::object::Id;
 use objc::sel::Sel;
 
 /// Each declared type and the types it directly conforms to.
-const CONFORMS: &[(&str, &[&str])] = &[
+pub(crate) const CONFORMS: &[(&str, &[&str])] = &[
     ("public.item", &[]),
     ("public.content", &[]),
     ("public.data", &["public.item"]),
@@ -47,6 +47,8 @@ const CONFORMS: &[(&str, &[&str])] = &[
     ("public.text", &["public.data", "public.content"]),
     ("public.plain-text", &["public.text"]),
     ("public.utf8-plain-text", &["public.plain-text"]),
+    ("public.utf16-plain-text", &["public.plain-text"]),
+    ("public.utf16-external-plain-text", &["public.plain-text"]),
     ("public.html", &["public.text"]),
     ("public.rtf", &["public.text"]),
     ("public.json", &["public.text"]),
@@ -55,12 +57,27 @@ const CONFORMS: &[(&str, &[&str])] = &[
     ("public.image", &["public.data", "public.content"]),
     ("public.png", &["public.image"]),
     ("public.jpeg", &["public.image"]),
+    ("public.jpeg-2000", &["public.image"]),
     ("public.tiff", &["public.image"]),
     ("com.compuserve.gif", &["public.image"]),
     ("com.microsoft.bmp", &["public.image"]),
+    ("com.microsoft.ico", &["public.image"]),
+    ("com.apple.pict", &["public.image"]),
     ("public.composite-content", &["public.content"]),
     (
         "com.adobe.pdf",
+        &["public.data", "public.composite-content"],
+    ),
+    (
+        "com.apple.rtfd",
+        &["com.apple.package", "public.composite-content"],
+    ),
+    (
+        "com.apple.flat-rtfd",
+        &["public.data", "public.composite-content"],
+    ),
+    (
+        "com.apple.webarchive",
         &["public.data", "public.composite-content"],
     ),
     (
@@ -81,11 +98,17 @@ const CONFORMS: &[(&str, &[&str])] = &[
 const CONSTANTS: &[(&str, &str)] = &[
     ("_UTTypeItem", "public.item"),
     ("_UTTypeContent", "public.content"),
+    ("_UTTypeCompositeContent", "public.composite-content"),
     ("_UTTypeData", "public.data"),
     ("_UTTypeDirectory", "public.directory"),
     ("_UTTypeFolder", "public.folder"),
+    ("_UTTypeVolume", "public.volume"),
+    ("_UTTypeSymbolicLink", "public.symlink"),
     ("_UTTypePackage", "com.apple.package"),
     ("_UTTypeBundle", "com.apple.bundle"),
+    ("_UTTypeFramework", "com.apple.framework"),
+    ("_UTTypeExecutable", "public.executable"),
+    ("_UTTypeUnixExecutable", "public.unix-executable"),
     ("_UTTypeApplication", "com.apple.application"),
     ("_UTTypeApplicationBundle", "com.apple.application-bundle"),
     ("_UTTypeURL", "public.url"),
@@ -93,8 +116,16 @@ const CONSTANTS: &[(&str, &str)] = &[
     ("_UTTypeText", "public.text"),
     ("_UTTypePlainText", "public.plain-text"),
     ("_UTTypeUTF8PlainText", "public.utf8-plain-text"),
+    ("_UTTypeUTF16PlainText", "public.utf16-plain-text"),
+    (
+        "_UTTypeUTF16ExternalPlainText",
+        "public.utf16-external-plain-text",
+    ),
     ("_UTTypeHTML", "public.html"),
     ("_UTTypeRTF", "public.rtf"),
+    ("_UTTypeRTFD", "com.apple.rtfd"),
+    ("_UTTypeFlatRTFD", "com.apple.flat-rtfd"),
+    ("_UTTypeWebArchive", "com.apple.webarchive"),
     ("_UTTypeJSON", "public.json"),
     ("_UTTypeVCard", "public.vcard"),
     ("_UTTypeImage", "public.image"),
@@ -103,8 +134,26 @@ const CONSTANTS: &[(&str, &str)] = &[
     ("_UTTypeTIFF", "public.tiff"),
     ("_UTTypeGIF", "com.compuserve.gif"),
     ("_UTTypeBMP", "com.microsoft.bmp"),
+    ("_UTTypeICO", "com.microsoft.ico"),
     ("_UTTypePDF", "com.adobe.pdf"),
+    ("_UTTypeAudiovisualContent", "public.audiovisual-content"),
+    ("_UTTypeAudio", "public.audio"),
+    ("_UTTypeMP3", "public.mp3"),
+    ("_UTTypeMovie", "public.movie"),
+    ("_UTTypeMPEG4Movie", "public.mpeg-4"),
+    ("_UTTypeAppleProtectedMPEG4Video", "com.apple.m4v-video"),
+    ("_UTTypeQuickTimeMovie", "com.apple.quicktime-movie"),
+    ("_UTTypeArchive", "public.archive"),
     ("_UTTypeZIP", "public.zip-archive"),
+];
+
+/// Tag-class string globals `UniformTypeIdentifiers.framework` exports.
+const TAG_CLASSES: &[(&str, &str)] = &[
+    (
+        "_UTTagClassFilenameExtension",
+        corefoundation::uti::FILENAME_EXTENSION,
+    ),
+    ("_UTTagClassMIMEType", corefoundation::uti::MIME_TYPE),
 ];
 
 #[repr(C)]
@@ -124,7 +173,7 @@ fn class() -> &'static Class {
     unsafe { objc::class::from_ptr(pointer as *const Class).expect("the UTType class") }
 }
 
-fn is_declared(identifier: &str) -> bool {
+pub(crate) fn is_declared(identifier: &str) -> bool {
     CONFORMS.iter().any(|(id, _)| *id == identifier)
         || corefoundation::uti::TYPES
             .iter()
@@ -179,12 +228,13 @@ unsafe fn text(text: Id) -> Option<String> {
     String::from_utf8(unsafe { foundation::string::bytes(text) }).ok()
 }
 
-/// Whether `identifier` is `other` or reaches it through [`CONFORMS`].
+/// Whether `identifier` is `other` (matched ASCII-case-insensitively, as UTIs
+/// are) or reaches it through [`CONFORMS`].
 pub(crate) fn conforms(identifier: &str, other: &str) -> bool {
-    identifier == other
+    identifier.eq_ignore_ascii_case(other)
         || CONFORMS
             .iter()
-            .find(|(id, _)| *id == identifier)
+            .find(|(id, _)| id.eq_ignore_ascii_case(identifier))
             .is_some_and(|(_, parents)| parents.iter().any(|parent| conforms(parent, other)))
 }
 
@@ -340,6 +390,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
             )
         })
         .collect();
+    symbols.extend(corefoundation::base::string_globals(TAG_CLASSES));
     symbols.push((
         "_OBJC_CLASS_$_UTType".to_string(),
         objc::class::ptr(class) as usize as u64,

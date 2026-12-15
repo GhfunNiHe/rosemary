@@ -691,31 +691,6 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_kCGImageSourceTypeIdentifierHint",
         "kCGImageSourceTypeIdentifierHint",
     ),
-    ("_kUTTypeImage", "public.image"),
-    ("_kUTTypeMovie", "public.movie"),
-    ("_kUTTypeAudio", "public.audio"),
-    ("_kUTTypeMP3", "public.mp3"),
-    ("_kUTTypePNG", "public.png"),
-    ("_kUTTypeURL", "public.url"),
-    ("_kUTTypePlainText", "public.plain-text"),
-    ("_kUTTypeText", "public.text"),
-    ("_kUTTypeData", "public.data"),
-    ("_kUTTypeItem", "public.item"),
-    ("_kUTTypeDirectory", "public.directory"),
-    ("_kUTTypeFolder", "public.folder"),
-    ("_kUTTypeApplicationBundle", "com.apple.application-bundle"),
-    ("_kLSItemDisplayName", "LSItemDisplayName"),
-    (
-        "_kLSSharedFileListSessionLoginItems",
-        launchservices::SESSION_LOGIN_ITEMS,
-    ),
-    // Dragged files arrive as this type; the guest compares pasteboard types to it.
-    ("_kUTTypeFileURL", "public.file-url"),
-    // SDL's clipboard offers text under this type and maps MIME types through
-    // the tag class. Both are CoreServices' but compared only as strings.
-    ("_kUTTypeUTF8PlainText", "public.utf8-plain-text"),
-    ("_kUTTagClassMIMEType", "public.mime-type"),
-    ("_kUTTagClassFilenameExtension", "public.filename-extension"),
     // CoreGraphics names, passed back in as colour space names and as an
     // options key that is free to be ignored.
     ("_kCGColorSpaceExtendedSRGB", "kCGColorSpaceExtendedSRGB"),
