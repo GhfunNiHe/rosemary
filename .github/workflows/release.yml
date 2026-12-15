@@ -27,6 +27,8 @@ jobs:
     name: package (${{ matrix.arch }})
     needs: launcher
     runs-on: ${{ matrix.runner }}
+    env:
+      ROSEMARY_SCCACHE_DIR: /sccache
     timeout-minutes: 180
     permissions:
       contents: read
@@ -50,11 +52,25 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           df -h /
 
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-linux-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: sccache-linux-${{ matrix.arch }}-
+
+      - run: mkdir -p "$RUNNER_TEMP/sccache"
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+            extra-sandbox-paths = ${{ env.ROSEMARY_SCCACHE_DIR }}=${{ runner.temp }}/sccache
             access-tokens = github.com=${{ github.token }}
+
+      # Actions restores files as the runner, but Nix builds as nixbld users.
+      - name: Allow Nix builders to update sccache
+        run: |
+          sudo chgrp -R nixbld "$RUNNER_TEMP/sccache"
+          chmod -R g+rwX "$RUNNER_TEMP/sccache"
 
       # Substitutes individual store paths on demand instead of restoring a
       # whole store snapshot, so a run fetches only what it lacks. Crane's
@@ -67,18 +83,18 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Build Rosemary Steam tool
-        run: nix build --print-build-logs -o result-steam .#rosemary-steam-tool-archive
+        run: nix build --impure --print-build-logs -o result-steam .#rosemary-steam-tool-archive
 
       - name: Build Rosemary AppImage
-        run: nix build --print-build-logs -o result-appimage .#rosemary-appimage
+        run: nix build --impure --print-build-logs -o result-appimage .#rosemary-appimage
 
       # Neither is a compile, and either differing means the download is not
       # reproducible: sorted entries and fixed times in the archive, and
       # SOURCE_DATE_EPOCH in the squashfs.
       - name: Check determinism
         run: |
-          nix build --print-build-logs --rebuild .#rosemary-steam-tool-archive
-          nix build --print-build-logs --rebuild .#rosemary-appimage
+          nix build --impure --print-build-logs --rebuild .#rosemary-steam-tool-archive
+          nix build --impure --print-build-logs --rebuild .#rosemary-appimage
 
       # A stock Ubuntu runner has a glibc older than the bundle's, so this
       # also exercises the bundled glibc on a machine with no Nix store
