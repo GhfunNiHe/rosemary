@@ -52,25 +52,26 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           df -h /
 
+      # Nix builders cannot traverse the runner's private home directory.
+      - run: sudo install -d -o "$(id -u)" -g "$(id -g)" "$ROSEMARY_SCCACHE_DIR"
       - uses: actions/cache@v6
         with:
-          path: ${{ runner.temp }}/sccache
+          path: ${{ env.ROSEMARY_SCCACHE_DIR }}
           key: sccache-linux-${{ matrix.arch }}-${{ github.sha }}
           restore-keys: sccache-linux-${{ matrix.arch }}-
 
-      - run: mkdir -p "$RUNNER_TEMP/sccache"
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-            extra-sandbox-paths = ${{ env.ROSEMARY_SCCACHE_DIR }}=${{ runner.temp }}/sccache
+            extra-sandbox-paths = ${{ env.ROSEMARY_SCCACHE_DIR }}
             access-tokens = github.com=${{ github.token }}
 
       # Actions restores files as the runner, but Nix builds as nixbld users.
       - name: Allow Nix builders to update sccache
         run: |
-          sudo chgrp -R nixbld "$RUNNER_TEMP/sccache"
-          chmod -R g+rwX "$RUNNER_TEMP/sccache"
+          sudo chgrp -R nixbld "$ROSEMARY_SCCACHE_DIR"
+          chmod -R g+rwX "$ROSEMARY_SCCACHE_DIR"
 
       # Substitutes individual store paths on demand instead of restoring a
       # whole store snapshot, so a run fetches only what it lacks. Crane's
