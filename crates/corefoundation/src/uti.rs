@@ -7,10 +7,12 @@
 //! table lacks gets a dynamic identifier, as Apple's does, which converts back
 //! to the tag it came from.
 
-/// `kUTTagClassMIMEType` and `kUTTagClassFilenameExtension`, as published by
-/// AppKit's string globals - the same characters, which is what is compared.
+/// `kUTTagClassMIMEType`, `kUTTagClassFilenameExtension` and `kUTTagClassOSType`
+/// - the same characters published by the framework string globals, which is
+/// what is compared.
 pub const MIME_TYPE: &str = "public.mime-type";
 pub const FILENAME_EXTENSION: &str = "public.filename-extension";
+pub const OS_TYPE: &str = "com.apple.ostype";
 
 /// Identifier, preferred MIME type, preferred extension.
 pub type Row = (&'static str, &'static str, &'static str);
@@ -20,18 +22,57 @@ pub const TYPES: &[Row] = &[
     // with a tag is the type the tag names.
     ("public.plain-text", "text/plain", "txt"),
     ("public.utf8-plain-text", "text/plain;charset=utf-8", "txt"),
+    (
+        "public.utf16-plain-text",
+        "text/plain;charset=utf-16",
+        "txt",
+    ),
+    (
+        "public.utf16-external-plain-text",
+        "text/plain;charset=utf-16",
+        "txt",
+    ),
     ("public.html", "text/html", "html"),
     ("public.rtf", "text/rtf", "rtf"),
+    ("com.apple.rtfd", "", "rtfd"),
+    ("com.apple.flat-rtfd", "application/x-rtfd", "rtfd"),
+    (
+        "com.apple.webarchive",
+        "application/x-webarchive",
+        "webarchive",
+    ),
     ("public.url", "text/uri-list", "url"),
     ("public.png", "image/png", "png"),
     ("public.jpeg", "image/jpeg", "jpeg"),
+    ("public.jpeg-2000", "image/jp2", "jp2"),
     ("com.compuserve.gif", "image/gif", "gif"),
     ("public.tiff", "image/tiff", "tiff"),
     ("com.microsoft.bmp", "image/bmp", "bmp"),
+    ("com.microsoft.ico", "image/vnd.microsoft.icon", "ico"),
+    ("com.apple.pict", "image/pict", "pict"),
+    ("com.apple.quicktime-movie", "video/quicktime", "mov"),
     ("public.json", "application/json", "json"),
     ("com.adobe.pdf", "application/pdf", "pdf"),
     ("public.zip-archive", "application/zip", "zip"),
     ("public.vcard", "text/vcard", "vcf"),
+];
+
+/// Common four-character `OSType` file-type codes, matched case-sensitively
+/// because `'TEXT'` and `'text'` are distinct `OSType` integers.
+const OS_TYPES: &[(&str, &str)] = &[
+    ("public.plain-text", "TEXT"),
+    ("public.utf16-plain-text", "utxt"),
+    ("public.html", "HTML"),
+    ("public.rtf", "RTF "),
+    ("com.adobe.pdf", "PDF "),
+    ("public.png", "PNGf"),
+    ("public.jpeg", "JPEG"),
+    ("public.jpeg-2000", "jp2 "),
+    ("com.compuserve.gif", "GIFf"),
+    ("public.tiff", "TIFF"),
+    ("com.microsoft.bmp", "BMP "),
+    ("com.apple.pict", "PICT"),
+    ("com.apple.quicktime-movie", "MooV"),
 ];
 
 /// The prefix of an identifier made up for a tag the table lacks. Apple's
@@ -46,25 +87,50 @@ pub fn column(tag_class: &str) -> Option<fn(&Row) -> &'static str> {
     }
 }
 
-/// The identifier for `tag`, matched case-insensitively, as MIME types and
-/// extensions both are. A MIME type's parameters only narrow it.
+/// The identifier for `tag`, matched case-insensitively for MIME types and
+/// extensions, and exact for `OSType`. A MIME type's parameters only narrow it.
 pub fn identifier_for(tag_class: &str, tag: &str) -> Option<String> {
+    if tag_class == OS_TYPE {
+        let found = OS_TYPES
+            .iter()
+            .find(|(_, code)| *code == tag)
+            .map(|(id, _)| (*id).to_string());
+        return Some(found.unwrap_or_else(|| format!("{DYNAMIC}{tag_class}.{tag}")));
+    }
     let of = column(tag_class)?;
     let tag = tag.to_ascii_lowercase();
+    if tag.is_empty() {
+        return Some(format!("{DYNAMIC}{tag_class}."));
+    }
     let found = TYPES
         .iter()
-        .find(|t| of(t) == tag)
+        .find(|t| !of(t).is_empty() && of(t) == tag)
         .or_else(|| {
             let bare = tag.split(';').next().unwrap_or_default().trim();
-            TYPES.iter().find(|t| of(t) == bare)
+            (!bare.is_empty())
+                .then(|| TYPES.iter().find(|t| !of(t).is_empty() && of(t) == bare))
+                .flatten()
         })
         .map(|t| t.0.to_string());
     Some(found.unwrap_or_else(|| format!("{DYNAMIC}{tag_class}.{tag}")))
 }
 
 pub fn tag_for(identifier: &str, tag_class: &str) -> Option<String> {
+    if tag_class == OS_TYPE {
+        if let Some((_, code)) = OS_TYPES.iter().find(|(id, _)| *id == identifier) {
+            return Some((*code).to_string());
+        }
+        return identifier
+            .strip_prefix(DYNAMIC)?
+            .strip_prefix(tag_class)?
+            .strip_prefix('.')
+            .map(str::to_string);
+    }
     let of = column(tag_class)?;
-    if let Some(t) = TYPES.iter().find(|t| t.0 == identifier) {
+    if let Some(t) = TYPES
+        .iter()
+        .find(|t| t.0 == identifier && !of(t).is_empty())
+    {
         return Some(of(t).to_string());
     }
     identifier
