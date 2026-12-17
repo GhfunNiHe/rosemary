@@ -74,6 +74,7 @@ exports::exports! {
         "CFAllocatorCreate" => api::CFAllocatorCreate,
         "CFStringCreateWithFileSystemRepresentation" => api::CFStringCreateWithFileSystemRepresentation,
         "CFStringCreateWithCStringNoCopy" => api::CFStringCreateWithCStringNoCopy,
+        "CFStringCreateWithPascalString" => api::CFStringCreateWithPascalString,
         "CFStringCreateWithBytes" => api::CFStringCreateWithBytes,
         "CFStringCreateWithCharacters" => api::CFStringCreateWithCharacters,
         "CFStringCreateWithCharactersNoCopy" => api::CFStringCreateWithCharactersNoCopy,
@@ -125,6 +126,7 @@ exports::exports! {
         "CFArrayApplyFunction" => api::CFArrayApplyFunction,
         "CFArrayExchangeValuesAtIndices" => api::CFArrayExchangeValuesAtIndices,
         "CFArraySortValues" => api::CFArraySortValues,
+        "CFArrayBSearchValues" => api::CFArrayBSearchValues,
         "CFArrayCreateCopy" => api::CFArrayCreateCopy,
         "CFArrayInsertValueAtIndex" => api::CFArrayInsertValueAtIndex,
         "CFArrayRemoveValueAtIndex" => api::CFArrayRemoveValueAtIndex,
@@ -256,6 +258,7 @@ exports::exports! {
         "CFStringConvertNSStringEncodingToEncoding" => api::CFStringConvertNSStringEncodingToEncoding,
         "CFStringConvertIANACharSetNameToEncoding" => api::CFStringConvertIANACharSetNameToEncoding,
         "CFArrayContainsValue" => api::CFArrayContainsValue,
+        "CFArrayGetFirstIndexOfValue" => api::CFArrayGetFirstIndexOfValue,
         "CFArrayAppendArray" => api::CFArrayAppendArray,
         "CFRunLoopRemoveSource" => api::CFRunLoopRemoveSource,
         "CFRunLoopContainsSource" => api::CFRunLoopContainsSource,
@@ -1626,6 +1629,136 @@ mod collection_tests {
             assert_eq!(seen, values[1..], "an out-of-bounds range is ignored");
             api::CFRelease(array);
         }
+    }
+
+    /// A binary search returns the element's absolute index, or
+    /// `kCFNotFound`, and restricts itself to the requested range.
+    #[test]
+    fn array_bsearch_values_finds_elements_in_its_range() {
+        bootstrap();
+        unsafe extern "C" fn compare(a: CFTypeRef, b: CFTypeRef, _context: *mut c_void) -> CFIndex {
+            match (a as usize).cmp(&(b as usize)) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }
+        }
+
+        // SAFETY: raw values are not objects, callbacks are NULL, and the
+        // comparator context is unused.
+        unsafe {
+            let values = [
+                10usize as CFTypeRef,
+                20usize as CFTypeRef,
+                30usize as CFTypeRef,
+                40usize as CFTypeRef,
+                50usize as CFTypeRef,
+            ];
+            let array = api::CFArrayCreate(std::ptr::null(), values.as_ptr(), 5, std::ptr::null());
+            let search = |location, length, needle| {
+                api::CFArrayBSearchValues(
+                    array,
+                    location,
+                    length,
+                    needle as CFTypeRef,
+                    Some(compare),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(search(0, 5, 10), 0);
+            assert_eq!(search(0, 5, 30), 2);
+            assert_eq!(search(0, 5, 50), 4);
+            assert_eq!(search(0, 5, 25), -1);
+            assert_eq!(search(0, 5, 5), -1);
+            assert_eq!(search(0, 5, 55), -1);
+            assert_eq!(search(1, 3, 20), 1);
+            assert_eq!(search(1, 3, 40), 3);
+            assert_eq!(search(1, 3, 10), -1);
+            assert_eq!(search(0, 0, 30), -1);
+            assert_eq!(search(0, 9, 30), -1);
+            assert_eq!(search(-1, 2, 30), -1);
+            assert_eq!(
+                api::CFArrayBSearchValues(
+                    array,
+                    0,
+                    5,
+                    30usize as CFTypeRef,
+                    None,
+                    std::ptr::null_mut(),
+                ),
+                -1
+            );
+            assert_eq!(
+                api::CFArrayBSearchValues(
+                    std::ptr::null(),
+                    0,
+                    5,
+                    30usize as CFTypeRef,
+                    Some(compare),
+                    std::ptr::null_mut(),
+                ),
+                -1
+            );
+            api::CFRelease(array);
+        }
+    }
+
+    /// `CFArrayGetFirstIndexOfValue` returns the first matching index in the
+    /// requested range, or `kCFNotFound`.
+    #[test]
+    fn array_first_index_of_value_finds_the_first_match_in_range() {
+        bootstrap();
+        // SAFETY: raw values are not objects and callbacks are NULL.
+        unsafe {
+            let values = [
+                10usize as CFTypeRef,
+                20usize as CFTypeRef,
+                20usize as CFTypeRef,
+                30usize as CFTypeRef,
+            ];
+            let array = api::CFArrayCreate(std::ptr::null(), values.as_ptr(), 4, std::ptr::null());
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(array, 0, 4, 20 as CFTypeRef),
+                1
+            );
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(array, 2, 2, 20 as CFTypeRef),
+                2
+            );
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(array, 0, 4, 30 as CFTypeRef),
+                3
+            );
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(array, 0, 2, 30 as CFTypeRef),
+                -1
+            );
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(array, 0, 4, 99 as CFTypeRef),
+                -1
+            );
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(std::ptr::null(), 0, 4, 20 as CFTypeRef),
+                -1
+            );
+            api::CFRelease(array);
+        }
+    }
+
+    /// A Pascal string carries its length in the first byte.
+    #[test]
+    fn a_pascal_string_reads_its_length_byte() {
+        bootstrap();
+        let pascal = [3u8, b'a', b'b', b'c'];
+        // SAFETY: the buffer is a live Pascal string.
+        let string = unsafe {
+            api::CFStringCreateWithPascalString(std::ptr::null(), pascal.as_ptr(), 0x08000100)
+        };
+        assert_eq!(unsafe { api::CFStringGetLength(string) }, 3);
+        let text = unsafe { string::as_string(string) }.expect("a string");
+        assert_eq!(text.utf8(), b"abc");
+        // SAFETY: fresh string.
+        unsafe { api::CFRelease(string) };
     }
 
     /// A `SInt64` past the range of a `double` comes back exactly. Holding

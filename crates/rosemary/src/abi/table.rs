@@ -657,6 +657,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFArrayRemoveAllValues", V, P),
     sig!("CFArrayExchangeValuesAtIndices", V, P, I64, I64),
     cbsig!([3], "CFArraySortValues", V, P, I64, I64, P, P),
+    cbsig!([4], "CFArrayBSearchValues", I64, P, I64, I64, P, P, P),
+    // `CFIndex CFArrayGetFirstIndexOfValue(CFArrayRef, CFRange, const void *)`,
+    // with the range flattened.
+    sig!("CFArrayGetFirstIndexOfValue", I64, P, I64, I64, P),
     sig!("CFArrayGetCount", I64, P),
     sig!("CFArrayGetTypeID", U64),
     sig!("CFArrayGetValueAtIndex", P, P, I64),
@@ -830,6 +834,26 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFNumberGetTypeID", U64),
     // `Boolean` is an `unsigned char`, not an `int`.
     sig!("CFNumberGetValue", U8, P, I64, P),
+    // Number formatters are toll-free bridged with `NSNumberFormatter`, so
+    // these are implemented by the Foundation crate and called from C too.
+    sig!("CFNumberFormatterGetTypeID", U64),
+    sig!("CFNumberFormatterCreate", P, P, P, I64),
+    sig!("CFNumberFormatterCopyProperty", P, P, P),
+    sig!("CFNumberFormatterSetProperty", V, P, P, P),
+    sig!("CFNumberFormatterCreateStringWithNumber", P, P, P, P),
+    sig!("CFNumberFormatterCreateStringWithValue", P, P, P, I64, P),
+    sig!("CFNumberFormatterCreateNumberFromString", P, P, P, P, U64),
+    sig!("CFNumberFormatterGetValueFromString", BOOL, P, P, P, I64, P),
+    // The date formatter and calendar C interfaces are exported by Foundation
+    // for the same reason the number formatter is.
+    sig!("CFDateFormatterCreate", P, P, P, I64, I64),
+    sig!("CFDateFormatterGetFormat", P, P),
+    sig!("CFDateFormatterCreateStringWithDate", P, P, P, P),
+    sig!("CFDateFormatterCreateStringWithAbsoluteTime", P, P, P, F64),
+    sig!("CFDateFormatterSetFormat", V, P, P),
+    sig!("CFDateFormatterCopyProperty", P, P, P),
+    sig!("CFCalendarCopyCurrent", P),
+    sig!("CFLocaleCopyDisplayNameForPropertyValue", P, P, P, P),
     //
     // The two `GetApp*Value` forms take a `Boolean *keyExistsAndHasValidFormat`
     // out-parameter, which the guest may pass as null and which the host writes
@@ -845,10 +869,16 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFPreferencesGetAppBooleanValue", U8, P, P, P),
     sig!("CFPreferencesGetAppIntegerValue", I64, P, P, P),
     sig!("CFPreferencesAppValueIsForced", U8, P, P),
+    sig!("CFPreferencesSetAppValue", V, P, P, P),
+    sig!("CFPreferencesSetValue", V, P, P, P, P, P),
+    sig!("CFPreferencesAppSynchronize", U8, P),
     sig!("CFReadStreamCopyError", P, P),
     sig!("CFReadStreamCopyProperty", P, P, P),
     sig!("CFReadStreamCreateForHTTPRequest", P, P, P),
     sig!("CFReadStreamCreateForStreamedHTTPRequest", P, P, P, P),
+    sig!("CFReadStreamCreateWithFile", P, P, P),
+    sig!("CFReadStreamClose", V, P),
+    sig!("CFPropertyListCreateWithStream", P, P, P, I64, U64, P, P),
     sig!("CFReadStreamHasBytesAvailable", U8, P),
     sig!("CFReadStreamOpen", U8, P),
     // The client callback is guest code the host calls back on the run loop;
@@ -966,6 +996,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFStringCreateWithCharacters", P, P, P, I64),
     sig!("CFStringCreateWithCharactersNoCopy", P, P, P, I64, P),
     sig!("CFStringCreateWithCString", P, P, P, U32),
+    sig!("CFStringCreateWithPascalString", P, P, P, U32),
     vsig!("CFStringCreateWithFormat", P, P, P, P),
     sig!("CFStringCreateWithFormatAndArguments", P, P, P, P, P),
     // `CFStringRef CFStringCreateWithBytes(CFAllocatorRef, const UInt8 *bytes,
@@ -5509,6 +5540,8 @@ mod tests {
         const SPLIT_AGGREGATES: &[&str] = &[
             "CFArrayApplyFunction",
             "CFArraySortValues",
+            "CFArrayBSearchValues",
+            "CFArrayGetFirstIndexOfValue",
             "CFDataDeleteBytes",
             "CFDataReplaceBytes",
             "CFStringGetBytes",
