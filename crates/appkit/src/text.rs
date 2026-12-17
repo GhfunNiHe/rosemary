@@ -595,8 +595,7 @@ unsafe extern "C" fn text_storage(receiver: Id, _sel: Sel) -> Id {
     {
         return storage as Id;
     }
-    let class =
-        objc::class::lookup(c"NSMutableAttributedString").expect("Foundation registered it");
+    let class = objc::class::lookup(c"NSTextStorage").expect("NSTextStorage");
     let object = objc::object::create_instance(class, 0);
     let value = foundation::string::from_str(&read(receiver).text);
     // SAFETY: the new mutable attributed string accepts an NSString.

@@ -34,6 +34,23 @@ impl CMTime {
     }
 }
 
+/// `CMTimeRange`: a start and a duration, two `CMTime`s laid end to end.
+///
+/// Forty-eight bytes, and the layout is ABI: a guest reads `start` and
+/// `duration` as the same 24-byte aggregate they would pass on their own.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CMTimeRange {
+    pub start: CMTime,
+    pub duration: CMTime,
+}
+
+const _: () = {
+    assert!(size_of::<CMTimeRange>() == 48);
+    assert!(std::mem::offset_of!(CMTimeRange, start) == 0);
+    assert!(std::mem::offset_of!(CMTimeRange, duration) == 24);
+};
+
 /// Compare finite numeric times exactly without converting to f64.
 pub(crate) fn compare_numeric(a: CMTime, b: CMTime) -> Option<Ordering> {
     (a.is_numeric() && b.is_numeric()).then(|| {
@@ -227,6 +244,47 @@ pub extern "C" fn CMTimeGetSeconds(time: CMTime) -> f64 {
         return f64::NAN;
     }
     time.value as f64 / f64::from(time.timescale)
+}
+
+/// `CMTime CMTimeMakeWithSeconds(Float64 seconds, int32_t preferredTimescale)`.
+///
+/// Rounds to the nearest tick of `preferred_timescale`, ties away from zero, as
+/// CoreMedia does. A non-positive scale cannot express a time, so it yields
+/// `kCMTimeInvalid`; an infinite or out-of-range input keeps its sign as an
+/// infinite duration rather than wrapping the numerator.
+pub extern "C" fn CMTimeMakeWithSeconds(seconds: f64, preferred_timescale: i32) -> CMTime {
+    if preferred_timescale <= 0 || seconds.is_nan() {
+        return CMTime::INVALID;
+    }
+    if seconds.is_infinite() {
+        return special(if seconds > 0.0 {
+            POSITIVE_INFINITY
+        } else {
+            NEGATIVE_INFINITY
+        });
+    }
+    let value = (seconds * f64::from(preferred_timescale)).round();
+    if !value.is_finite() || value < i64::MIN as f64 || value > i64::MAX as f64 {
+        return special(if seconds < 0.0 {
+            NEGATIVE_INFINITY
+        } else {
+            POSITIVE_INFINITY
+        });
+    }
+    CMTime {
+        value: value as i64,
+        timescale: preferred_timescale,
+        flags: VALID,
+        epoch: 0,
+    }
+}
+
+/// `CMTimeRange CMTimeRangeMake(CMTime start, CMTime duration)`.
+///
+/// A range is its two endpoints as given: no validation and no normalisation,
+/// which is what lets a `[start, start+duration)` value round-trip unchanged.
+pub extern "C" fn CMTimeRangeMake(start: CMTime, duration: CMTime) -> CMTimeRange {
+    CMTimeRange { start, duration }
 }
 
 #[cfg(test)]
@@ -613,11 +671,61 @@ mod tests {
             f64::INFINITY
         );
     }
+
+    /// `CMTimeMakeWithSeconds` rounds to the nearest tick, ties away from zero,
+    /// and keeps an unrepresentable input's sign as an infinite duration.
+    #[test]
+    fn a_time_from_seconds_rounds_and_keeps_special_signs() {
+        assert_eq!(CMTimeMakeWithSeconds(1.5, 600), CMTimeMake(900, 600));
+        assert_eq!(
+            CMTimeMakeWithSeconds(0.5, 3),
+            CMTimeMake(2, 3),
+            "ties away from zero"
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(-0.5, 3),
+            CMTimeMake(-2, 3),
+            "ties away from zero"
+        );
+        assert_eq!(CMTimeMakeWithSeconds(1.0, 0), CMTime::INVALID);
+        assert_eq!(CMTimeMakeWithSeconds(f64::NAN, 10), CMTime::INVALID);
+        assert_eq!(
+            CMTimeMakeWithSeconds(f64::INFINITY, 10),
+            special(POSITIVE_INFINITY)
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(f64::NEG_INFINITY, 10),
+            special(NEGATIVE_INFINITY)
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(1e30, 1),
+            special(POSITIVE_INFINITY),
+            "a numerator too large for i64 is an infinite duration"
+        );
+    }
+
+    /// A range is its two endpoints unchanged, in a 48-byte ABI aggregate.
+    #[test]
+    fn a_time_range_keeps_its_endpoints_and_layout() {
+        let range = CMTimeRangeMake(CMTimeMake(1, 2), CMTimeMake(3, 4));
+        assert_eq!(range.start, CMTimeMake(1, 2));
+        assert_eq!(range.duration, CMTimeMake(3, 4));
+        assert_eq!(size_of::<CMTimeRange>(), 48);
+        assert_eq!(
+            CMTimeRange::default(),
+            CMTimeRange {
+                start: CMTime::INVALID,
+                duration: CMTime::INVALID,
+            }
+        );
+    }
 }
 
 exports::exports! {
     functions {
         "CMTimeMake" => CMTimeMake,
         "CMTimeGetSeconds" => CMTimeGetSeconds,
+        "CMTimeMakeWithSeconds" => CMTimeMakeWithSeconds,
+        "CMTimeRangeMake" => CMTimeRangeMake,
     }
 }

@@ -79,7 +79,7 @@ pub struct Guid {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Data {
-    length: u32,
+    length: usize,
     data: *mut u8,
 }
 
@@ -207,7 +207,7 @@ static ALGORITHMS: &[Algorithm] = &[
 /// A `CSSM_OID` over `bytes`, whose address is the symbol the guest binds.
 const fn oid(bytes: &'static [u8]) -> Data {
     Data {
-        length: bytes.len() as u32,
+        length: bytes.len(),
         data: bytes.as_ptr().cast_mut(),
     }
 }
@@ -608,7 +608,7 @@ fn digest_data(digest: Digest, input: &[u8]) -> Option<Data> {
     // that many bytes long.
     unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), buffer, digest.len()) };
     Some(Data {
-        length: digest.len() as u32,
+        length: digest.len(),
         data: buffer,
     })
 }

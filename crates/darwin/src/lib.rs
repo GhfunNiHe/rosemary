@@ -44,6 +44,7 @@ pub mod compat;
 pub mod cpu;
 pub mod credentials;
 pub mod crypt;
+pub mod ctype;
 pub mod data;
 pub mod dirent;
 pub mod dispatch;
@@ -382,6 +383,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     glob::MODULE,
     regex::MODULE,
     string::MODULE,
+    ctype::MODULE,
     strtofp::MODULE,
     stdlib::MODULE,
     stat::MODULE,
@@ -396,6 +398,7 @@ static SHARED_MODULES: &[exports::Module] = &[
     sysdir::MODULE,
     signal::entry::MODULE,
     mach::MODULE,
+    syscall::MODULE,
     fs::MODULE,
     libgen::MODULE,
     libmacho::MODULE,

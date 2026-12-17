@@ -110,6 +110,32 @@ pub unsafe extern "C" fn IOPMAssertionRelease(_assertion: u32) -> i32 {
     0
 }
 
+/// `kIOPSACPowerValue`: the type of a source that is wall power.
+const AC_POWER_VALUE: &str = "AC Power";
+
+/// `kIOPSTimeRemainingUnlimited`: the estimate for a source that does not
+/// drain, or one whose rate is not being measured.
+const TIME_REMAINING_UNLIMITED: &str = "kIOPSTimeRemainingUnlimited";
+
+/// `CFStringRef IOPSGetProvidingPowerSourceType(CFTypeRef snapshot)`.
+///
+/// A host with no battery is always on wall power, which is what the power
+/// source description would say anyway. The string is a framework constant, so
+/// it is interned rather than owned: a caller compares it by identity against
+/// `kIOPSACPowerValue` and must not release it.
+pub unsafe extern "C" fn IOPSGetProvidingPowerSourceType(_snapshot: CFTypeRef) -> CFTypeRef {
+    corefoundation::base::interned_name(AC_POWER_VALUE) as usize as CFTypeRef
+}
+
+/// `CFStringRef IOPSGetTimeRemainingEstimate(void)`.
+///
+/// Unlimited, for the same reason: there is no battery to estimate a remaining
+/// charge from. The answer is the interned constant a caller compares against,
+/// not a new string, and it is not owned.
+pub unsafe extern "C" fn IOPSGetTimeRemainingEstimate() -> CFTypeRef {
+    corefoundation::base::interned_name(TIME_REMAINING_UNLIMITED) as usize as CFTypeRef
+}
+
 exports::exports! {
     functions {
         "IOPMAssertionCreateWithDescription" => IOPMAssertionCreateWithDescription,
@@ -119,6 +145,8 @@ exports::exports! {
         "IOPSCopyPowerSourcesList" => IOPSCopyPowerSourcesList,
         "IOPSGetPowerSourceDescription" => IOPSGetPowerSourceDescription,
         "IOPSCopyExternalPowerAdapterDetails" => IOPSCopyExternalPowerAdapterDetails,
+        "IOPSGetProvidingPowerSourceType" => IOPSGetProvidingPowerSourceType,
+        "IOPSGetTimeRemainingEstimate" => IOPSGetTimeRemainingEstimate,
         "IOPSNotificationCreateRunLoopSource" => IOPSNotificationCreateRunLoopSource,
     }
 }
@@ -146,5 +174,37 @@ mod tests {
             unsafe { [IOPMAssertionRelease(first), IOPMAssertionRelease(second)] },
             [0, 0]
         );
+    }
+
+    /// The providing source and the time-remaining estimate are the framework's
+    /// own constants, and a caller compares them by identity. Both are non-null
+    /// and stable across calls, so a guest's `==` and a `nil` check both work.
+    #[test]
+    fn power_source_and_estimate_are_the_interned_constants() {
+        // SAFETY: these take no live arguments; null is the documented input.
+        let (source, estimate) = unsafe {
+            (
+                IOPSGetProvidingPowerSourceType(std::ptr::null()),
+                IOPSGetTimeRemainingEstimate(),
+            )
+        };
+        assert!(!source.is_null() && !estimate.is_null());
+        assert_eq!(
+            unsafe { corefoundation::string::as_string(source) }
+                .map(|s| s.utf8())
+                .as_deref(),
+            Some(AC_POWER_VALUE.as_bytes())
+        );
+        assert_eq!(
+            unsafe { corefoundation::string::as_string(estimate) }
+                .map(|s| s.utf8())
+                .as_deref(),
+            Some(TIME_REMAINING_UNLIMITED.as_bytes())
+        );
+        // SAFETY: the same calls again; interned results are identical.
+        unsafe {
+            assert_eq!(IOPSGetProvidingPowerSourceType(std::ptr::null()), source);
+            assert_eq!(IOPSGetTimeRemainingEstimate(), estimate);
+        }
     }
 }

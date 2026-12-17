@@ -736,6 +736,29 @@ pub unsafe extern "C" fn CFNetworkCopyProxiesForAutoConfigurationScript(
     )
 }
 
+/// `CFReadStreamRef CFReadStreamCreateForHTTPRequest(CFAllocatorRef, CFHTTPMessageRef)`
+///
+/// No HTTP read stream transport is backed by a socket here; answers null so
+/// callers fall back or handle the refusal cleanly.
+pub unsafe extern "C" fn CFReadStreamCreateForHTTPRequest(
+    _allocator: CFTypeRef,
+    _request: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CFReadStreamRef CFReadStreamCreateForStreamedHTTPRequest(CFAllocatorRef, CFHTTPMessageRef, CFReadStreamRef)`
+///
+/// No HTTP read stream transport is backed by a socket here; answers null so
+/// callers fall back or handle the refusal cleanly.
+pub unsafe extern "C" fn CFReadStreamCreateForStreamedHTTPRequest(
+    _allocator: CFTypeRef,
+    _request_headers: CFTypeRef,
+    _request_body: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
 /// Base64-encode `input`, as `Authorization: Basic` needs.
 fn base64(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -817,6 +840,8 @@ exports::exports! {
         "CFHTTPAuthenticationRequiresUserNameAndPassword" => CFHTTPAuthenticationRequiresUserNameAndPassword,
         "CFHTTPAuthenticationRequiresAccountDomain" => CFHTTPAuthenticationRequiresAccountDomain,
         "CFNetworkCopyProxiesForAutoConfigurationScript" => CFNetworkCopyProxiesForAutoConfigurationScript,
+        "CFReadStreamCreateForHTTPRequest" => CFReadStreamCreateForHTTPRequest,
+        "CFReadStreamCreateForStreamedHTTPRequest" => CFReadStreamCreateForStreamedHTTPRequest,
     }
     constants {
         "kCFHTTPVersion1_1" => cf_string_cell("kCFHTTPVersion1_1", "HTTP/1.1"),
@@ -830,6 +855,26 @@ exports::exports! {
         "kCFHTTPAuthenticationUsername" => cf_string_cell("kCFHTTPAuthenticationUsername", "kCFHTTPAuthenticationUsername"),
         "kCFHTTPAuthenticationPassword" => cf_string_cell("kCFHTTPAuthenticationPassword", "kCFHTTPAuthenticationPassword"),
         "kCFHTTPAuthenticationAccountDomain" => cf_string_cell("kCFHTTPAuthenticationAccountDomain", "kCFHTTPAuthenticationAccountDomain"),
+        "kCFStreamPropertySSLContext" => cf_string_cell("kCFStreamPropertySSLContext", "kCFStreamPropertySSLContext"),
+        "kCFStreamPropertySSLPeerTrust" => cf_string_cell("kCFStreamPropertySSLPeerTrust", "kCFStreamPropertySSLPeerTrust"),
+        "kCFStreamPropertySSLSettings" => cf_string_cell("kCFStreamPropertySSLSettings", "kCFStreamPropertySSLSettings"),
+        "kCFStreamSSLCertificates" => cf_string_cell("kCFStreamSSLCertificates", "kCFStreamSSLCertificates"),
+        "kCFStreamSSLPeerName" => cf_string_cell("kCFStreamSSLPeerName", "kCFStreamSSLPeerName"),
+        "kCFStreamSSLValidatesCertificateChain" => cf_string_cell("kCFStreamSSLValidatesCertificateChain", "kCFStreamSSLValidatesCertificateChain"),
+        "kCFStreamPropertyHTTPAttemptPersistentConnection" => cf_string_cell("kCFStreamPropertyHTTPAttemptPersistentConnection", "kCFStreamPropertyHTTPAttemptPersistentConnection"),
+        "kCFStreamPropertyHTTPProxy" => cf_string_cell("kCFStreamPropertyHTTPProxy", "kCFStreamPropertyHTTPProxy"),
+        "kCFStreamPropertyHTTPResponseHeader" => cf_string_cell("kCFStreamPropertyHTTPResponseHeader", "kCFStreamPropertyHTTPResponseHeader"),
+        "kCFStreamPropertyHTTPShouldAutoredirect" => cf_string_cell("kCFStreamPropertyHTTPShouldAutoredirect", "kCFStreamPropertyHTTPShouldAutoredirect"),
+        "kCFNetworkProxiesHTTPSEnable" => cf_string_cell("kCFNetworkProxiesHTTPSEnable", "HTTPSEnable"),
+        "kCFNetworkProxiesHTTPSPort" => cf_string_cell("kCFNetworkProxiesHTTPSPort", "HTTPSPort"),
+        "kCFNetworkProxiesHTTPSProxy" => cf_string_cell("kCFNetworkProxiesHTTPSProxy", "HTTPSProxy"),
+        "kCFProxyAutoConfigurationJavaScriptKey" => cf_string_cell("kCFProxyAutoConfigurationJavaScriptKey", "kCFProxyAutoConfigurationJavaScriptKey"),
+        "kCFProxyAutoConfigurationURLKey" => cf_string_cell("kCFProxyAutoConfigurationURLKey", "kCFProxyAutoConfigurationURLKey"),
+        "kCFProxyTypeAutoConfigurationJavaScript" => cf_string_cell("kCFProxyTypeAutoConfigurationJavaScript", "kCFProxyTypeAutoConfigurationJavaScript"),
+        "kCFProxyTypeAutoConfigurationURL" => cf_string_cell("kCFProxyTypeAutoConfigurationURL", "kCFProxyTypeAutoConfigurationURL"),
+        "kCFProxyTypeHTTP" => cf_string_cell("kCFProxyTypeHTTP", "kCFProxyTypeHTTP"),
+        "kCFProxyTypeHTTPS" => cf_string_cell("kCFProxyTypeHTTPS", "kCFProxyTypeHTTPS"),
+        "kCFProxyTypeSOCKS" => cf_string_cell("kCFProxyTypeSOCKS", "kCFProxyTypeSOCKS"),
     }
 }
 
@@ -1107,6 +1152,89 @@ mod tests {
             assert!(!proxies.is_null());
             assert_eq!(corefoundation::api::CFArrayGetCount(proxies), 0);
             release(proxies);
+        }
+    }
+
+    #[test]
+    fn http_read_streams_return_null() {
+        with_request(|message| {
+            // SAFETY: the entry points, called as a guest would.
+            unsafe {
+                assert!(CFReadStreamCreateForHTTPRequest(std::ptr::null(), message).is_null());
+                assert!(
+                    CFReadStreamCreateForStreamedHTTPRequest(
+                        std::ptr::null(),
+                        message,
+                        std::ptr::null()
+                    )
+                    .is_null()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn ssl_and_proxy_constants_load_then_deref() {
+        objc::bootstrap();
+        let cases = [
+            ("kCFStreamPropertySSLContext", "kCFStreamPropertySSLContext"),
+            (
+                "kCFStreamPropertySSLPeerTrust",
+                "kCFStreamPropertySSLPeerTrust",
+            ),
+            (
+                "kCFStreamPropertySSLSettings",
+                "kCFStreamPropertySSLSettings",
+            ),
+            ("kCFStreamSSLCertificates", "kCFStreamSSLCertificates"),
+            ("kCFStreamSSLPeerName", "kCFStreamSSLPeerName"),
+            (
+                "kCFStreamSSLValidatesCertificateChain",
+                "kCFStreamSSLValidatesCertificateChain",
+            ),
+            (
+                "kCFStreamPropertyHTTPAttemptPersistentConnection",
+                "kCFStreamPropertyHTTPAttemptPersistentConnection",
+            ),
+            ("kCFStreamPropertyHTTPProxy", "kCFStreamPropertyHTTPProxy"),
+            (
+                "kCFStreamPropertyHTTPResponseHeader",
+                "kCFStreamPropertyHTTPResponseHeader",
+            ),
+            (
+                "kCFStreamPropertyHTTPShouldAutoredirect",
+                "kCFStreamPropertyHTTPShouldAutoredirect",
+            ),
+            ("kCFNetworkProxiesHTTPSEnable", "HTTPSEnable"),
+            ("kCFNetworkProxiesHTTPSPort", "HTTPSPort"),
+            ("kCFNetworkProxiesHTTPSProxy", "HTTPSProxy"),
+            (
+                "kCFProxyAutoConfigurationJavaScriptKey",
+                "kCFProxyAutoConfigurationJavaScriptKey",
+            ),
+            (
+                "kCFProxyAutoConfigurationURLKey",
+                "kCFProxyAutoConfigurationURLKey",
+            ),
+            (
+                "kCFProxyTypeAutoConfigurationJavaScript",
+                "kCFProxyTypeAutoConfigurationJavaScript",
+            ),
+            (
+                "kCFProxyTypeAutoConfigurationURL",
+                "kCFProxyTypeAutoConfigurationURL",
+            ),
+            ("kCFProxyTypeHTTP", "kCFProxyTypeHTTP"),
+            ("kCFProxyTypeHTTPS", "kCFProxyTypeHTTPS"),
+            ("kCFProxyTypeSOCKS", "kCFProxyTypeSOCKS"),
+        ];
+        for (sym, expected) in cases {
+            let cell = symbol(sym).expect("constant symbol exported");
+            assert_ne!(cell, 0, "{sym} cell must be non-null");
+            // SAFETY: `cell` points to a leaked `u64` holding an immortal `CFStringRef`.
+            let cf_str = unsafe { *(cell as *const CFTypeRef) };
+            assert!(!cf_str.is_null(), "{sym} deref must be non-null");
+            assert_eq!(text_of(cf_str).as_deref(), Some(expected), "{sym}");
         }
     }
 }

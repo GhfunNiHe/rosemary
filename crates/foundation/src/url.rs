@@ -1163,6 +1163,129 @@ unsafe extern "C" fn bookmark_data_with_contents_of_url(
     }
 }
 
+//
+// NSURLCredential
+//
+
+/// The state of one `NSURLCredential`.
+struct Credential {
+    user: String,
+    password: Option<String>,
+    /// `NSURLCredentialPersistence`.
+    persistence: usize,
+}
+
+fn credential_class() -> &'static objc::class::Class {
+    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let ptr = *CLASS.get_or_init(|| {
+        objc::class::ptr(crate::boxed::register::<Credential>(
+            c"NSURLCredential",
+            None,
+        )) as usize
+    });
+    // SAFETY: a class this function registered.
+    unsafe { objc::class::from_ptr(ptr as *const objc::class::Class).expect("a class") }
+}
+
+/// # Safety
+///
+/// `receiver` must be null or an `NSURLCredential` this runtime allocated.
+unsafe fn credential_of<'a>(receiver: Id) -> Option<&'a mut Credential> {
+    unsafe { crate::boxed::contents::<Credential>(receiver, credential_class()) }
+}
+
+/// The text of a string argument, or the empty string for nil.
+///
+/// # Safety
+///
+/// `text` must be an `NSString` or nil.
+unsafe fn credential_text(text: Id) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&unsafe { crate::string::bytes(text) }).into_owned()
+}
+
+unsafe extern "C" fn credential_with_user(
+    _class: Id,
+    _sel: Sel,
+    user: Id,
+    password: Id,
+    persistence: usize,
+) -> Id {
+    // SAFETY: the arguments are strings or nil.
+    let state = Credential {
+        user: unsafe { credential_text(user) },
+        password: (!password.is_null()).then(|| unsafe { credential_text(password) }),
+        persistence,
+    };
+    objc::arc::autorelease(crate::boxed::make(credential_class(), state))
+}
+
+unsafe extern "C" fn credential_init_with_user(
+    receiver: Id,
+    _sel: Sel,
+    user: Id,
+    password: Id,
+    persistence: usize,
+) -> Id {
+    // SAFETY: the arguments are strings or nil.
+    let state = Credential {
+        user: unsafe { credential_text(user) },
+        password: (!password.is_null()).then(|| unsafe { credential_text(password) }),
+        persistence,
+    };
+    // SAFETY: a newly allocated instance of this class.
+    unsafe { crate::boxed::fill(receiver, state) };
+    receiver
+}
+
+unsafe extern "C" fn credential_user(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an `NSURLCredential`.
+    let Some(credential) = (unsafe { credential_of(receiver) }) else {
+        return std::ptr::null_mut();
+    };
+    objc::arc::autorelease(crate::string::from_str(&credential.user.clone()))
+}
+
+unsafe extern "C" fn credential_password(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an `NSURLCredential`.
+    let Some(Some(password)) = (unsafe { credential_of(receiver) }).map(|c| c.password.clone())
+    else {
+        return std::ptr::null_mut();
+    };
+    objc::arc::autorelease(crate::string::from_str(&password))
+}
+
+unsafe extern "C" fn credential_has_password(receiver: Id, _sel: Sel) -> u8 {
+    // SAFETY: an `NSURLCredential`.
+    u8::from(
+        (unsafe { credential_of(receiver) })
+            .is_some_and(|credential| credential.password.is_some()),
+    )
+}
+
+unsafe extern "C" fn credential_persistence(receiver: Id, _sel: Sel) -> usize {
+    // SAFETY: an `NSURLCredential`.
+    (unsafe { credential_of(receiver) }).map_or(0, |credential| credential.persistence)
+}
+
+fn install_credential() {
+    let class = credential_class();
+    class_methods!(class, {
+        "credentialWithUser:password:persistence:" => credential_with_user,
+            c"@40@0:8@16@24Q32"
+    });
+    methods!(class, {
+        "initWithUser:password:persistence:" => credential_init_with_user,
+            c"@40@0:8@16@24Q32";
+        "user" => credential_user, c"@16@0:8";
+        "password" => credential_password, c"@16@0:8";
+        "hasPassword" => credential_has_password, c"c16@0:8";
+        "persistence" => credential_persistence, c"Q16@0:8"
+    });
+}
+
 pub(crate) fn install() {
     let class = corefoundation::url::class();
     // On `NSURL` rather than on the concrete class, so `+URLWithString:` reaches
@@ -1236,6 +1359,7 @@ pub(crate) fn install() {
         "getResourceValue:forKey:error:" => get_resource_value, c"B40@0:8^@16@24^@32";
         "setResourceValue:forKey:error:" => set_resource_value, c"B40@0:8@16@24^@32";
     });
+    install_credential();
 }
 
 unsafe extern "C" fn url_copy(receiver: Id, _sel: Sel) -> Id {
@@ -1354,5 +1478,57 @@ mod tests {
         assert_eq!(standardized_file_path("/../../a"), "/a");
         assert_eq!(standardized_file_path("a/../../b"), "../b");
         assert_eq!(standardized_file_path("/"), "/");
+    }
+
+    #[test]
+    fn a_credential_keeps_its_user_password_and_persistence() {
+        use objc::object::Id;
+
+        crate::bootstrap();
+        let class = objc::class::ptr(super::credential_class()) as Id;
+        // SAFETY: direct calls with the signatures installed above.
+        unsafe {
+            let credential = super::credential_with_user(
+                class,
+                objc::sel::get("credentialWithUser:password:persistence:"),
+                crate::string::from_str("alice"),
+                crate::string::from_str("secret"),
+                2,
+            );
+            assert_eq!(
+                crate::string::bytes(super::credential_user(credential, objc::sel::get("user"))),
+                b"alice"
+            );
+            assert_eq!(
+                crate::string::bytes(super::credential_password(
+                    credential,
+                    objc::sel::get("password")
+                )),
+                b"secret"
+            );
+            assert_eq!(
+                super::credential_has_password(credential, objc::sel::get("hasPassword")),
+                1
+            );
+            assert_eq!(
+                super::credential_persistence(credential, objc::sel::get("persistence")),
+                2
+            );
+
+            let alloc = objc::object::create_instance(super::credential_class(), 0);
+            let empty = super::credential_init_with_user(
+                alloc,
+                objc::sel::get("initWithUser:password:persistence:"),
+                crate::string::from_str("bob"),
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(
+                super::credential_has_password(empty, objc::sel::get("hasPassword")),
+                0
+            );
+            assert!(super::credential_password(empty, objc::sel::get("password")).is_null());
+            objc::arc::release(empty);
+        }
     }
 }

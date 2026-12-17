@@ -194,6 +194,7 @@ exports::exports! {
         "vm_remap" | "mach_vm_remap" => vm::mach_vm_remap,
         "mach_make_memory_entry" | "mach_make_memory_entry_64" => entry::mach_make_memory_entry_64,
         "vm_copy" | "mach_vm_copy" => vm::vm_copy,
+        "mach_vm_page_query" => vm::mach_vm_page_query,
 
         "mach_msg" => msg::mach_msg,
         "mach_msg_send" => msg::mach_msg_send,

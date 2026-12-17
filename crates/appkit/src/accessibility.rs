@@ -95,6 +95,70 @@ pub extern "C" fn NSAccessibilityUnignoredAncestor(element: Id) -> Id {
     at
 }
 
+/// Expands `item` the way `NSAccessibilityUnignoredChildren` does: an element
+/// that is not ignored is kept, and an ignored one is replaced by its own
+/// unignored children, recursively.
+fn collect_unignored(item: Id, out: &mut Vec<corefoundation::base::CFTypeRef>, depth: usize) {
+    if item.is_null() || depth > 64 {
+        return;
+    }
+    let ignored = objc::sel::get("isAccessibilityElement");
+    if !responds(item, ignored) {
+        out.push(item as corefoundation::base::CFTypeRef);
+        return;
+    }
+    // SAFETY: `-isAccessibilityElement` returns BOOL.
+    let is_element = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> i8 = std::mem::transmute(objc::msg::entry());
+        f(item, ignored)
+    };
+    if is_element != 0 {
+        out.push(item as corefoundation::base::CFTypeRef);
+        return;
+    }
+    let children_sel = objc::sel::get("accessibilityChildren");
+    if !responds(item, children_sel) {
+        return;
+    }
+    // SAFETY: `-accessibilityChildren` returns an NSArray (or nil).
+    let kids = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        f(item, children_sel)
+    };
+    if kids.is_null() {
+        return;
+    }
+    // SAFETY: CFArrayGetCount/ValueAtIndex accept any CFArray/NSArray.
+    let count = unsafe { corefoundation::api::CFArrayGetCount(kids as _) };
+    for i in 0..count {
+        // SAFETY: index is within bounds.
+        let kid = unsafe { corefoundation::api::CFArrayGetValueAtIndex(kids as _, i) as Id };
+        collect_unignored(kid, out, depth + 1);
+    }
+}
+
+/// `NSArray *NSAccessibilityUnignoredChildren(NSArray *originalChildren)`.
+pub extern "C" fn NSAccessibilityUnignoredChildren(children: Id) -> Id {
+    let mut out = Vec::new();
+    if !children.is_null() {
+        // SAFETY: CFArrayGetCount/ValueAtIndex accept any CFArray/NSArray.
+        let count = unsafe { corefoundation::api::CFArrayGetCount(children as _) };
+        for i in 0..count {
+            // SAFETY: index is within bounds.
+            let item =
+                unsafe { corefoundation::api::CFArrayGetValueAtIndex(children as _, i) as Id };
+            collect_unignored(item, &mut out, 0);
+        }
+    }
+    let array = corefoundation::collections::new_array(
+        &out,
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: fresh array owned by this call.
+    unsafe { corefoundation::api::CFAutorelease(array) as Id }
+}
+
 /// `NSRect NSAccessibilityFrameInView(NSView *, NSRect)`: the rectangle in
 /// screen coordinates.
 pub unsafe extern "C" fn NSAccessibilityFrameInView(view: Id, rect: NSRect) -> NSRect {
@@ -199,7 +263,13 @@ unsafe extern "C" fn accessibility_enabled(_receiver: Id, _sel: Sel) -> u8 {
 unsafe extern "C" fn set_ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
 
 pub(crate) fn install() {
-    for name in [c"NSView", c"NSWindow", c"NSCell", c"NSApplication"] {
+    for name in [
+        c"NSView",
+        c"NSWindow",
+        c"NSCell",
+        c"NSApplication",
+        c"NSAccessibilityElement",
+    ] {
         let Some(class) = objc::class::lookup(name) else {
             continue;
         };
@@ -210,5 +280,189 @@ pub(crate) fn install() {
             "isAccessibilityEnabled" => accessibility_enabled, c"c16@0:8";
             "setAccessibilityEnabled:" => set_ignored_flag, c"v20@0:8c16";
         });
+    }
+    if let Some(element) = objc::class::lookup(c"NSAccessibilityElement") {
+        crate::define::class_methods!(element, {
+            "accessibilityElementWithRole:frame:label:parent:" => element_with_role,
+                c"@72@0:8@16{CGRect={CGPoint=dd}{CGSize=dd}}24@56@64";
+        });
+        crate::define::methods!(element, {
+            "init" => element_init, c"@16@0:8";
+            "accessibilityFrame" => accessibility_frame, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+            "setAccessibilityFrame:" => set_accessibility_frame,
+                c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        });
+    }
+}
+
+fn ax_double(receiver: Id, name: &str) -> f64 {
+    f64::from_bits(crate::props::integer(receiver, name) as u64)
+}
+
+fn ax_set_double(receiver: Id, name: &str, value: f64) {
+    crate::props::set_integer_of(receiver, name, value.to_bits() as usize);
+}
+
+fn ax_frame_of(receiver: Id) -> NSRect {
+    NSRect {
+        origin: foundation::geometry::NSPoint {
+            x: ax_double(receiver, "accessibilityFrame x"),
+            y: ax_double(receiver, "accessibilityFrame y"),
+        },
+        size: foundation::geometry::NSSize {
+            width: ax_double(receiver, "accessibilityFrame width"),
+            height: ax_double(receiver, "accessibilityFrame height"),
+        },
+    }
+}
+
+fn ax_set_frame_of(receiver: Id, rect: NSRect) {
+    ax_set_double(receiver, "accessibilityFrame x", rect.origin.x);
+    ax_set_double(receiver, "accessibilityFrame y", rect.origin.y);
+    ax_set_double(receiver, "accessibilityFrame width", rect.size.width);
+    ax_set_double(receiver, "accessibilityFrame height", rect.size.height);
+}
+
+unsafe extern "C" fn element_init(receiver: Id, _sel: Sel) -> Id {
+    // NSAccessibilityElement defaults to being an accessibility element (YES).
+    unsafe {
+        set_accessibility_element(receiver, objc::sel::get("setAccessibilityElement:"), 1);
+    }
+    receiver
+}
+
+unsafe extern "C" fn accessibility_frame(receiver: Id, _sel: Sel) -> NSRect {
+    ax_frame_of(receiver)
+}
+
+unsafe extern "C" fn set_accessibility_frame(receiver: Id, _sel: Sel, rect: NSRect) {
+    ax_set_frame_of(receiver, rect);
+}
+
+unsafe extern "C" fn element_with_role(
+    _class: Id,
+    _sel: Sel,
+    role: Id,
+    frame: NSRect,
+    label: Id,
+    parent: Id,
+) -> Id {
+    let class = objc::class::lookup(c"NSAccessibilityElement").expect("NSAccessibilityElement");
+    let element = objc::object::create_instance(class, 0);
+    unsafe {
+        element_init(element, objc::sel::get("init"));
+        let set_id: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+        if !role.is_null() {
+            set_id(element, objc::sel::get("setAccessibilityRole:"), role);
+        }
+        ax_set_frame_of(element, frame);
+        if !label.is_null() {
+            set_id(element, objc::sel::get("setAccessibilityLabel:"), label);
+        }
+        if !parent.is_null() {
+            set_id(element, objc::sel::get("setAccessibilityParent:"), parent);
+        }
+    }
+    objc::arc::autorelease(element)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accessibility_element_factory_and_unignored_children() {
+        crate::bootstrap();
+        let role = foundation::string::from_str("AXButton");
+        let label = foundation::string::from_str("OK");
+        let frame = NSRect {
+            origin: foundation::geometry::NSPoint { x: 10.0, y: 20.0 },
+            size: foundation::geometry::NSSize {
+                width: 80.0,
+                height: 24.0,
+            },
+        };
+        let class = objc::class::lookup(c"NSAccessibilityElement").expect("NSAccessibilityElement");
+        let kept = unsafe {
+            element_with_role(
+                objc::class::ptr(class) as Id,
+                objc::sel::get("accessibilityElementWithRole:frame:label:parent:"),
+                role,
+                frame,
+                label,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(ax_frame_of(kept), frame);
+        assert_eq!(
+            unsafe { is_accessibility_element(kept, objc::sel::get("isAccessibilityElement")) },
+            1
+        );
+        let got: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        assert_eq!(
+            unsafe { foundation::string::bytes(got(kept, objc::sel::get("accessibilityRole"))) },
+            b"AXButton".to_vec()
+        );
+        assert_eq!(
+            unsafe { foundation::string::bytes(got(kept, objc::sel::get("accessibilityLabel"))) },
+            b"OK".to_vec()
+        );
+
+        let ignored = objc::object::create_instance(class, 0);
+        unsafe {
+            set_accessibility_element(ignored, objc::sel::get("setAccessibilityElement:"), 0);
+        }
+        let input = corefoundation::collections::new_array(
+            &[
+                kept as corefoundation::base::CFTypeRef,
+                ignored as corefoundation::base::CFTypeRef,
+            ],
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        let filtered = NSAccessibilityUnignoredChildren(input as Id);
+        assert_eq!(
+            unsafe { corefoundation::api::CFArrayGetCount(filtered as _) },
+            1
+        );
+        assert_eq!(
+            unsafe { corefoundation::api::CFArrayGetValueAtIndex(filtered as _, 0) as Id },
+            kept
+        );
+        // An ignored element's own children are unignored in its place.
+        let nested = corefoundation::collections::new_array(
+            &[kept as corefoundation::base::CFTypeRef],
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        unsafe {
+            let set: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            set(
+                ignored,
+                objc::sel::get("setAccessibilityChildren:"),
+                nested as Id,
+            );
+        }
+        let only_ignored = corefoundation::collections::new_array(
+            &[ignored as corefoundation::base::CFTypeRef],
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        let expanded = NSAccessibilityUnignoredChildren(only_ignored as Id);
+        assert_eq!(
+            unsafe { corefoundation::api::CFArrayGetCount(expanded as _) },
+            1
+        );
+        assert_eq!(
+            unsafe { corefoundation::api::CFArrayGetValueAtIndex(expanded as _, 0) as Id },
+            kept
+        );
+        objc::arc::release(nested as Id);
+        objc::arc::release(only_ignored as Id);
+        objc::arc::release(input as Id);
+        objc::arc::release(ignored);
+        objc::arc::release(label);
+        objc::arc::release(role);
     }
 }

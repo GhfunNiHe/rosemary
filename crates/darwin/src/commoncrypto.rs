@@ -256,7 +256,6 @@ impl Md2Context {
         self.compress(&checksum_block);
         output[..CC_MD2_DIGEST_LENGTH].copy_from_slice(&self.state);
     }
-
 }
 
 impl Md4Context {
@@ -740,12 +739,16 @@ const KCC_DECODE_ERROR: i32 = -4304;
 const KCC_UNIMPLEMENTED: i32 = -4305;
 
 /// CommonCrypto algorithm selectors, as declared in `CommonDigest.h` / `CommonHMAC.h`.
-const KCC_HMAC_ALG_MD5: u32 = 0;
+///
+/// These are ABI: a guest passes Apple's numbers to `CCHmac*`. Apple's enum is
+/// one-based and not in digest-name order, so the names matter more than the
+/// values - SHA-1 is 1 and MD5 is 2, not the other way round.
 const KCC_HMAC_ALG_SHA1: u32 = 1;
-const KCC_HMAC_ALG_SHA256: u32 = 2;
-const KCC_HMAC_ALG_SHA384: u32 = 3;
-const KCC_HMAC_ALG_SHA512: u32 = 4;
-const KCC_HMAC_ALG_SHA224: u32 = 5;
+const KCC_HMAC_ALG_MD5: u32 = 2;
+const KCC_HMAC_ALG_SHA256: u32 = 3;
+const KCC_HMAC_ALG_SHA384: u32 = 4;
+const KCC_HMAC_ALG_SHA512: u32 = 5;
+const KCC_HMAC_ALG_SHA224: u32 = 6;
 
 const KCC_PBKDF2: u32 = 2;
 
@@ -1409,18 +1412,163 @@ pub fn digest(kind: Digest, input: &[u8]) -> Vec<u8> {
     output
 }
 
+/// The widest digest context any HMAC algorithm here streams with.
+const HMAC_INNER_BYTES: usize = size_of::<Sha512Context>();
+
+/// The state that fits in Darwin's `CCHmacContext`.
+///
+/// Apple's context is `uint32_t ctx[96]`: 384 bytes, four-byte aligned. This is
+/// the inner hash as the widest digest context's bytes, the outer pad, and the
+/// tags that say which algorithm the bytes belong to. Every field is byte-
+/// sized, so the type is alignment 1 and a caller's context - which need not be
+/// aligned as any Rust type - is only touched through `read_unaligned` and
+/// `write_unaligned`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct HmacContext {
-    algorithm: u32,
-    key: [u8; 128],
-    key_len: usize,
-    inner: [u8; 128],
-    inner_len: usize,
+    inner: [u8; HMAC_INNER_BYTES],
     outer: [u8; 128],
+    algorithm: u8,
+    block_length: u8,
+    digest_length: u8,
+    initialized: u8,
 }
 
-const HMAC_BLOCK_LENGTHS: [usize; 6] = [64, 64, 64, 64, 128, 64];
+const _: () = assert!(size_of::<HmacContext>() <= 384);
+
+/// The block size the algorithm hashes with: 64 bytes, or 128 for SHA-384 and
+/// SHA-512.
+fn hmac_block_length(algorithm: u32) -> Option<usize> {
+    match algorithm {
+        KCC_HMAC_ALG_MD5 | KCC_HMAC_ALG_SHA1 | KCC_HMAC_ALG_SHA224 | KCC_HMAC_ALG_SHA256 => {
+            Some(64)
+        }
+        KCC_HMAC_ALG_SHA384 | KCC_HMAC_ALG_SHA512 => Some(128),
+        _ => None,
+    }
+}
+
+/// Copy a digest context out of the byte-sized storage.
+fn load_inner<C>(bytes: &[u8; HMAC_INNER_BYTES]) -> C {
+    let mut value = std::mem::MaybeUninit::<C>::uninit();
+    // SAFETY: the caller only asks for the type that was stored, whose size is
+    // at most `HMAC_INNER_BYTES`, and `bytes` is initialized for that much. The
+    // destination is a live, aligned local.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            value.as_mut_ptr().cast::<u8>(),
+            size_of::<C>(),
+        );
+        value.assume_init()
+    }
+}
+
+/// Put a digest context back into the byte-sized storage.
+fn store_inner<C>(bytes: &mut [u8; HMAC_INNER_BYTES], value: &C) {
+    // SAFETY: `value` is the type `load_inner` read, so it is at most
+    // `HMAC_INNER_BYTES`, and `bytes` has that much room.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (value as *const C).cast::<u8>(),
+            bytes.as_mut_ptr(),
+            size_of::<C>(),
+        );
+    }
+}
+
+/// The inner hash's fresh state with the inner pad already absorbed.
+fn hmac_inner_start(algorithm: u32, pad: &[u8], inner: &mut [u8; HMAC_INNER_BYTES]) -> bool {
+    match algorithm {
+        KCC_HMAC_ALG_MD5 => {
+            let mut context = Md5Context::new();
+            absorb(&mut context, pad);
+            store_inner(inner, &context);
+        }
+        KCC_HMAC_ALG_SHA1 => {
+            let mut context = Sha1Context::new();
+            absorb(&mut context, pad);
+            store_inner(inner, &context);
+        }
+        KCC_HMAC_ALG_SHA224 => {
+            let mut context = Sha256Context::new(SHA224_INITIAL_STATE);
+            absorb(&mut context, pad);
+            store_inner(inner, &context);
+        }
+        KCC_HMAC_ALG_SHA256 => {
+            let mut context = Sha256Context::new(SHA256_INITIAL_STATE);
+            absorb(&mut context, pad);
+            store_inner(inner, &context);
+        }
+        KCC_HMAC_ALG_SHA384 => {
+            let mut context = Sha512Context::new(SHA384_INITIAL_STATE);
+            absorb(&mut context, pad);
+            store_inner(inner, &context);
+        }
+        KCC_HMAC_ALG_SHA512 => {
+            let mut context = Sha512Context::new(SHA512_INITIAL_STATE);
+            absorb(&mut context, pad);
+            store_inner(inner, &context);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Absorb `data` into the inner hash, wherever it has got to.
+fn hmac_inner_absorb(state: &mut HmacContext, data: &[u8]) {
+    match state.algorithm as u32 {
+        KCC_HMAC_ALG_MD5 => {
+            let mut context: Md5Context = load_inner(&state.inner);
+            absorb(&mut context, data);
+            store_inner(&mut state.inner, &context);
+        }
+        KCC_HMAC_ALG_SHA1 => {
+            let mut context: Sha1Context = load_inner(&state.inner);
+            absorb(&mut context, data);
+            store_inner(&mut state.inner, &context);
+        }
+        KCC_HMAC_ALG_SHA224 | KCC_HMAC_ALG_SHA256 => {
+            let mut context: Sha256Context = load_inner(&state.inner);
+            absorb(&mut context, data);
+            store_inner(&mut state.inner, &context);
+        }
+        KCC_HMAC_ALG_SHA384 | KCC_HMAC_ALG_SHA512 => {
+            let mut context: Sha512Context = load_inner(&state.inner);
+            absorb(&mut context, data);
+            store_inner(&mut state.inner, &context);
+        }
+        _ => {}
+    }
+}
+
+/// Finish the inner hash, writing its `digest_length` bytes into `output`.
+fn hmac_inner_finish(state: &HmacContext, output: &mut [u8]) -> bool {
+    let digest_len = state.digest_length as usize;
+    if output.len() < digest_len {
+        return false;
+    }
+    match state.algorithm as u32 {
+        KCC_HMAC_ALG_MD5 => finish(
+            load_inner::<Md5Context>(&state.inner),
+            &mut output[..digest_len],
+        ),
+        KCC_HMAC_ALG_SHA1 => finish(
+            load_inner::<Sha1Context>(&state.inner),
+            &mut output[..digest_len],
+        ),
+        KCC_HMAC_ALG_SHA224 | KCC_HMAC_ALG_SHA256 => finish(
+            load_inner::<Sha256Context>(&state.inner),
+            &mut output[..digest_len],
+        ),
+        KCC_HMAC_ALG_SHA384 | KCC_HMAC_ALG_SHA512 => finish(
+            load_inner::<Sha512Context>(&state.inner),
+            &mut output[..digest_len],
+        ),
+        _ => return false,
+    }
+    true
+}
 
 unsafe extern "C" fn hmac_init(
     context: *mut c_void,
@@ -1431,14 +1579,19 @@ unsafe extern "C" fn hmac_init(
     if context.is_null() || (key.is_null() && key_length != 0) {
         return;
     }
-    let Some(&block) = HMAC_BLOCK_LENGTHS.get(algorithm as usize) else {
+    let Some(block) = hmac_block_length(algorithm) else {
         return;
     };
     let Some(digest_len) = hash_len(algorithm) else {
         return;
     };
-    let key = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_length) };
-    let mut effective = vec![0u8; block];
+    let key = match (key.is_null(), key_length) {
+        (_, 0) => &[][..],
+        (true, _) => return,
+        // SAFETY: the caller states `key_length` readable bytes.
+        (false, len) => unsafe { std::slice::from_raw_parts(key.cast::<u8>(), len) },
+    };
+    let mut effective = [0u8; 128];
     if key.len() > block {
         let mut hash = [0u8; 64];
         if !unsafe { digest_bytes(algorithm, key, &mut hash) } {
@@ -1449,66 +1602,80 @@ unsafe extern "C" fn hmac_init(
         effective[..key.len()].copy_from_slice(key);
     }
     let mut state = HmacContext {
-        algorithm,
-        key: [0; 128],
-        key_len: 0,
-        inner: [0x36; 128],
-        inner_len: block,
-        outer: [0x5c; 128],
+        inner: [0; HMAC_INNER_BYTES],
+        outer: [0; 128],
+        algorithm: algorithm as u8,
+        block_length: block as u8,
+        digest_length: digest_len as u8,
+        initialized: 1,
     };
-    for (pad, byte) in state.inner[..block].iter_mut().zip(effective.iter()) {
+    let mut inner_pad = [0x36u8; 128];
+    let mut outer_pad = [0x5cu8; 128];
+    for (pad, byte) in inner_pad[..block].iter_mut().zip(effective[..block].iter()) {
         *pad ^= byte;
     }
-    for (pad, byte) in state.outer[..block].iter_mut().zip(effective.iter()) {
+    for (pad, byte) in outer_pad[..block].iter_mut().zip(effective[..block].iter()) {
         *pad ^= byte;
     }
+    if !hmac_inner_start(algorithm, &inner_pad[..block], &mut state.inner) {
+        return;
+    }
+    state.outer.copy_from_slice(&outer_pad);
+    // SAFETY: the caller's context is at least `size_of::<HmacContext>()`, and
+    // `write_unaligned` accepts any alignment.
     unsafe { context.cast::<HmacContext>().write_unaligned(state) };
 }
 
 unsafe extern "C" fn hmac_update(context: *mut c_void, data: *const c_void, data_length: usize) {
-    let Some(data) = (unsafe { guest_input(data, data_length as u32) }) else {
-        return;
+    let data = match (data.is_null(), data_length) {
+        (_, 0) => &[][..],
+        (true, _) => return,
+        // SAFETY: the caller states `data_length` readable bytes.
+        (false, len) => unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) },
     };
     if context.is_null() {
         return;
     }
-    let context = unsafe { context.cast::<HmacContext>().as_mut().unwrap_unchecked() };
-    let mut state = *context;
-    let end = state.inner_len + data.len();
-    if end > state.inner.len() {
+    // SAFETY: the caller's context is at least `size_of::<HmacContext>()`, and
+    // `read_unaligned` accepts any alignment. It is copied out, updated, and
+    // written back, so no reference to the possibly-unaligned memory is held.
+    let mut state = unsafe { context.cast::<HmacContext>().read_unaligned() };
+    if state.initialized == 0 {
         return;
     }
-    state.inner[state.inner_len..end].copy_from_slice(data);
-    state.inner_len = end;
-    *context = state;
+    hmac_inner_absorb(&mut state, data);
+    unsafe { context.cast::<HmacContext>().write_unaligned(state) };
 }
 
-unsafe extern "C" fn hmac_final(output: *mut u8, output_length: *mut u32, context: *mut c_void) {
+unsafe extern "C" fn hmac_final(context: *mut c_void, output: *mut u8) {
     if context.is_null() || output.is_null() {
         return;
     }
+    // SAFETY: the caller's context is at least `size_of::<HmacContext>()`, and
+    // `read_unaligned` accepts any alignment.
     let state = unsafe { context.cast::<HmacContext>().read_unaligned() };
-    let Some(digest_len) = hash_len(state.algorithm) else {
+    if state.initialized == 0 {
+        return;
+    }
+    let algorithm = state.algorithm as u32;
+    let Some(digest_len) = hash_len(algorithm) else {
         return;
     };
     let digest_len = digest_len as usize;
-    let mut digest = [0u8; 64];
-    if !unsafe { digest_bytes(state.algorithm, &state.inner[..state.inner_len], &mut digest) } {
+    let mut inner = [0u8; 64];
+    if !hmac_inner_finish(&state, &mut inner[..digest_len]) {
         return;
     }
-    let block = HMAC_BLOCK_LENGTHS[state.algorithm as usize];
+    let block = state.block_length as usize;
     let mut outer = [0u8; 192];
     outer[..block].copy_from_slice(&state.outer[..block]);
-    outer[block..block + digest_len].copy_from_slice(&digest[..digest_len]);
-    if !unsafe { digest_bytes(state.algorithm, &outer[..block + digest_len], &mut digest) } {
+    outer[block..block + digest_len].copy_from_slice(&inner[..digest_len]);
+    let mut digest = [0u8; 64];
+    if !unsafe { digest_bytes(algorithm, &outer[..block + digest_len], &mut digest) } {
         return;
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(digest.as_ptr(), output, digest_len);
-        if !output_length.is_null() {
-            output_length.write(digest_len as u32);
-        }
-    }
+    // SAFETY: the caller states `output` is the digest's length in bytes.
+    unsafe { std::ptr::copy_nonoverlapping(digest.as_ptr(), output, digest_len) };
 }
 
 unsafe extern "C" fn hmac(
@@ -1518,13 +1685,17 @@ unsafe extern "C" fn hmac(
     data: *const c_void,
     data_length: usize,
     output: *mut u8,
-    output_length: *mut u32,
 ) {
+    if output.is_null() {
+        return;
+    }
     let mut context = std::mem::MaybeUninit::<HmacContext>::zeroed();
+    // SAFETY: the caller's key and data, and a local context whose lifetime
+    // covers all three calls.
     unsafe {
         hmac_init(context.as_mut_ptr().cast(), algorithm, key, key_length);
         hmac_update(context.as_mut_ptr().cast(), data, data_length);
-        hmac_final(output, output_length, context.as_mut_ptr().cast());
+        hmac_final(context.as_mut_ptr().cast(), output);
     }
 }
 
@@ -1540,8 +1711,8 @@ unsafe extern "C" fn key_derivation_pbkdf(
     output_length: usize,
 ) -> i32 {
     if algorithm != KCC_PBKDF2
-        || password.is_null()
-        || salt.is_null()
+        || (password.is_null() && password_length != 0)
+        || (salt.is_null() && salt_length != 0)
         || output.is_null()
         || rounds == 0
         || output_length == 0
@@ -1558,8 +1729,21 @@ unsafe extern "C" fn key_derivation_pbkdf(
         _ => return KCC_PARAM_ERROR,
     };
     let digest_len = hash_len(hmac_algorithm).unwrap() as usize;
-    let password = unsafe { std::slice::from_raw_parts(password.cast::<u8>(), password_length) };
-    let salt = unsafe { std::slice::from_raw_parts(salt.cast::<u8>(), salt_length) };
+    // A zero length permits a null pointer, as Darwin's does: `password` or
+    // `salt` may be absent as long as their length says nothing is there.
+    let password = match (password.is_null(), password_length) {
+        (_, 0) => &[][..],
+        (true, _) => return KCC_PARAM_ERROR,
+        // SAFETY: the caller states `password_length` readable bytes.
+        (false, len) => unsafe { std::slice::from_raw_parts(password.cast::<u8>(), len) },
+    };
+    let salt = match (salt.is_null(), salt_length) {
+        (_, 0) => &[][..],
+        (true, _) => return KCC_PARAM_ERROR,
+        // SAFETY: the caller states `salt_length` readable bytes.
+        (false, len) => unsafe { std::slice::from_raw_parts(salt.cast::<u8>(), len) },
+    };
+    // SAFETY: the caller states `output_length` writable bytes.
     let output = unsafe { std::slice::from_raw_parts_mut(output, output_length) };
     let mut index = 1u32;
     for chunk in output.chunks_mut(digest_len) {
@@ -1575,7 +1759,6 @@ unsafe extern "C" fn key_derivation_pbkdf(
                 input.as_ptr().cast(),
                 input.len(),
                 u.as_mut_ptr(),
-                std::ptr::null_mut(),
             );
         }
         let mut accumulator = [0u8; 64];
@@ -1589,7 +1772,6 @@ unsafe extern "C" fn key_derivation_pbkdf(
                     u.as_ptr().cast(),
                     digest_len,
                     u.as_mut_ptr(),
-                    std::ptr::null_mut(),
                 );
             }
             for (acc, byte) in accumulator[..digest_len].iter_mut().zip(u.iter()) {
@@ -1666,8 +1848,8 @@ mod tests {
         assert_eq!(
             &digest[..CC_MD4_DIGEST_LENGTH],
             &[
-                0x31, 0xd6, 0xcf, 0xe0, 0xd1, 0x6a, 0xe9, 0x31, 0xb7, 0x3c, 0x59, 0xd7, 0xe0,
-                0xc0, 0x89, 0xc0,
+                0x31, 0xd6, 0xcf, 0xe0, 0xd1, 0x6a, 0xe9, 0x31, 0xb7, 0x3c, 0x59, 0xd7, 0xe0, 0xc0,
+                0x89, 0xc0,
             ]
         );
         unsafe {
@@ -1676,8 +1858,8 @@ mod tests {
         assert_eq!(
             &digest[..CC_MD4_DIGEST_LENGTH],
             &[
-                0xa4, 0x48, 0x01, 0x7a, 0xaf, 0x21, 0xd8, 0x52, 0x5f, 0xc1, 0x0a, 0xe8, 0x7a,
-                0xa6, 0x72, 0x9d,
+                0xa4, 0x48, 0x01, 0x7a, 0xaf, 0x21, 0xd8, 0x52, 0x5f, 0xc1, 0x0a, 0xe8, 0x7a, 0xa6,
+                0x72, 0x9d,
             ]
         );
     }
@@ -1702,7 +1884,6 @@ mod tests {
         let key = [0x0bu8; 20];
         let message = b"Hi There";
         let mut digest = [0u8; 32];
-        let mut digest_len = 0u32;
         unsafe {
             hmac(
                 KCC_HMAC_ALG_SHA256,
@@ -1711,16 +1892,14 @@ mod tests {
                 message.as_ptr().cast(),
                 message.len(),
                 digest.as_mut_ptr(),
-                &mut digest_len,
             );
         }
-        assert_eq!(digest_len, 32);
         assert_eq!(
             digest,
             [
-                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf,
-                0x0b, 0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9,
-                0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7,
+                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+                0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+                0x2e, 0x32, 0xcf, 0xf7,
             ]
         );
 
@@ -1745,10 +1924,338 @@ mod tests {
         assert_eq!(
             derived,
             [
-                0x0c, 0x60, 0xc8, 0x0f, 0x96, 0x1f, 0x0e, 0x71, 0xf3, 0xa9, 0xb5, 0x24, 0xaf,
-                0x60, 0x12, 0x06, 0x2f, 0xe0, 0x37, 0xa6,
+                0x0c, 0x60, 0xc8, 0x0f, 0x96, 0x1f, 0x0e, 0x71, 0xf3, 0xa9, 0xb5, 0x24, 0xaf, 0x60,
+                0x12, 0x06, 0x2f, 0xe0, 0x37, 0xa6,
             ]
         );
+    }
+
+    #[test]
+    fn hmac_matches_rfc_vectors_by_apple_algorithm_number() {
+        // The numbers are Apple's `kCCHmacAlg*` enum, passed literally so this
+        // pins the ABI a guest actually sends: SHA1=1, MD5=2, SHA256=3,
+        // SHA384=4, SHA512=5, SHA224=6.
+        const SHA1: u32 = 1;
+        const MD5: u32 = 2;
+        const SHA256: u32 = 3;
+        const SHA384: u32 = 4;
+        const SHA512: u32 = 5;
+        const SHA224: u32 = 6;
+        let key = [0x0bu8; 20];
+        // RFC 2202's MD5 vector repeats 0x0b sixteen times; the SHA vectors
+        // above use twenty bytes.
+        let md5_key = [0x0bu8; 16];
+        let message = b"Hi There";
+        let vectors: &[(u32, usize, &[u8])] = &[
+            (
+                SHA1,
+                20,
+                &[
+                    0xb6, 0x17, 0x31, 0x86, 0x55, 0x05, 0x72, 0x64, 0xe2, 0x8b, 0xc0, 0xb6, 0xfb,
+                    0x37, 0x8c, 0x8e, 0xf1, 0x46, 0xbe, 0x00,
+                ],
+            ),
+            (
+                MD5,
+                16,
+                &[
+                    0x92, 0x94, 0x72, 0x7a, 0x36, 0x38, 0xbb, 0x1c, 0x13, 0xf4, 0x8e, 0xf8, 0x15,
+                    0x8b, 0xfc, 0x9d,
+                ],
+            ),
+            (
+                SHA256,
+                32,
+                &[
+                    0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf,
+                    0x0b, 0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9,
+                    0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7,
+                ],
+            ),
+            (
+                SHA384,
+                48,
+                &[
+                    0xaf, 0xd0, 0x39, 0x44, 0xd8, 0x48, 0x95, 0x62, 0x6b, 0x08, 0x25, 0xf4, 0xab,
+                    0x46, 0x90, 0x7f, 0x15, 0xf9, 0xda, 0xdb, 0xe4, 0x10, 0x1e, 0xc6, 0x82, 0xaa,
+                    0x03, 0x4c, 0x7c, 0xeb, 0xc5, 0x9c, 0xfa, 0xea, 0x9e, 0xa9, 0x07, 0x6e, 0xde,
+                    0x7f, 0x4a, 0xf1, 0x52, 0xe8, 0xb2, 0xfa, 0x9c, 0xb6,
+                ],
+            ),
+            (
+                SHA512,
+                64,
+                &[
+                    0x87, 0xaa, 0x7c, 0xde, 0xa5, 0xef, 0x61, 0x9d, 0x4f, 0xf0, 0xb4, 0x24, 0x1a,
+                    0x1d, 0x6c, 0xb0, 0x23, 0x79, 0xf4, 0xe2, 0xce, 0x4e, 0xc2, 0x78, 0x7a, 0xd0,
+                    0xb3, 0x05, 0x45, 0xe1, 0x7c, 0xde, 0xda, 0xa8, 0x33, 0xb7, 0xd6, 0xb8, 0xa7,
+                    0x02, 0x03, 0x8b, 0x27, 0x4e, 0xae, 0xa3, 0xf4, 0xe4, 0xbe, 0x9d, 0x91, 0x4e,
+                    0xeb, 0x61, 0xf1, 0x70, 0x2e, 0x69, 0x6c, 0x20, 0x3a, 0x12, 0x68, 0x54,
+                ],
+            ),
+            (
+                SHA224,
+                28,
+                &[
+                    0x89, 0x6f, 0xb1, 0x12, 0x8a, 0xbb, 0xdf, 0x19, 0x68, 0x32, 0x10, 0x7c, 0xd4,
+                    0x9d, 0xf3, 0x3f, 0x47, 0xb4, 0xb1, 0x16, 0x99, 0x12, 0xba, 0x4f, 0x53, 0x68,
+                    0x4b, 0x22,
+                ],
+            ),
+        ];
+        for (algorithm, length, expected) in vectors {
+            let mut digest = [0u8; 64];
+            let key: &[u8] = if *algorithm == MD5 { &md5_key } else { &key };
+            // SAFETY: a live key, message and digest of the stated sizes.
+            unsafe {
+                hmac(
+                    *algorithm,
+                    key.as_ptr().cast(),
+                    key.len(),
+                    message.as_ptr().cast(),
+                    message.len(),
+                    digest.as_mut_ptr(),
+                );
+            }
+            assert_eq!(&digest[..*length], *expected, "algorithm {algorithm}");
+        }
+    }
+
+    #[test]
+    fn hmac_context_fits_darwin_size_and_handles_unaligned_memory() {
+        assert!(
+            size_of::<HmacContext>() <= 384,
+            "CCHmacContext is uint32_t[96] (384 bytes), got {}",
+            size_of::<HmacContext>()
+        );
+        assert_eq!(size_of::<[u32; 96]>(), 384);
+        // A guest's context is `uint32_t[96]`, which may be only four-byte
+        // aligned; start one byte into a buffer to prove no aligned access.
+        let mut storage = [0u8; 385];
+        // SAFETY: a live buffer with `size_of::<HmacContext>()` bytes after the
+        // one-byte offset.
+        let context = unsafe { storage.as_mut_ptr().add(1) }.cast::<c_void>();
+        let key = [0x0bu8; 20];
+        let message = b"Hi There";
+        let mut digest = [0u8; 32];
+        // SAFETY: an unaligned but valid 384-byte region, a key, a message and
+        // an output buffer.
+        unsafe {
+            hmac_init(context, KCC_HMAC_ALG_SHA256, key.as_ptr().cast(), key.len());
+            hmac_update(context, message.as_ptr().cast(), message.len());
+            hmac_final(context, digest.as_mut_ptr());
+        }
+        assert_eq!(
+            digest[..8],
+            [0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53],
+            "the unaligned context produced the SHA-256 vector"
+        );
+    }
+
+    /// HMAC-SHA-512 computed straight from the `sha2` crate's one-shot digest,
+    /// independent of this module's streaming code.
+    fn reference_hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
+        use sha2::Digest as _;
+        let mut block = [0u8; 128];
+        if key.len() > 128 {
+            block[..64].copy_from_slice(&Sha512::digest(key));
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let mut inner = Sha512::new();
+        for byte in block {
+            inner.update([byte ^ 0x36]);
+        }
+        inner.update(data);
+        let inner_digest = inner.finalize();
+        let mut outer = Sha512::new();
+        for byte in block {
+            outer.update([byte ^ 0x5c]);
+        }
+        outer.update(inner_digest);
+        let result = outer.finalize();
+        let mut output = [0u8; 64];
+        output.copy_from_slice(&result);
+        output
+    }
+
+    /// The same reference for SHA-384.
+    fn reference_hmac_sha384(key: &[u8], data: &[u8]) -> [u8; 48] {
+        use sha2::Digest as _;
+        let mut block = [0u8; 128];
+        if key.len() > 128 {
+            block[..48].copy_from_slice(&Sha384::digest(key));
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let mut inner = Sha384::new();
+        for byte in block {
+            inner.update([byte ^ 0x36]);
+        }
+        inner.update(data);
+        let inner_digest = inner.finalize();
+        let mut outer = Sha384::new();
+        for byte in block {
+            outer.update([byte ^ 0x5c]);
+        }
+        outer.update(inner_digest);
+        let result = outer.finalize();
+        let mut output = [0u8; 48];
+        output.copy_from_slice(&result);
+        output
+    }
+
+    #[test]
+    fn hmac_streams_past_the_block_and_beyond_256_bytes() {
+        // 300 bytes: longer than both the 128-byte SHA-384/512 block and the
+        // 256 bytes the old inline buffer truncated at.
+        let message: Vec<u8> = (0..300u32).map(|i| (i * 37 + 11) as u8).collect();
+        let key: Vec<u8> = (0..150u32).map(|i| (i * 13 + 7) as u8).collect();
+        let chunks = [1usize, 7, 31, 64, 100];
+        for algorithm in [KCC_HMAC_ALG_SHA384, KCC_HMAC_ALG_SHA512] {
+            let mut streamed = [0u8; 64];
+            // SAFETY: a guest-shaped context of 384 bytes, a live key and
+            // message, and an output buffer.
+            let mut storage = [0u32; 96];
+            let context = storage.as_mut_ptr().cast::<c_void>();
+            unsafe {
+                hmac_init(context, algorithm, key.as_ptr().cast(), key.len());
+                let mut at = 0usize;
+                for size in chunks {
+                    let end = (at + size).min(message.len());
+                    hmac_update(context, message[at..end].as_ptr().cast(), end - at);
+                    at = end;
+                }
+                assert!(at < message.len());
+                hmac_update(context, message[at..].as_ptr().cast(), message.len() - at);
+                hmac_final(context, streamed.as_mut_ptr());
+            }
+            let (length, reference) = if algorithm == KCC_HMAC_ALG_SHA512 {
+                (64, reference_hmac_sha512(&key, &message).to_vec())
+            } else {
+                (48, reference_hmac_sha384(&key, &message).to_vec())
+            };
+            assert_eq!(&streamed[..length], &reference[..], "algorithm {algorithm}");
+
+            // And the one-shot form agrees with the streaming path.
+            let mut one_shot = [0u8; 64];
+            // SAFETY: live key, message and output buffers.
+            unsafe {
+                hmac(
+                    algorithm,
+                    key.as_ptr().cast(),
+                    key.len(),
+                    message.as_ptr().cast(),
+                    message.len(),
+                    one_shot.as_mut_ptr(),
+                );
+            }
+            assert_eq!(&one_shot[..length], &streamed[..length]);
+        }
+    }
+
+    #[test]
+    fn pbkdf2_accepts_null_password_or_salt_when_length_is_zero() {
+        let mut from_null = [0u8; 20];
+        let mut from_empty = [0u8; 20];
+        // SAFETY: a null password with length 0, a live salt and output.
+        let rc = unsafe {
+            key_derivation_pbkdf(
+                KCC_PBKDF2,
+                1,
+                std::ptr::null(),
+                0,
+                c"salt".as_ptr().cast(),
+                4,
+                1,
+                from_null.as_mut_ptr(),
+                from_null.len(),
+            )
+        };
+        assert_eq!(rc, KCC_SUCCESS, "null password with length 0 is allowed");
+        // SAFETY: a non-null zero-length password gives the same key.
+        let rc = unsafe {
+            key_derivation_pbkdf(
+                KCC_PBKDF2,
+                1,
+                c"".as_ptr().cast(),
+                0,
+                c"salt".as_ptr().cast(),
+                4,
+                1,
+                from_empty.as_mut_ptr(),
+                from_empty.len(),
+            )
+        };
+        assert_eq!(rc, KCC_SUCCESS);
+        assert_eq!(from_null, from_empty);
+
+        // The same for a null salt with length 0.
+        let mut salt_null = [0u8; 20];
+        let mut salt_empty = [0u8; 20];
+        // SAFETY: a null salt with length 0, a live password and output.
+        let rc = unsafe {
+            key_derivation_pbkdf(
+                KCC_PBKDF2,
+                1,
+                c"password".as_ptr().cast(),
+                8,
+                std::ptr::null(),
+                0,
+                1,
+                salt_null.as_mut_ptr(),
+                salt_null.len(),
+            )
+        };
+        assert_eq!(rc, KCC_SUCCESS, "null salt with length 0 is allowed");
+        // SAFETY: a non-null zero-length salt gives the same key.
+        let rc = unsafe {
+            key_derivation_pbkdf(
+                KCC_PBKDF2,
+                1,
+                c"password".as_ptr().cast(),
+                8,
+                c"".as_ptr().cast(),
+                0,
+                1,
+                salt_empty.as_mut_ptr(),
+                salt_empty.len(),
+            )
+        };
+        assert_eq!(rc, KCC_SUCCESS);
+        assert_eq!(salt_null, salt_empty);
+
+        // A null pointer with a non-zero length is still refused.
+        // SAFETY: the pointer is never dereferenced, the check rejects it first.
+        let rc = unsafe {
+            key_derivation_pbkdf(
+                KCC_PBKDF2,
+                1,
+                std::ptr::null(),
+                8,
+                c"salt".as_ptr().cast(),
+                4,
+                1,
+                from_null.as_mut_ptr(),
+                from_null.len(),
+            )
+        };
+        assert_eq!(rc, KCC_PARAM_ERROR);
+        // SAFETY: as above.
+        let rc = unsafe {
+            key_derivation_pbkdf(
+                KCC_PBKDF2,
+                1,
+                c"password".as_ptr().cast(),
+                8,
+                std::ptr::null(),
+                4,
+                1,
+                from_null.as_mut_ptr(),
+                from_null.len(),
+            )
+        };
+        assert_eq!(rc, KCC_PARAM_ERROR);
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod collections;
 pub mod decl;
 mod diskarbitration;
 pub mod eightbit;
+pub mod error;
 /// Only on Darwin: nowhere else is there another CoreFoundation to meet.
 #[cfg(target_os = "macos")]
 pub mod foreign;
@@ -37,6 +38,7 @@ pub mod url;
 pub mod urlresource;
 pub mod uti;
 pub mod uuid;
+pub mod writestream;
 
 /// Install the classes this crate owns. Idempotent.
 pub fn bootstrap() {
@@ -55,6 +57,7 @@ pub fn bootstrap() {
         url::class();
         uuid::class();
         stream::class();
+        writestream::class();
         // The class a Mac gives every CoreFoundation object that has no Foundation
         // counterpart. A bridge looks it up by name to wrap such objects.
         // FIXME (ACCURACY): this tree's own CF type classes descend from `NSObject`
@@ -85,6 +88,7 @@ exports::exports! {
         "CFStringGetDoubleValue" => api::CFStringGetDoubleValue,
         "CFStringGetMaximumSizeForEncoding" => api::CFStringGetMaximumSizeForEncoding,
         "CFStringGetCStringPtr" => api::CFStringGetCStringPtr,
+        "CFStringGetPascalString" => api::CFStringGetPascalString,
         "CFStringGetBytes" => api::CFStringGetBytes,
         "CFStringCreateFromExternalRepresentation" => api::CFStringCreateFromExternalRepresentation,
         "CFStringCreateExternalRepresentation" => api::CFStringCreateExternalRepresentation,
@@ -106,6 +110,7 @@ exports::exports! {
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
         "CFStringFind" => api::CFStringFind,
         "CFStringCreateArrayBySeparatingStrings" => api::CFStringCreateArrayBySeparatingStrings,
+        "CFStringCreateArrayWithFindResults" => api::CFStringCreateArrayWithFindResults,
         "CFArrayGetValues" => api::CFArrayGetValues,
         "CFDictionaryReplaceValue" => api::CFDictionaryReplaceValue,
         "CFStringCreateMutable" => api::CFStringCreateMutable,
@@ -137,6 +142,7 @@ exports::exports! {
         "CFArraySortValues" => api::CFArraySortValues,
         "CFArrayBSearchValues" => api::CFArrayBSearchValues,
         "CFArrayCreateCopy" => api::CFArrayCreateCopy,
+        "CFArrayCreateMutableCopy" => api::CFArrayCreateMutableCopy,
         "CFArrayInsertValueAtIndex" => api::CFArrayInsertValueAtIndex,
         "CFArrayRemoveValueAtIndex" => api::CFArrayRemoveValueAtIndex,
         "CFArrayRemoveAllValues" => api::CFArrayRemoveAllValues,
@@ -164,6 +170,7 @@ exports::exports! {
         "CFDictionaryGetKeysAndValues" => api::CFDictionaryGetKeysAndValues,
         "CFDictionaryAddValue" => api::CFDictionaryAddValue,
         "CFDictionaryRemoveValue" => api::CFDictionaryRemoveValue,
+        "CFDictionaryRemoveAllValues" => api::CFDictionaryRemoveAllValues,
         "CFNumberGetType" => api::CFNumberGetType,
         "CFNumberIsFloatType" => api::CFNumberIsFloatType,
         "CFNumberGetByteSize" => api::CFNumberGetByteSize,
@@ -205,6 +212,7 @@ exports::exports! {
         "CFURLCopyLastPathComponent" => api::CFURLCopyLastPathComponent,
         "CFURLCopyPathExtension" => api::CFURLCopyPathExtension,
         "CFURLCopyScheme" => api::CFURLCopyScheme,
+        "CFURLCanBeDecomposed" => api::CFURLCanBeDecomposed,
         "CFURLCopyHostName" => api::CFURLCopyHostName,
         "CFURLGetPortNumber" => api::CFURLGetPortNumber,
         "CFURLHasDirectoryPath" => api::CFURLHasDirectoryPath,
@@ -293,6 +301,8 @@ exports::exports! {
         urlresource,
         sysconfig,
         stream,
+        writestream,
+        error,
     }
 }
 
@@ -1645,8 +1655,9 @@ mod collection_tests {
         }
     }
 
-    /// A binary search returns the element's absolute index, or
-    /// `kCFNotFound`, and restricts itself to the requested range.
+    /// A binary search returns the element's absolute index, or the index it
+    /// would be inserted at when absent, and restricts itself to the requested
+    /// range.
     #[test]
     fn array_bsearch_values_finds_elements_in_its_range() {
         bootstrap();
@@ -1682,13 +1693,13 @@ mod collection_tests {
             assert_eq!(search(0, 5, 10), 0);
             assert_eq!(search(0, 5, 30), 2);
             assert_eq!(search(0, 5, 50), 4);
-            assert_eq!(search(0, 5, 25), -1);
-            assert_eq!(search(0, 5, 5), -1);
-            assert_eq!(search(0, 5, 55), -1);
+            assert_eq!(search(0, 5, 25), 2);
+            assert_eq!(search(0, 5, 5), 0);
+            assert_eq!(search(0, 5, 55), 5);
             assert_eq!(search(1, 3, 20), 1);
             assert_eq!(search(1, 3, 40), 3);
-            assert_eq!(search(1, 3, 10), -1);
-            assert_eq!(search(0, 0, 30), -1);
+            assert_eq!(search(1, 3, 10), 1);
+            assert_eq!(search(0, 0, 30), 0);
             assert_eq!(search(0, 9, 30), -1);
             assert_eq!(search(-1, 2, 30), -1);
             assert_eq!(

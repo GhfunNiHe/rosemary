@@ -1128,6 +1128,56 @@ pub extern "C" fn vm_copy(task: Name, source: u64, size: u64, dest: u64) -> i32 
     }
 }
 
+/// `kern_return_t mach_vm_page_query(vm_map_read_t target_map,
+/// mach_vm_offset_t offset, integer_t *disposition, integer_t *ref_count)`.
+///
+/// The page-level disposition of the mapping that holds `offset`. A page is
+/// resident as soon as its region is mapped, and nothing here shares a page
+/// between two mappings, so `ref_count` reads one. A writable mapping's page is
+/// reported dirty, which is the difference a scanner acts on; a read-only one
+/// is resident and clean. An address in a hole between mappings is
+/// `KERN_INVALID_ADDRESS`, which is how Apple answers it.
+///
+/// Only the two fields are written: the counts a scanner cannot read here -
+/// object id, shadow, paging - are not part of this call.
+///
+/// # Safety
+///
+/// `disposition` and `ref_count` are null or writable for one `integer_t`.
+pub unsafe extern "C" fn mach_vm_page_query(
+    task: Name,
+    offset: u64,
+    disposition: *mut i32,
+    ref_count: *mut i32,
+) -> i32 {
+    // `VM_PAGE_QUERY_PAGE_PRESENT` and `VM_PAGE_QUERY_PAGE_DIRTY`.
+    const PRESENT: i32 = 0x1;
+    const DIRTY: i32 = 0x8;
+    if disposition.is_null() || ref_count.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let region = match region_at_or_after(task, offset) {
+        Ok(Some(region)) => region,
+        Ok(None) => return KERN_INVALID_ADDRESS,
+        Err(code) => return code,
+    };
+    // `region_at_or_after` returns the next mapping up for an address in a hole;
+    // the page at `offset` itself is unmapped in that case.
+    if region.start > offset {
+        return KERN_INVALID_ADDRESS;
+    }
+    let mut value = PRESENT;
+    if region.write {
+        value |= DIRTY;
+    }
+    // SAFETY: the caller's out-parameters.
+    unsafe {
+        disposition.write(value);
+        ref_count.write(1);
+    }
+    KERN_SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1611,5 +1661,47 @@ mod tests {
         let tag = 1 << 24;
         let source = buffer.as_ptr() as u64;
         assert_eq!(remap(source, 1, tag, 1), Err(KERN_INVALID_ARGUMENT));
+    }
+
+    #[test]
+    fn page_query_reports_a_mapped_page_and_refuses_a_hole() {
+        const PRESENT: i32 = 0x1;
+        const DIRTY: i32 = 0x8;
+        let writable = map(VM_PROT_READ | VM_PROT_WRITE);
+        let (mut disposition, mut ref_count) = (0, 0);
+        // SAFETY: live out-parameters.
+        let rc =
+            unsafe { mach_vm_page_query(TASK_SELF, writable, &mut disposition, &mut ref_count) };
+        assert_eq!(rc, KERN_SUCCESS);
+        assert_ne!(disposition & PRESENT, 0, "the page is resident");
+        assert_ne!(disposition & DIRTY, 0, "a writable mapping is dirty");
+        assert_eq!(ref_count, 1);
+
+        let readonly = map(VM_PROT_READ);
+        let (mut disposition, mut ref_count) = (0, 0);
+        // SAFETY: live out-parameters.
+        unsafe { mach_vm_page_query(TASK_SELF, readonly, &mut disposition, &mut ref_count) };
+        assert_ne!(disposition & PRESENT, 0);
+        assert_eq!(disposition & DIRTY, 0, "a read-only page is clean");
+
+        // A null out-parameter is refused before the map is consulted.
+        // SAFETY: one live out-parameter, one null.
+        let rc = unsafe {
+            mach_vm_page_query(TASK_SELF, writable, std::ptr::null_mut(), &mut ref_count)
+        };
+        assert_eq!(rc, KERN_INVALID_ARGUMENT);
+
+        // The first page above zero is unmapped everywhere.
+        let (mut disposition, mut ref_count) = (0, 0);
+        // SAFETY: live out-parameters; the address is queried, not read.
+        let rc =
+            unsafe { mach_vm_page_query(TASK_SELF, page_size(), &mut disposition, &mut ref_count) };
+        assert_eq!(rc, KERN_INVALID_ADDRESS);
+
+        // SAFETY: both ranges were mapped above.
+        unsafe {
+            vm_deallocate(TASK_SELF, writable, mapped_len());
+            vm_deallocate(TASK_SELF, readonly, mapped_len());
+        }
     }
 }

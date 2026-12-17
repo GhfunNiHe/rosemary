@@ -597,7 +597,7 @@ impl DateFormat {
         let tm = civil(when);
         let (month_long, month_short) = MONTHS[(tm.tm_mon as usize).min(11)];
         let (day_long, _) = WEEKDAYS[(tm.tm_wday as usize).min(6)];
-        let year = tm.tm_year + 1900;
+        let year = i64::from(tm.tm_year) + 1900;
         let date = match self.date {
             date_style::SHORT => format!("{}/{}/{:02}", tm.tm_mon + 1, tm.tm_mday, year % 100),
             date_style::MEDIUM => format!("{month_short} {}, {year}", tm.tm_mday),
@@ -1813,6 +1813,458 @@ fn calendar_class() -> &'static Class {
     unsafe { objc::class::from_ptr(p as *const Class).expect("a calendar class") }
 }
 
+/// `NSISO8601DateFormatter`: dates written and read in ISO 8601, according to
+/// `NSISO8601DateFormatOptions`.
+mod iso8601 {
+    use std::sync::OnceLock;
+
+    use corefoundation::base::CFTypeRef;
+    use objc::class::Class;
+    use objc::object::Id;
+    use objc::sel::Sel;
+
+    use crate::define::methods;
+
+    /// `NSISO8601DateFormatOptions`, Apple's bit values.
+    pub mod option {
+        pub const YEAR: usize = 1 << 0;
+        pub const MONTH: usize = 1 << 1;
+        pub const WEEK_OF_YEAR: usize = 1 << 2;
+        pub const DAY: usize = 1 << 3;
+        pub const TIME: usize = 1 << 4;
+        pub const TIME_ZONE: usize = 1 << 5;
+        pub const SPACE_BETWEEN_DATE_AND_TIME: usize = 1 << 6;
+        pub const DASH_BETWEEN_DATE_AND_TIME: usize = 1 << 7;
+        pub const COLON_SEPARATOR_IN_TIME: usize = 1 << 8;
+        pub const COLON_SEPARATOR_IN_TIME_ZONE: usize = 1 << 9;
+        pub const FRACTIONAL_SECONDS: usize = 1 << 10;
+        pub const FULL_DATE: usize = YEAR | MONTH | DAY;
+        pub const FULL_TIME: usize = TIME | TIME_ZONE | COLON_SEPARATOR_IN_TIME;
+        pub const INTERNET_DATE_TIME: usize = FULL_DATE | FULL_TIME;
+    }
+
+    struct Formatter {
+        options: usize,
+        /// A retained `NSTimeZone`, or null for GMT.
+        timezone: CFTypeRef,
+    }
+
+    impl Drop for Formatter {
+        fn drop(&mut self) {
+            if !self.timezone.is_null() {
+                objc::arc::release(self.timezone as Id);
+            }
+        }
+    }
+
+    fn formatter_class() -> &'static Class {
+        static CLASS: OnceLock<usize> = OnceLock::new();
+        let ptr = *CLASS.get_or_init(|| {
+            objc::class::ptr(crate::boxed::register::<Formatter>(
+                c"NSISO8601DateFormatter",
+                None,
+            )) as usize
+        });
+        // SAFETY: a class this function registered.
+        unsafe { objc::class::from_ptr(ptr as *const Class).expect("a class") }
+    }
+
+    /// # Safety
+    ///
+    /// `receiver` must be null or an `NSISO8601DateFormatter`.
+    unsafe fn formatter_of<'a>(receiver: Id) -> Option<&'a mut Formatter> {
+        unsafe { crate::boxed::contents::<Formatter>(receiver, formatter_class()) }
+    }
+
+    /// Seconds east of UTC of `timezone` at `when`, null being GMT here (the
+    /// ISO formatter's default, unlike the date formatter's local zone).
+    ///
+    /// # Safety
+    ///
+    /// `timezone` must be null or an `NSTimeZone`.
+    unsafe fn offset_of(timezone: CFTypeRef, when: f64) -> i64 {
+        if timezone.is_null() {
+            return 0;
+        }
+        // SAFETY: the caller's time zone; the argument is in CoreFoundation's
+        // epoch.
+        unsafe { corefoundation::calendar::offset_seconds(timezone, when - 978_307_200.0) }
+            .unwrap_or(0)
+    }
+
+    /// ISO 8601 week date `(year, week, weekday)` of a day of `year`, with
+    /// `yday` zero-based and `wday` Sunday zero-based.
+    fn iso_week(year: i64, yday: i64, wday: i32) -> (i64, i64, i64) {
+        let weekday = match wday {
+            0 => 7,
+            other => other as i64,
+        };
+        let thursday = yday + (4 - weekday);
+        let days_in_year =
+            super::days_from_civil(year + 1, 1, 1) - super::days_from_civil(year, 1, 1);
+        if thursday < 0 {
+            let previous =
+                super::days_from_civil(year, 1, 1) - super::days_from_civil(year - 1, 1, 1);
+            (year - 1, (thursday + previous) / 7 + 1, weekday)
+        } else if thursday >= days_in_year {
+            (year + 1, 1, weekday)
+        } else {
+            (year, thursday / 7 + 1, weekday)
+        }
+    }
+
+    /// The days since 1970-01-01 of an ISO week date.
+    fn days_from_iso_week(year: i64, week: i64, weekday: i64) -> i64 {
+        let jan4 = super::days_from_civil(year, 1, 4);
+        let jan4_weekday = ((jan4 + 3).rem_euclid(7)) + 1;
+        jan4 - (jan4_weekday - 1) + (week - 1) * 7 + (weekday - 1)
+    }
+
+    fn render(options: usize, when: f64, offset: i64) -> String {
+        let whole = when.floor();
+        let seconds = whole as i64 + offset;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let time = seconds as libc::time_t;
+        // SAFETY: a live `time_t` and a live `tm` for the call to fill in.
+        unsafe { libc::gmtime_r(&time, &mut tm) };
+        let fraction = when - whole;
+        let year = i64::from(tm.tm_year) + 1900;
+        let mut out = String::new();
+
+        let has_week = options & option::WEEK_OF_YEAR != 0;
+        let (week_year, week, weekday) = if has_week {
+            iso_week(year, tm.tm_yday as i64, tm.tm_wday)
+        } else {
+            (year, 0, 0)
+        };
+        if options & option::YEAR != 0 {
+            out.push_str(&format!("{:04}", if has_week { week_year } else { year }));
+        }
+        if has_week {
+            out.push_str(&format!("-W{week:02}"));
+            if options & option::DAY != 0 {
+                out.push_str(&format!("-{weekday}"));
+            }
+        } else {
+            if options & option::MONTH != 0 {
+                out.push_str(&format!("-{:02}", tm.tm_mon + 1));
+            }
+            if options & option::DAY != 0 {
+                out.push_str(&format!("-{:02}", tm.tm_mday));
+            }
+        }
+
+        if options & option::TIME != 0 {
+            if options & option::SPACE_BETWEEN_DATE_AND_TIME != 0 {
+                out.push(' ');
+            } else if options & option::DASH_BETWEEN_DATE_AND_TIME != 0 {
+                out.push('-');
+            } else {
+                out.push('T');
+            }
+            let colon = options & option::COLON_SEPARATOR_IN_TIME != 0;
+            out.push_str(&format!("{:02}", tm.tm_hour));
+            if colon {
+                out.push(':');
+            }
+            out.push_str(&format!("{:02}", tm.tm_min));
+            if colon {
+                out.push(':');
+            }
+            out.push_str(&format!("{:02}", tm.tm_sec));
+            if options & option::FRACTIONAL_SECONDS != 0 {
+                let millis = (fraction * 1000.0).floor() as i64;
+                out.push_str(&format!(".{millis:03}"));
+            }
+        }
+
+        if options & option::TIME_ZONE != 0 {
+            if offset == 0 {
+                out.push('Z');
+            } else {
+                let sign = if offset < 0 { '-' } else { '+' };
+                let hours = offset.abs() / 3600;
+                let minutes = offset.abs() % 3600 / 60;
+                out.push(sign);
+                out.push_str(&format!("{hours:02}"));
+                if options & option::COLON_SEPARATOR_IN_TIME_ZONE != 0 {
+                    out.push(':');
+                }
+                out.push_str(&format!("{minutes:02}"));
+            }
+        }
+        out
+    }
+
+    /// The LDML pattern equivalent to `options`, for the shared parser.
+    fn parse_pattern(options: usize) -> String {
+        let mut pattern = String::new();
+        if options & option::YEAR != 0 {
+            pattern.push_str("yyyy");
+        }
+        if options & option::MONTH != 0 {
+            pattern.push_str("-MM");
+        }
+        if options & option::DAY != 0 {
+            pattern.push_str("-dd");
+        }
+        if options & option::TIME != 0 {
+            if options & option::SPACE_BETWEEN_DATE_AND_TIME != 0 {
+                pattern.push_str("' '");
+            } else if options & option::DASH_BETWEEN_DATE_AND_TIME != 0 {
+                pattern.push_str("'-'");
+            } else {
+                pattern.push_str("'T'");
+            }
+            if options & option::COLON_SEPARATOR_IN_TIME != 0 {
+                pattern.push_str("HH:mm:ss");
+            } else {
+                pattern.push_str("HHmmss");
+            }
+            if options & option::FRACTIONAL_SECONDS != 0 {
+                pattern.push_str(".SSS");
+            }
+        }
+        if options & option::TIME_ZONE != 0 {
+            // `ZZZZZ` reads either `Z` or `±HH[:]MM`.
+            pattern.push_str("ZZZZZ");
+        }
+        pattern
+    }
+
+    /// Read an ISO week date of `options`: `yyyy-Www[-e]`, as the renderer
+    /// writes it.
+    fn parse_week(options: usize, text: &str) -> Option<(i64, i64, i64)> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut at = 0;
+        let digits = |at: &mut usize, most: usize| -> Option<i64> {
+            let start = *at;
+            while *at < chars.len() && *at - start < most && chars[*at].is_ascii_digit() {
+                *at += 1;
+            }
+            (*at > start).then(|| chars[start..*at].iter().collect::<String>().parse().ok())?
+        };
+        if options & option::YEAR == 0 {
+            return None;
+        }
+        let year = digits(&mut at, 4)?;
+        if chars.get(at) != Some(&'-') || chars.get(at + 1) != Some(&'W') {
+            return None;
+        }
+        at += 2;
+        let week = digits(&mut at, 2)?;
+        let weekday = if options & option::DAY != 0 {
+            if chars.get(at) != Some(&'-') {
+                return None;
+            }
+            at += 1;
+            digits(&mut at, 1)?
+        } else {
+            1
+        };
+        if at != chars.len() || !(1..=7).contains(&weekday) || !(1..=53).contains(&week) {
+            return None;
+        }
+        Some((year, week, weekday))
+    }
+
+    unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a newly allocated instance of this class.
+        unsafe {
+            crate::boxed::fill(
+                receiver,
+                Formatter {
+                    options: option::INTERNET_DATE_TIME,
+                    timezone: std::ptr::null(),
+                },
+            )
+        };
+        receiver
+    }
+
+    unsafe extern "C" fn format_options(receiver: Id, _sel: Sel) -> usize {
+        // SAFETY: an `NSISO8601DateFormatter`.
+        (unsafe { formatter_of(receiver) }).map_or(option::INTERNET_DATE_TIME, |f| f.options)
+    }
+
+    unsafe extern "C" fn set_format_options(receiver: Id, _sel: Sel, options: usize) {
+        // SAFETY: an `NSISO8601DateFormatter`.
+        if let Some(formatter) = unsafe { formatter_of(receiver) } {
+            formatter.options = options;
+        }
+    }
+
+    unsafe extern "C" fn time_zone(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: an `NSISO8601DateFormatter`.
+        (unsafe { formatter_of(receiver) }).map_or(std::ptr::null_mut(), |f| f.timezone as Id)
+    }
+
+    unsafe extern "C" fn set_time_zone(receiver: Id, _sel: Sel, timezone: Id) {
+        // SAFETY: an `NSISO8601DateFormatter` and a time zone or nil.
+        if let Some(formatter) = unsafe { formatter_of(receiver) } {
+            let new = objc::arc::retain(timezone) as CFTypeRef;
+            let old = std::mem::replace(&mut formatter.timezone, new);
+            if !old.is_null() {
+                objc::arc::release(old as Id);
+            }
+        }
+    }
+
+    unsafe extern "C" fn string_from_date(receiver: Id, _sel: Sel, date: Id) -> Id {
+        // SAFETY: an `NSISO8601DateFormatter`.
+        let Some(formatter) = (unsafe { formatter_of(receiver) }) else {
+            return std::ptr::null_mut();
+        };
+        let Some(when) = crate::timer::interval_since_1970(date) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: the formatter's retained time zone, or null.
+        let offset = unsafe { offset_of(formatter.timezone, when) };
+        let text = render(formatter.options, when, offset);
+        objc::arc::autorelease(crate::string::from_str(&text))
+    }
+
+    unsafe extern "C" fn date_from_string(receiver: Id, _sel: Sel, string: Id) -> Id {
+        // SAFETY: an `NSISO8601DateFormatter`.
+        let Some(formatter) = (unsafe { formatter_of(receiver) }) else {
+            return std::ptr::null_mut();
+        };
+        if string.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: an `NSString`.
+        let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(string) }).into_owned();
+        let options = formatter.options;
+        let parsed = if options & option::WEEK_OF_YEAR != 0 {
+            let (year, week, weekday) = match parse_week(options, &text) {
+                Some(fields) => fields,
+                None => return std::ptr::null_mut(),
+            };
+            let days = days_from_iso_week(year, week, weekday);
+            let (year, month, day) = super::civil_from_days(days);
+            super::Parsed {
+                year: Some(year),
+                month: Some(month),
+                day: Some(day),
+                ..Default::default()
+            }
+        } else {
+            let pattern = parse_pattern(options);
+            match super::parse_pattern_prefix(&pattern, &text) {
+                Some((parsed, read)) if read == text.chars().count() => parsed,
+                _ => return std::ptr::null_mut(),
+            }
+        };
+        let formatted_offset = match formatter.timezone {
+            // SAFETY: the formatter's retained time zone, or null.
+            timezone if parsed.offset.is_none() && timezone.is_null() => Some(0),
+            _ => parsed.offset,
+        };
+        let parsed = super::Parsed {
+            offset: formatted_offset,
+            ..parsed
+        };
+        // SAFETY: the formatter's retained time zone, or null.
+        let Some(when) = (unsafe { super::compose(&parsed, formatter.timezone) }) else {
+            return std::ptr::null_mut();
+        };
+        crate::timer::date_since_1970(when)
+    }
+
+    pub(super) fn install() {
+        let class = formatter_class();
+        methods!(class, {
+            "init" => init, c"@16@0:8";
+            "formatOptions" => format_options, c"Q16@0:8";
+            "setFormatOptions:" => set_format_options, c"v24@0:8Q16";
+            "timeZone" => time_zone, c"@16@0:8";
+            "setTimeZone:" => set_time_zone, c"v24@0:8@16";
+            "stringFromDate:" => string_from_date, c"@24@0:8@16";
+            "dateFromString:" => date_from_string, c"@24@0:8@16"
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn formatter() -> Id {
+            crate::bootstrap();
+            let object = objc::object::create_instance(formatter_class(), 0);
+            // SAFETY: a newly allocated instance of this class.
+            unsafe { init(object, objc::sel::get("init")) }
+        }
+
+        fn text(value: Id) -> Vec<u8> {
+            // SAFETY: an `NSString` this test made.
+            unsafe { crate::string::bytes(value) }
+        }
+
+        #[test]
+        fn the_default_format_writes_an_internet_date_time() {
+            let formatter = formatter();
+            // SAFETY: direct calls with the signatures installed above.
+            unsafe {
+                let when = crate::timer::date_since_1970(1_700_000_000.0);
+                let written = string_from_date(formatter, objc::sel::get("stringFromDate:"), when);
+                assert_eq!(text(written), b"2023-11-14T22:13:20Z");
+                let parsed =
+                    date_from_string(formatter, objc::sel::get("dateFromString:"), written);
+                assert_eq!(
+                    crate::timer::interval_since_1970(parsed),
+                    Some(1_700_000_000.0)
+                );
+                assert!(
+                    date_from_string(
+                        formatter,
+                        objc::sel::get("dateFromString:"),
+                        crate::string::from_str("not a date")
+                    )
+                    .is_null()
+                );
+                objc::arc::release(formatter);
+            }
+        }
+
+        #[test]
+        fn options_choose_separators_fraction_and_week_dates() {
+            let formatter = formatter();
+            // SAFETY: direct calls with the signatures installed above.
+            unsafe {
+                assert_eq!(
+                    format_options(formatter, objc::sel::get("formatOptions")),
+                    option::INTERNET_DATE_TIME
+                );
+                set_format_options(
+                    formatter,
+                    objc::sel::get("setFormatOptions:"),
+                    option::INTERNET_DATE_TIME
+                        | option::FRACTIONAL_SECONDS
+                        | option::COLON_SEPARATOR_IN_TIME_ZONE,
+                );
+                let when = crate::timer::date_since_1970(1_700_000_000.25);
+                let written = string_from_date(formatter, objc::sel::get("stringFromDate:"), when);
+                assert_eq!(text(written), b"2023-11-14T22:13:20.250Z");
+
+                set_format_options(
+                    formatter,
+                    objc::sel::get("setFormatOptions:"),
+                    option::YEAR | option::WEEK_OF_YEAR | option::DAY,
+                );
+                let written = string_from_date(formatter, objc::sel::get("stringFromDate:"), when);
+                assert_eq!(text(written), b"2023-W46-2");
+                let parsed =
+                    date_from_string(formatter, objc::sel::get("dateFromString:"), written);
+                assert_eq!(
+                    crate::timer::interval_since_1970(parsed),
+                    Some(1_699_920_000.0)
+                );
+                objc::arc::release(formatter);
+            }
+        }
+    }
+}
+
 /// Register the three classes, so that a guest binding `_OBJC_CLASS_$_NSCalendar`
 /// gets the same class this module allocates from.
 pub fn install() {
@@ -1821,6 +2273,7 @@ pub fn install() {
     calendar_class();
     objc_api::install();
     number_api::install();
+    iso8601::install();
 }
 
 /// The C entry points, and the property keys that go with them.

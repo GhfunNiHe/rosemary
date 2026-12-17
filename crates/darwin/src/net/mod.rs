@@ -10,8 +10,8 @@ pub mod descriptor;
 pub mod host;
 pub mod ifaddrs;
 pub mod interface;
-pub mod resolve;
 pub mod resolv;
+pub mod resolve;
 pub mod socket;
 pub mod sockopt;
 

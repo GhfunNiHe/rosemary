@@ -817,6 +817,19 @@ pub unsafe extern "C" fn renameatx_np(
     }
 }
 
+/// `int renamex_np(const char *, const char *, unsigned int)`.
+///
+/// The flags are [`renameatx_np`]'s, without a directory descriptor: both paths
+/// are resolved against the current directory.
+///
+/// # Safety
+///
+/// Both paths are NUL-terminated strings.
+pub unsafe extern "C" fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> c_int {
+    let here = crate::stat::DARWIN_AT_FDCWD;
+    unsafe { renameatx_np(here, from, here, to, flags) }
+}
+
 /// The host's `renameat2`, which FreeBSD's libc has from 15.0 on.
 ///
 /// Looked up rather than linked, so that a build made on 14 - the oldest
@@ -1434,6 +1447,7 @@ exports::exports! {
         "clonefileat" => clonefileat,
         "clonefile" => clonefile,
         "renameatx_np" => renameatx_np,
+        "renamex_np" => renamex_np,
         "rename" => rename,
         "renameat" => renameat,
         "symlink" => symlink,
@@ -1629,6 +1643,21 @@ mod tests {
         let rc = unsafe { renameatx_np(here, from.as_ptr(), here, to.as_ptr(), RENAME_EXCL) };
         assert_eq!(rc, 0, "renameatx_np: {}", std::io::Error::last_os_error());
         assert_eq!(std::fs::read(scratch.0.join("to")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn renamex_np_is_renameatx_against_the_current_directory() {
+        let scratch = Scratch::new("renamex-np");
+        std::fs::write(scratch.0.join("from"), b"payload").expect("a file");
+        let (from, to) = (scratch.c_path("from"), scratch.c_path("to"));
+        // SAFETY: two NUL-terminated paths and no flags.
+        let rc = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), 0) };
+        assert_eq!(rc, 0, "renamex_np: {}", std::io::Error::last_os_error());
+        assert_eq!(std::fs::read(scratch.0.join("to")).unwrap(), b"payload");
+        // An unknown flag is refused rather than ignored.
+        let rc = unsafe { renamex_np(to.as_ptr(), from.as_ptr(), 1) };
+        assert_eq!(rc, -1);
+        assert_eq!(crate::errno::get(), libc::EINVAL);
     }
 
     #[test]

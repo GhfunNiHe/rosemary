@@ -481,9 +481,86 @@ unsafe extern "C" fn os_activity_scope_enter(_activity: *mut c_void, state: *mut
 
 unsafe extern "C" fn os_activity_scope_leave(_state: *mut u64) {}
 
+/// A stable address used to derive a valid signpost id when the caller's pointer
+/// is one of the two reserved values.
+static SIGNPOST_ANCHOR: u8 = 0;
+
+/// `OS_os_log`, the class an `os_log_t` handle is an instance of.
+///
+/// [`os_log_create`] hands out a bare handle, but a guest may still name the
+/// class - `[OS_os_log class]`, or `isKindOfClass:`. A concrete subclass of
+/// `OS_object`, built the same way dispatch's classes are, so the symbol exists
+/// and an object identity check is answered.
+fn os_os_log_class() -> &'static objc::class::Class {
+    static CLASS: std::sync::OnceLock<&'static objc::class::Class> = std::sync::OnceLock::new();
+    CLASS.get_or_init(|| {
+        objc::bootstrap();
+        let root = objc::class::os_object_class();
+        let class = objc::class::allocate_pair(Some(root), c"OS_os_log", 0)
+            .unwrap_or_else(|| panic!("the OS_os_log class name is already taken"));
+        objc::class::register_pair(class);
+        class
+    })
+}
+
+/// `bool os_signpost_enabled(os_log_t log)`.
+///
+/// Signposts feed Instruments' points-of-interest track and have no consumer
+/// here, so nothing is ever enabled. A caller's
+/// `if (os_signpost_enabled(log))` guards then skip their formatting work,
+/// which is exactly the cost a disabled signpost is meant to avoid.
+unsafe extern "C" fn os_signpost_enabled(_log: *const c_void) -> bool {
+    false
+}
+
+/// `void _os_signpost_emit_with_name_impl(void *dso, os_log_t log,
+/// os_signpost_type_t type, os_signpost_id_t spid, const char *name,
+/// const char *format, uint8_t *buf, uint32_t size)`.
+///
+/// A no-op, as [`os_signpost_enabled`] explains: with no signpost consumer the
+/// message would only cost an allocation to throw away.
+unsafe extern "C" fn _os_signpost_emit_with_name_impl(
+    _dso: *const c_void,
+    _log: *const c_void,
+    _kind: u8,
+    _signpost_id: u64,
+    _name: *const c_char,
+    _format: *const c_char,
+    _buffer: *const u8,
+    _size: u32,
+) {
+}
+
+/// `os_signpost_id_t os_signpost_id_make_with_pointer(os_log_t log, const void *ptr)`.
+///
+/// Apple derives the id from the pointer, so one call site always yields the
+/// same id. The two reserved values - `OS_SIGNPOST_ID_NULL` (zero) and
+/// `OS_SIGNPOST_ID_INVALID` (all ones) - are folded away, so a caller always
+/// gets an id it can compare and pass back.
+unsafe extern "C" fn os_signpost_id_make_with_pointer(
+    _log: *const c_void,
+    pointer: *const c_void,
+) -> u64 {
+    const INVALID: u64 = u64::MAX;
+    let value = pointer as usize as u64;
+    if value != 0 && value != INVALID {
+        return value;
+    }
+    // A stable word derived from an anchor in this image, so a null pointer
+    // still maps to one deterministic, valid id.
+    let mixed = (&raw const SIGNPOST_ANCHOR as usize as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .rotate_left(17)
+        | 1;
+    if mixed == INVALID { 1 } else { mixed }
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_TRACE {
         "os_log_create" => os_log_create,
+        "os_signpost_enabled" => os_signpost_enabled,
+        "_os_signpost_emit_with_name_impl" => _os_signpost_emit_with_name_impl,
+        "os_signpost_id_make_with_pointer" => os_signpost_id_make_with_pointer,
         "os_log_type_enabled" => os_log_type_enabled,
         // `_os_log_impl` and `_os_activity_create` begin with an underscore of
         // their own, in addition to Mach-O's.
@@ -501,6 +578,12 @@ exports::exports! {
     functions in crate::library::DISPATCH {
         "os_retain" => os_retain,
         "os_release" => os_release,
+    }
+    // The class a `os_log_t` handle is an instance of, in the Mach-O spelling a
+    // data symbol keeps verbatim.
+    data {
+        "_OBJC_CLASS_$_OS_os_log" => objc::class::ptr(os_os_log_class()) as u64,
+        "_OBJC_METACLASS_$_OS_os_log" => objc::class::ptr(os_os_log_class().metaclass()) as u64,
     }
 }
 
@@ -620,5 +703,53 @@ mod tests {
                 debug_enabled()
             );
         }
+    }
+
+    #[test]
+    fn signposts_are_never_enabled() {
+        // SAFETY: the handle is not read.
+        unsafe {
+            assert!(!os_signpost_enabled(std::ptr::null()));
+            let handle = os_log_create(c"rosemary.test".as_ptr(), c"signpost".as_ptr());
+            assert!(!os_signpost_enabled(handle));
+            // Emitting is a no-op and must not touch the buffers it is given.
+            _os_signpost_emit_with_name_impl(
+                std::ptr::null(),
+                handle,
+                0,
+                7,
+                c"name".as_ptr(),
+                c"format %d".as_ptr(),
+                std::ptr::null(),
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn a_signpost_id_is_deterministic_and_never_reserved() {
+        const INVALID: u64 = u64::MAX;
+        let anchor = 0x1234_5678_u32;
+        let pointer = (&raw const anchor).cast();
+        // SAFETY: the log handle is not read; the pointer is a live local.
+        let first = unsafe { os_signpost_id_make_with_pointer(std::ptr::null(), pointer) };
+        let second = unsafe { os_signpost_id_make_with_pointer(std::ptr::null(), pointer) };
+        assert_eq!(first, second, "one call site always names one id");
+        assert_eq!(first, pointer as usize as u64);
+        // The two reserved pointer values still give a usable id.
+        for reserved in [std::ptr::null(), INVALID as usize as *const c_void] {
+            // SAFETY: as above.
+            let id = unsafe { os_signpost_id_make_with_pointer(std::ptr::null(), reserved) };
+            assert_ne!(id, 0, "zero is OS_SIGNPOST_ID_NULL");
+            assert_ne!(id, INVALID, "all ones is OS_SIGNPOST_ID_INVALID");
+        }
+    }
+
+    #[test]
+    fn the_os_log_class_is_a_concrete_objc_class() {
+        let class = os_os_log_class();
+        assert_eq!(class.name_str(), "OS_os_log");
+        // It inherits from OS_object, as Apple's does.
+        assert_eq!(class.metaclass().name_str(), "OS_os_log");
     }
 }

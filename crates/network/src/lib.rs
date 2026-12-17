@@ -17,6 +17,7 @@
 // The entry points are C functions whose safety is the C header's contract.
 #![allow(clippy::missing_safety_doc)]
 
+pub mod cfhost;
 pub mod cfhttp;
 
 use std::ffi::{CString, c_char, c_void};
@@ -685,7 +686,7 @@ exports::exports! {
         "nw_retain" => nw_retain,
         "nw_release" => nw_release,
     }
-    groups { cfhttp }
+    groups { cfhost, cfhttp }
 }
 
 #[cfg(test)]

@@ -734,6 +734,66 @@ pub unsafe extern "C" fn IODisplayCreateInfoDictionary(
     empty_dictionary()
 }
 
+/// `kern_return_t IORegistryEntryGetChildEntry(io_registry_entry_t entry,
+/// const io_name_t plane, io_registry_entry_t *child)`.
+///
+/// No entry here has children: a HID controller service is a leaf, and the
+/// registry this runtime synthesises has no intermediate nodes. So the honest
+/// answer is `kIOReturnNoDevice` with a zeroed out-parameter, exactly as
+/// [`IORegistryEntryGetParentEntry`] answers for the other direction.
+pub unsafe extern "C" fn IORegistryEntryGetChildEntry(
+    _entry: IoObject,
+    _plane: *const c_char,
+    child: *mut IoObject,
+) -> KernReturn {
+    if !child.is_null() {
+        // SAFETY: an out parameter the caller sized.
+        unsafe { child.write(0) }
+    }
+    NO_DEVICE
+}
+
+/// `kern_return_t IORegistryEntryGetChildIterator(io_registry_entry_t entry,
+/// const io_name_t plane, io_iterator_t *iterator)`.
+///
+/// Succeeds with an empty iterator, the same empty walk
+/// [`IORegistryEntryCreateIterator`] answers: nothing is ever added to this
+/// registry, so draining the iterator finds nothing and a caller's loop ends.
+pub unsafe extern "C" fn IORegistryEntryGetChildIterator(
+    _entry: IoObject,
+    _plane: *const c_char,
+    iterator: *mut IoObject,
+) -> KernReturn {
+    if !iterator.is_null() {
+        // SAFETY: an out parameter the caller sized.
+        unsafe { iterator.write(0) }
+    }
+    SUCCESS
+}
+
+/// `kern_return_t IORegistryEntryGetName(io_registry_entry_t entry, io_name_t name)`.
+///
+/// `io_name_t` is a caller-owned `char[128]`, always NUL-terminated even when
+/// the entry names nothing. A live HID service reports its product name, which
+/// is what the device list displays; a zeroed entry is `kIOReturnNoDevice`.
+pub unsafe extern "C" fn IORegistryEntryGetName(entry: IoObject, name: *mut c_char) -> KernReturn {
+    if !name.is_null() {
+        let device_name = crate::api::device_for_service(entry).map(|device| device.name.clone());
+        let bytes = device_name.as_deref().unwrap_or("").as_bytes();
+        // `io_name_t` holds at most 128 bytes including the terminator.
+        let length = bytes.len().min(127);
+        // SAFETY: the caller sized `name` as an `io_name_t`, which is 128 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), name, length);
+            name.add(length).write(0);
+        }
+    }
+    match entry {
+        0 => NO_DEVICE,
+        _ => SUCCESS,
+    }
+}
+
 exports::exports! {
     functions {
         "KextManagerCopyLoadedKextInfo" => KextManagerCopyLoadedKextInfo,
@@ -765,11 +825,66 @@ exports::exports! {
         "IOServiceNameMatching" => IOServiceNameMatching,
         "IOBSDNameMatching" => IOBSDNameMatching,
         "IORegistryEntryCreateIterator" => IORegistryEntryCreateIterator,
+        "IORegistryEntryGetChildEntry" => IORegistryEntryGetChildEntry,
+        "IORegistryEntryGetChildIterator" => IORegistryEntryGetChildIterator,
+        "IORegistryEntryGetName" => IORegistryEntryGetName,
         "IOObjectConformsTo" => IOObjectConformsTo,
         "IOCreatePlugInInterfaceForService" => IOCreatePlugInInterfaceForService,
         "IODestroyPlugInInterface" => IODestroyPlugInInterface,
         "IORegisterForSystemPower" => IORegisterForSystemPower,
         "IODeregisterForSystemPower" => IODeregisterForSystemPower,
         "IOAllowPowerChange" | "IOCancelPowerChange" => IOAllowPowerChange,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With no children in the registry, the child lookup reports that and
+    /// still zeroes the out-parameter, so a caller cannot mistake stale bytes
+    /// for an entry it should release.
+    #[test]
+    fn a_leaf_entry_has_no_child_entry() {
+        let mut child: IoObject = 0xdead_beef;
+        // SAFETY: a writable out-parameter, and a plane string is not consulted.
+        assert_eq!(
+            unsafe { IORegistryEntryGetChildEntry(1, c"IODeviceTree".as_ptr(), &mut child) },
+            NO_DEVICE
+        );
+        assert_eq!(child, 0);
+    }
+
+    /// The child iterator is empty and valid: draining it yields nothing, and
+    /// `IOIteratorNext` ends the caller's loop.
+    #[test]
+    fn the_child_iterator_is_empty() {
+        let mut iterator: IoObject = 0xdead_beef;
+        // SAFETY: a writable out-parameter.
+        assert_eq!(
+            unsafe { IORegistryEntryGetChildIterator(1, std::ptr::null(), &mut iterator) },
+            SUCCESS
+        );
+        assert_eq!(iterator, 0);
+        // SAFETY: `0` names no iterator, which `IOIteratorNext` answers as zero.
+        assert_eq!(unsafe { IOIteratorNext(iterator) }, 0);
+    }
+
+    /// The name is NUL-terminated and bounded: `io_name_t` is 128 bytes, and a
+    /// zeroed entry reports `kIOReturnNoDevice` rather than reading from nothing.
+    #[test]
+    fn an_entry_name_is_a_bounded_c_string() {
+        let mut name = [0x55u8; 128];
+        // SAFETY: a 128-byte buffer, which is `io_name_t`.
+        assert_eq!(
+            unsafe { IORegistryEntryGetName(1, name.as_mut_ptr().cast()) },
+            SUCCESS
+        );
+        let end = name.iter().position(|&b| b == 0).expect("terminated");
+        assert!(end <= 127);
+        assert_eq!(
+            unsafe { IORegistryEntryGetName(0, name.as_mut_ptr().cast()) },
+            NO_DEVICE
+        );
     }
 }

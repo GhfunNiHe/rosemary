@@ -225,6 +225,96 @@ unsafe extern "C" fn query_item_dealloc(receiver: Id, _sel: Sel) {
     }
 }
 
+/// Store `(name, value)` in an item this crate allocated.
+///
+/// # Safety
+///
+/// `receiver` must be an `NSURLQueryItem` this runtime allocated.
+unsafe fn set_item(receiver: Id, name: String, value: Option<String>) {
+    let body = receiver as *mut QueryItem;
+    // SAFETY: the class owns the boxed pair in this word.
+    unsafe {
+        if !(*body).item.is_null() {
+            drop(Box::from_raw((*body).item));
+        }
+        (*body).item = Box::into_raw(Box::new((name, value)));
+    }
+}
+
+unsafe extern "C" fn query_item_with_name(_class: Id, _sel: Sel, name: Id, value: Id) -> Id {
+    // SAFETY: the two arguments are strings or nil.
+    let (name, value) = unsafe { query_item_arguments(name, value) };
+    // SAFETY: a freshly created object returned by a non-create class method.
+    objc::arc::autorelease(new_query_item(name, value))
+}
+
+unsafe extern "C" fn query_item_init_with_name(receiver: Id, _sel: Sel, name: Id, value: Id) -> Id {
+    // SAFETY: the two arguments are strings or nil.
+    let (name, value) = unsafe { query_item_arguments(name, value) };
+    // SAFETY: a newly allocated `NSURLQueryItem`.
+    unsafe { set_item(receiver, name, value) };
+    receiver
+}
+
+/// The name and optional value of an `-initWithName:value:` call.
+///
+/// # Safety
+///
+/// `name` and `value` must be strings or nil.
+unsafe fn query_item_arguments(name: Id, value: Id) -> (String, Option<String>) {
+    (
+        unsafe { text(name) },
+        (!value.is_null()).then(|| unsafe { text(value) }),
+    )
+}
+
+/// Whether two items hold the same name and value.
+///
+/// # Safety
+///
+/// `receiver` must be null or an object this runtime allocated.
+unsafe fn query_item_data(receiver: Id) -> Option<(String, Option<String>)> {
+    if !unsafe { corefoundation::base::is_kind_of(receiver as CFTypeRef, query_item_class()) } {
+        return None;
+    }
+    // SAFETY: an `NSURLQueryItem`, checked above.
+    unsafe { query_item(receiver) }.cloned()
+}
+
+unsafe extern "C" fn query_item_is_equal(receiver: Id, _sel: Sel, other: Id) -> u8 {
+    // SAFETY: the receiver is null or an object this runtime allocated; the
+    // argument is anything a guest may send.
+    let same = match (unsafe { query_item_data(receiver) }, unsafe {
+        query_item_data(other)
+    }) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    };
+    u8::from(same)
+}
+
+unsafe extern "C" fn query_item_hash(receiver: Id, _sel: Sel) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // SAFETY: an `NSURLQueryItem`.
+    if let Some(data) = unsafe { query_item_data(receiver) } {
+        data.hash(&mut hasher);
+    }
+    hasher.finish() as usize
+}
+
+unsafe extern "C" fn query_item_copy(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *const std::ffi::c_void,
+) -> Id {
+    // SAFETY: an item this crate made.
+    match unsafe { query_item_data(receiver) } {
+        Some((name, value)) => new_query_item(name, value),
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// `-queryItems`: nil for a URL with no query, and otherwise one item per
 /// `&`-separated field, empty fields included, as Foundation splits them.
 unsafe extern "C" fn query_items(receiver: Id, _sel: Sel) -> Id {
@@ -281,9 +371,16 @@ pub(crate) fn install() {
         "dealloc" => dealloc, c"v16@0:8"
     });
     methods!(query_item_class(), {
+        "initWithName:value:" => query_item_init_with_name, c"@32@0:8@16@24";
         "name" => query_item_name, c"@16@0:8";
         "value" => query_item_value, c"@16@0:8";
+        "isEqual:" => query_item_is_equal, c"c24@0:8@16";
+        "hash" => query_item_hash, c"Q16@0:8";
+        "copyWithZone:" => query_item_copy, c"@24@0:8^v16";
         "dealloc" => query_item_dealloc, c"v16@0:8"
+    });
+    class_methods!(query_item_class(), {
+        "queryItemWithName:value:" => query_item_with_name, c"@32@0:8@16@24"
     });
     class_methods!(class, {
         "componentsWithURL:resolvingAgainstBaseURL:" => components_with_url, c"@32@0:8@16B24"
@@ -390,6 +487,62 @@ mod tests {
             );
             objc::arc::release(object);
             corefoundation::api::CFRelease(source.cast());
+        }
+    }
+
+    #[test]
+    fn query_item_constructors_equality_hash_and_copy() {
+        crate::bootstrap();
+        let class = objc::class::ptr(query_item_class()) as Id;
+        // SAFETY: direct calls with the Objective-C signatures installed above.
+        unsafe {
+            let first = query_item_with_name(
+                class,
+                objc::sel::get("queryItemWithName:value:"),
+                string("lang"),
+                string("en"),
+            );
+            let alloc = objc::object::create_instance(query_item_class(), 0);
+            let second = query_item_init_with_name(
+                alloc,
+                objc::sel::get("initWithName:value:"),
+                string("lang"),
+                string("en"),
+            );
+            let different = query_item_with_name(
+                class,
+                objc::sel::get("queryItemWithName:value:"),
+                string("lang"),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(
+                crate::string::bytes(query_item_name(first, objc::sel::get("name"))),
+                b"lang"
+            );
+            assert_eq!(
+                crate::string::bytes(query_item_value(first, objc::sel::get("value"))),
+                b"en"
+            );
+            assert!(query_item_value(different, objc::sel::get("value")).is_null());
+            assert_eq!(
+                query_item_is_equal(first, objc::sel::get("isEqual:"), second),
+                1
+            );
+            assert_eq!(
+                query_item_is_equal(first, objc::sel::get("isEqual:"), different),
+                0
+            );
+            assert_eq!(
+                query_item_hash(first, objc::sel::get("hash")),
+                query_item_hash(second, objc::sel::get("hash"))
+            );
+            let copied = query_item_copy(first, objc::sel::get("copyWithZone:"), std::ptr::null());
+            assert_eq!(
+                query_item_is_equal(first, objc::sel::get("isEqual:"), copied),
+                1
+            );
+            objc::arc::release(second);
+            objc::arc::release(copied);
         }
     }
 }

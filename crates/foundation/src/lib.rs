@@ -28,6 +28,7 @@ pub mod filehandle;
 pub mod filemanager;
 pub mod formatter;
 pub mod geometry;
+mod hashtable;
 pub mod indexpath;
 pub mod indexset;
 pub mod json;
@@ -51,6 +52,7 @@ pub mod processinfo;
 pub mod proxy;
 mod regex;
 pub mod runtime;
+mod scanner;
 mod signature;
 pub mod string;
 pub mod strings;
@@ -81,6 +83,9 @@ pub fn bootstrap() {
         indexpath::install();
         attributed_string::install();
         collections::install();
+        maptable::install();
+        hashtable::install();
+        scanner::install();
         enumeration::install();
         transformer::install();
         decimal::install();
@@ -276,6 +281,7 @@ pub const CLASSES: &[&str] = &[
     "NSAttributedString",
     "NSMutableAttributedString",
     "NSCharacterSet",
+    "NSMutableCharacterSet",
     "NSIndexSet",
     "NSMutableIndexSet",
     "NSURLComponents",
@@ -290,6 +296,8 @@ pub const CLASSES: &[&str] = &[
     "NSInputStream",
     "NSSet",
     "NSMutableSet",
+    "NSMapTable",
+    "NSHashTable",
     "NSDictionary",
     "NSMutableDictionary",
     "NSData",
@@ -313,6 +321,7 @@ pub const CLASSES: &[&str] = &[
     "NSNull",
     "NSNotification",
     "NSNotificationCenter",
+    "NSNotificationQueue",
     "NSDistributedNotificationCenter",
     "NSAutoreleasePool",
     "NSBundle",
@@ -336,9 +345,12 @@ pub const CLASSES: &[&str] = &[
     "NSBlockOperation",
     "NSOperationQueue",
     "NSURL",
+    "NSURLQueryItem",
+    "NSURLCredential",
     "NSJSONSerialization",
     "NSProcessInfo",
     "NSDateFormatter",
+    "NSISO8601DateFormatter",
     "NSNumberFormatter",
     "NSCalendar",
     "NSDateComponents",
@@ -348,6 +360,7 @@ pub const CLASSES: &[&str] = &[
     "NSAppleEventManager",
     "NSAppleEventDescriptor",
     "NSMethodSignature",
+    "NSScanner",
 ];
 
 // The image-resident number classes are `constant::CLASSES`, published the same

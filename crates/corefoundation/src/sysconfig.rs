@@ -587,6 +587,116 @@ pub unsafe extern "C" fn SCDynamicStoreSetNotificationKeys(
     u8::from(!store.is_null())
 }
 
+/// `CFStringRef SCDynamicStoreKeyCreate(CFAllocatorRef allocator, CFStringRef fmt, ...)`
+///
+/// C-variadic, and this runtime cannot forward a variadic tail generically: the
+/// four pointer slots the format may draw from are declared as arguments
+/// (`sig!("SCDynamicStoreKeyCreate", P, P, P, P, P, P)`), and only the slots
+/// `fmt` consumes are read. `%@` names the text of a string object (or the
+/// description of any other), `%s` a NUL-terminated C string, `%%` a literal
+/// percent; any other conversion is left in the key as it was written.
+///
+/// A format that asks for a slot with none left, or whose `%@` is not a live
+/// object, answers NULL and records the invalid argument, as the other key
+/// constructors do.
+///
+/// # Safety
+///
+/// `format` and every slot the format consumes are strings (`CFStringRef` for
+/// `%@`, `const char *` for `%s`), or null.
+pub unsafe extern "C" fn SCDynamicStoreKeyCreate(
+    _allocator: CFTypeRef,
+    format: CFTypeRef,
+    first: CFTypeRef,
+    second: CFTypeRef,
+    third: CFTypeRef,
+    fourth: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: the caller's format.
+    let Some(format) = (unsafe { text_of(format) }) else {
+        return invalid();
+    };
+    let mut slots = [first, second, third, fourth].into_iter();
+    let mut key: Vec<u8> = Vec::with_capacity(format.len());
+    let mut rest: &[u8] = &format;
+    while let Some(percent) = rest.iter().position(|byte| *byte == b'%') {
+        key.extend_from_slice(&rest[..percent]);
+        let after = &rest[percent + 1..];
+        match after.first() {
+            Some(b'%') => {
+                key.push(b'%');
+                rest = &after[1..];
+            }
+            Some(b'@') => {
+                let Some(slot) = slots.next() else {
+                    return invalid();
+                };
+                // SAFETY: the caller promises a live object for `%@`.
+                let Some(text) = (unsafe { argument_text(slot) }) else {
+                    return invalid();
+                };
+                key.extend_from_slice(&text);
+                rest = &after[1..];
+            }
+            Some(b's') => {
+                let Some(slot) = slots.next() else {
+                    return invalid();
+                };
+                if slot.is_null() {
+                    return invalid();
+                }
+                // SAFETY: the caller promises a NUL-terminated C string.
+                let bytes = unsafe { std::ffi::CStr::from_ptr(slot.cast()) }.to_bytes();
+                key.extend_from_slice(bytes);
+                rest = &after[1..];
+            }
+            // A conversion this subset does not know: the characters are the
+            // key, so they stay as they were written.
+            _ => {
+                key.push(b'%');
+                rest = after;
+            }
+        }
+    }
+    key.extend_from_slice(rest);
+    crate::string::from_bytes(&key, false)
+}
+
+/// A `%@` argument's bytes: a string's own text, or another object's
+/// description.
+///
+/// # Safety
+///
+/// `object` is null or an object this runtime allocated.
+unsafe fn argument_text(object: CFTypeRef) -> Option<Vec<u8>> {
+    if let Some(text) = unsafe { text_of(object) } {
+        return Some(text);
+    }
+    // SAFETY: the caller's live object; its description is a string.
+    let description = unsafe { crate::api::CFCopyDescription(object) };
+    if description.is_null() {
+        return None;
+    }
+    // SAFETY: a string this call made.
+    let text = unsafe { text_of(description) };
+    // SAFETY: as above.
+    unsafe { crate::api::CFRelease(description) };
+    text
+}
+
+/// `Boolean SCDynamicStoreSetDispatchQueue(SCDynamicStoreRef store, dispatch_queue_t queue)`
+///
+/// Accepted and never delivered on, for the reason
+/// [`SCDynamicStoreSetNotificationKeys`] gives. A null queue unschedules and
+/// answers TRUE, as Apple's does; FALSE for something that is not a store.
+pub unsafe extern "C" fn SCDynamicStoreSetDispatchQueue(
+    store: CFTypeRef,
+    _queue: *const c_void,
+) -> u8 {
+    // SAFETY: null or an object of this runtime's.
+    u8::from(!store.is_null() && unsafe { crate::base::is_kind_of(store, store_class()) })
+}
+
 /// `CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef, SCDynamicStoreRef, CFIndex)`
 ///
 /// A source that never fires, for the reason [`SCDynamicStoreSetNotificationKeys`]
@@ -808,6 +918,8 @@ exports::exports! {
         "SCDynamicStoreCopyValue" => SCDynamicStoreCopyValue,
         "SCDynamicStoreKeyCreateProxies" => SCDynamicStoreKeyCreateProxies,
         "SCDynamicStoreSetNotificationKeys" => SCDynamicStoreSetNotificationKeys,
+        "SCDynamicStoreKeyCreate" => SCDynamicStoreKeyCreate,
+        "SCDynamicStoreSetDispatchQueue" => SCDynamicStoreSetDispatchQueue,
         "SCDynamicStoreCreateRunLoopSource" => SCDynamicStoreCreateRunLoopSource,
         "SCPreferencesCreate" => SCPreferencesCreate,
         "SCPreferencesGetValue" => SCPreferencesGetValue,
@@ -1030,6 +1142,119 @@ mod tests {
             assert!(!names_this_machine(
                 std::ptr::from_ref(&darwin_sockaddr_in([0, 0, 0, 0])).cast()
             ));
+        }
+    }
+
+    /// `SCDynamicStoreKeyCreate`'s format, as far as the four slots cover it:
+    /// `%@` an object's text, `%s` a C string, `%%` a percent, and slots taken
+    /// in the order the format asks for them.
+    #[test]
+    fn a_dynamic_store_key_renders_its_format() {
+        crate::bootstrap();
+        let text = |s: &str| crate::string::from_bytes(s.as_bytes(), false);
+        let (state, path, domain) = (text("State:"), text("Network/Global/IPv4"), text("Foo"));
+        let c_path = c"Network/Global/IPv4";
+        let spelled = |key: CFTypeRef| {
+            // SAFETY: a string this runtime made.
+            let bytes = unsafe { text_of(key) }.expect("a key");
+            // SAFETY: as above.
+            unsafe { crate::api::CFRelease(key) };
+            String::from_utf8(bytes).expect("UTF-8")
+        };
+        // SAFETY: live strings and a C string, with nulls in unused slots.
+        unsafe {
+            let n = std::ptr::null();
+            let format = text("%@%@");
+            assert_eq!(
+                spelled(SCDynamicStoreKeyCreate(n, format, state, path, n, n)),
+                "State:Network/Global/IPv4"
+            );
+            crate::api::CFRelease(format);
+            let format = text("%@/%s");
+            assert_eq!(
+                spelled(SCDynamicStoreKeyCreate(
+                    n,
+                    format,
+                    state,
+                    c_path.as_ptr().cast(),
+                    n,
+                    n
+                )),
+                "State:/Network/Global/IPv4"
+            );
+            crate::api::CFRelease(format);
+            let format = text("State:%%/%@");
+            assert_eq!(
+                spelled(SCDynamicStoreKeyCreate(n, format, path, n, n, n)),
+                "State:%/Network/Global/IPv4"
+            );
+            crate::api::CFRelease(format);
+            let format = text("100%% %d %@");
+            assert_eq!(
+                spelled(SCDynamicStoreKeyCreate(n, format, domain, n, n, n)),
+                "100% %d Foo"
+            );
+            crate::api::CFRelease(format);
+            crate::api::CFRelease(state);
+            crate::api::CFRelease(path);
+            crate::api::CFRelease(domain);
+        }
+    }
+
+    /// A format that asks for more slots than there are, or whose `%@` is null,
+    /// makes no key and leaves the invalid-argument status.
+    #[test]
+    fn a_key_whose_format_overruns_its_arguments_is_refused() {
+        crate::bootstrap();
+        let text = |s: &str| crate::string::from_bytes(s.as_bytes(), false);
+        let part = text("State:");
+        // SAFETY: live strings and nulls where a slot is missing.
+        unsafe {
+            let n = std::ptr::null();
+            assert!(SCDynamicStoreKeyCreate(n, n, n, n, n, n).is_null());
+            assert_eq!(SCError(), status::INVALID_ARGUMENT);
+            let format = text("%@%@");
+            assert!(SCDynamicStoreKeyCreate(n, format, n, n, n, n).is_null());
+            assert_eq!(SCError(), status::INVALID_ARGUMENT);
+            crate::api::CFRelease(format);
+            let format = text("%@%@%@%@%@");
+            assert!(SCDynamicStoreKeyCreate(n, format, part, part, part, part).is_null());
+            assert_eq!(SCError(), status::INVALID_ARGUMENT);
+            crate::api::CFRelease(format);
+            crate::api::CFRelease(part);
+        }
+    }
+
+    /// A store takes a dispatch queue - null to unschedule included - while
+    /// anything that is not a store is refused.
+    #[test]
+    fn a_store_takes_a_dispatch_queue_and_anything_else_does_not() {
+        crate::bootstrap();
+        let not_a_store = crate::string::from_bytes(b"not a store", false);
+        // SAFETY: a store this call made, a live non-store, and null arguments.
+        unsafe {
+            let store = SCDynamicStoreCreate(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+            assert!(!store.is_null());
+            assert_eq!(SCDynamicStoreSetDispatchQueue(store, std::ptr::null()), 1);
+            assert_eq!(
+                SCDynamicStoreSetDispatchQueue(store, std::ptr::dangling_mut::<c_void>()),
+                1
+            );
+            assert_eq!(
+                SCDynamicStoreSetDispatchQueue(std::ptr::null(), std::ptr::null()),
+                0
+            );
+            assert_eq!(
+                SCDynamicStoreSetDispatchQueue(not_a_store, std::ptr::null()),
+                0
+            );
+            crate::api::CFRelease(not_a_store);
+            crate::api::CFRelease(store);
         }
     }
 }

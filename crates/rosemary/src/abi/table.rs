@@ -386,6 +386,12 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
     );
     add(&["CTLineGetBoundsWithOptions"], vec![rect(), S(P), S(U64)]);
     add(&["CTRunGetStringRange"], vec![range(), S(P)]);
+    add(&["CMTimeMakeWithSeconds"], vec![cm_time(), S(F64), S(I32)]);
+    let cm_time_range = || structure(&[I64, I32, U32, I64, I64, I32, U32, I64]);
+    add(
+        &["CMTimeRangeMake"],
+        vec![cm_time_range(), cm_time(), cm_time()],
+    );
     rows
 }
 
@@ -5275,6 +5281,78 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFHTTPMessageCopyBody", P, P),
     sig!("CFHTTPMessageCopySerializedMessage", P, P),
     sig!("CFHTTPAuthenticationGetTypeID", U64),
+    // Round 10: CoreFoundation + SystemConfiguration
+    sig!("CFDictionaryRemoveAllValues", V, P),
+    sig!("CFStringGetPascalString", BOOL, P, P, I64, U32),
+    sig!(
+        "CFStringCreateArrayWithFindResults",
+        P,
+        P,
+        P,
+        P,
+        I64,
+        I64,
+        U64
+    ),
+    sig!("CFErrorCreate", P, P, P, I64, P),
+    sig!("CFErrorGetDomain", P, P),
+    sig!("CFURLCanBeDecomposed", BOOL, P),
+    sig!("CFWriteStreamGetTypeID", U64),
+    sig!("CFWriteStreamCreateWithFile", P, P, P),
+    sig!("CFWriteStreamOpen", U8, P),
+    sig!("CFWriteStreamClose", V, P),
+    sig!("CFWriteStreamWrite", I64, P, P, I64),
+    sig!("CFWriteStreamGetStatus", I64, P),
+    sig!("CFWriteStreamCanAcceptBytes", U8, P),
+    sig!("CFWriteStreamCopyError", P, P),
+    sig!("SCDynamicStoreKeyCreate", P, P, P, P, P, P, P),
+    // Round 10: libSystem.B.dylib + CommonCrypto
+    sig!("iswascii", I32, I32),
+    sig!("os_signpost_enabled", BOOL, P),
+    sig!(
+        "_os_signpost_emit_with_name_impl",
+        V,
+        P,
+        P,
+        U8,
+        U64,
+        P,
+        P,
+        P,
+        U32
+    ),
+    sig!("os_signpost_id_make_with_pointer", U64, P, P),
+    sig!("DNSServiceSetDispatchQueue", I32, P, P),
+    sig!("renamex_np", I32, P, P, U32),
+    sig!("mach_vm_page_query", I32, U32, U64, P, P),
+    sig!("proc_pidfdinfo", I32, I32, I32, I32, P, I32),
+    cbsig!([4], "bsearch_b", P, P, P, U64, U64, P),
+    vsig!("syscall", I32, I32),
+    sig!("CCHmacInit", V, P, U32, P, U64),
+    sig!("CCHmacUpdate", V, P, P, U64),
+    sig!("CCHmacFinal", V, P, P),
+    sig!("CCHmac", V, U32, P, U64, P, U64, P),
+    // Round 10: CFNetwork / CFHost
+    sig!("CFHostGetTypeID", U64),
+    sig!("CFHostCreateWithName", P, P, P),
+    cbsig!([1], "CFHostSetClient", U8, P, P, P),
+    sig!("CFHostScheduleWithRunLoop", V, P, P, P),
+    sig!("CFHostUnscheduleFromRunLoop", V, P, P, P),
+    sig!("CFHostStartInfoResolution", U8, P, I32, P),
+    sig!("CFHostCancelInfoResolution", V, P, I32),
+    sig!("CFHostGetAddressing", P, P, P),
+    sig!("CFStreamCreatePairWithSocketToCFHost", V, P, P, I32, P, P),
+    // Round 10: IOKit + CoreVideo
+    sig!("IORegistryEntryGetChildEntry", I32, U32, P, P),
+    sig!("IORegistryEntryGetChildIterator", I32, U32, P, P),
+    sig!("IORegistryEntryGetName", I32, U32, P),
+    sig!("IOPSGetProvidingPowerSourceType", P, P),
+    sig!("IOPSGetTimeRemainingEstimate", P),
+    sig!("CVDisplayLinkGetCurrentTime", I32, P, P),
+    sig!("CVGetHostClockFrequency", F64),
+    sig!("CVDisplayLinkSetOutputHandler", I32, P, P),
+    // Round 10: AppKit
+    sig!("NSAccessibilityUnignoredChildren", P, P),
 ];
 
 /// The commonest refusal by far, and the least interesting: a symbol that is a

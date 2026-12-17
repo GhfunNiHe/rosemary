@@ -1,6 +1,22 @@
 use objc::object::Id;
 use objc::sel::Sel;
 
+/// The playback and asset classes AVFoundation exports.
+///
+/// Every one is a real class object so a guest's `_OBJC_CLASS_$_AVPlayer` binds
+/// and its `isKindOfClass:` works. They descend from `NSObject` and carry no
+/// methods here: no playback or export backend exists, so a program that only
+/// names the class at load time is served by the binding alone.
+const MEDIA_CLASSES: &[&std::ffi::CStr] = &[
+    c"AVPlayer",
+    c"AVPlayerItem",
+    c"AVPlayerLayer",
+    c"AVURLAsset",
+    c"AVAsset",
+    c"AVAssetExportSession",
+    c"AVAssetImageGenerator",
+];
+
 /// Install this crate's classes and methods. Idempotent.
 pub fn bootstrap() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -28,6 +44,10 @@ pub fn bootstrap() {
             request_access_for_media_type as *const std::ffi::c_void,
             c"v32@0:8@16@?24",
         );
+        // The playback/asset classes exist as class objects with no methods.
+        for name in MEDIA_CLASSES {
+            corefoundation::base::abstract_class(name, None);
+        }
     });
 }
 
@@ -168,6 +188,7 @@ const NAMED_STRINGS: &[&str] = &[
     "AVPlayerItemFailedToPlayToEndTimeNotification",
     "AVPlayerItemFailedToPlayToEndTimeErrorKey",
     "AVPlayerItemPlaybackStalledNotification",
+    "AVAssetExportPresetPassthrough",
     "AVURLAssetPreferPreciseDurationAndTimingKey",
     // The keys of the audio and video settings dictionaries.
     "AVChannelLayoutKey",
@@ -198,6 +219,8 @@ const STRINGS: &[(&str, &str)] = &[
     ("_AVAudioTimePitchAlgorithmTimeDomain", "TimeDomain"),
     ("_AVAudioTimePitchAlgorithmVarispeed", "Varispeed"),
     ("_AVFileTypeAppleM4V", "com.apple.m4v-video"),
+    ("_AVFileTypeAIFF", "public.aiff-audio"),
+    ("_AVFileTypeWAVE", "com.microsoft.waveform-audio"),
     ("_AVFileTypeMPEG4", "public.mpeg-4"),
     ("_AVFileTypeQuickTimeMovie", "com.apple.quicktime-movie"),
     ("_AVVideoAverageBitRateKey", "AverageBitRate"),
@@ -232,6 +255,18 @@ pub fn data_symbols() -> Vec<(String, u64)> {
             objc::class::ptr(class.metaclass()) as usize as u64,
         ),
     ]);
+    for name in MEDIA_CLASSES {
+        let media = objc::class::lookup(name).expect("media class is registered");
+        let symbol = name.to_str().expect("ASCII class name");
+        out.push((
+            format!("_OBJC_CLASS_$_{symbol}"),
+            objc::class::ptr(media) as usize as u64,
+        ));
+        out.push((
+            format!("_OBJC_METACLASS_$_{symbol}"),
+            objc::class::ptr(media.metaclass()) as usize as u64,
+        ));
+    }
     out
 }
 
@@ -370,6 +405,56 @@ mod tests {
             "_OBJC_METACLASS_$_AVCaptureDevice",
         ] {
             assert!(symbols.iter().any(|(n, a)| n == name && *a != 0), "{name}");
+        }
+    }
+
+    /// Each playback/asset class resolves as a real class object, and both its
+    /// class and metaclass symbols are published with a non-null address.
+    #[test]
+    fn the_media_classes_are_registered_and_exported() {
+        let symbols = data_symbols();
+        for name in MEDIA_CLASSES {
+            let text = name.to_str().expect("ASCII class name");
+            assert!(objc::class::lookup(name).is_some(), "{text} is registered");
+            for prefix in ["_OBJC_CLASS_$_", "_OBJC_METACLASS_$_"] {
+                let symbol = format!("{prefix}{text}");
+                assert!(
+                    symbols.iter().any(|(n, a)| *n == symbol && *a != 0),
+                    "{symbol}"
+                );
+            }
+        }
+    }
+
+    /// The export preset and file types are `CFStringRef` cells: the guest loads
+    /// the symbol's address, then the string out of the cell.
+    #[test]
+    fn export_presets_and_file_types_are_string_cells() {
+        let symbols = data_symbols();
+        for (symbol, expected) in [
+            (
+                "_AVAssetExportPresetPassthrough",
+                "AVAssetExportPresetPassthrough",
+            ),
+            ("_AVFileTypeAIFF", "public.aiff-audio"),
+            ("_AVFileTypeWAVE", "com.microsoft.waveform-audio"),
+        ] {
+            let cell = symbols
+                .iter()
+                .find(|(name, _)| name == symbol)
+                .map(|(_, address)| *address)
+                .unwrap_or_else(|| panic!("{symbol} is exported"));
+            assert_ne!(cell, 0, "{symbol} cell");
+            // SAFETY: `cell` is a `global_cell` word holding the object pointer.
+            let value = unsafe { *(cell as *const Id) };
+            assert!(!value.is_null(), "{symbol} holds an object");
+            assert_eq!(
+                unsafe { corefoundation::string::as_string(value as _) }
+                    .map(|s| s.utf8())
+                    .as_deref(),
+                Some(expected.as_bytes()),
+                "{symbol}"
+            );
         }
     }
 }

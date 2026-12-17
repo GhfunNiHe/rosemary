@@ -33,6 +33,7 @@ const KINDS: &[(&std::ffi::CStr, &std::ffi::CStr)] = &[
     (c"NSPopUpButton", c"NSPopUpButtonCell"),
     (c"NSButton", c"NSButtonCell"),
     (c"NSSearchField", c"NSSearchFieldCell"),
+    (c"NSSecureTextField", c"NSSecureTextFieldCell"),
     (c"NSComboBox", c"NSComboBoxCell"),
     (c"NSTextField", c"NSTextFieldCell"),
     (c"NSSegmentedControl", c"NSSegmentedCell"),
@@ -803,6 +804,9 @@ fn drawn_as(cell: Id) -> Option<Drawn> {
     }
     if is_a(cell, c"NSSearchFieldCell") {
         return Some(Drawn::Search);
+    }
+    if is_a(cell, c"NSSecureTextFieldCell") {
+        return Some(Drawn::Field);
     }
     if is_a(cell, c"NSComboBoxCell") {
         return Some(Drawn::Combo);

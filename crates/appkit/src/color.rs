@@ -373,6 +373,16 @@ unsafe extern "C" fn color_with_name_dynamic_provider(
     objc::arc::autorelease(color)
 }
 
+/// `-copy` and `-copyWithZone:`: a colour is immutable, so its copy is itself
+/// retained, as `+[NSColor copy]` is on a Mac.
+unsafe extern "C" fn copy_color(receiver: Id, _sel: Sel) -> Id {
+    objc::arc::retain(receiver)
+}
+
+unsafe extern "C" fn copy_color_in_zone(receiver: Id, _sel: Sel, _zone: *const c_void) -> Id {
+    objc::arc::retain(receiver)
+}
+
 unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a colour of this crate's.
     let color = unsafe { &mut *(receiver as *mut Color) };
@@ -795,6 +805,8 @@ pub(crate) fn install() {
         "localizedCatalogNameComponent" => name_component, c"@16@0:8";
         "localizedColorNameComponent" => name_component, c"@16@0:8";
         "dealloc" => dealloc, c"v16@0:8";
+        "copy" => copy_color, c"@16@0:8";
+        "copyWithZone:" => copy_color_in_zone, c"@24@0:8^v16";
     });
 }
 

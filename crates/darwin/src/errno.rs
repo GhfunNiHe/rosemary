@@ -341,7 +341,21 @@ exports::exports! {
     functions in crate::library::SYSTEM_KERNEL {
         "__error" => error,
     }
+    data {
+        // A `const int` global a guest reads directly. Darwin numbers its errors
+        // up to `EQFULL` (106) and the string list has an entry for every index
+        // including zero, so the count is 107.
+        #[cfg(not(target_os = "macos"))]
+        "_sys_nerr" => &raw const SYS_NERR as usize as u64,
+    }
 }
+
+/// Darwin's `sys_nerr`: the number of entries in `sys_errlist`.
+///
+/// Off Darwin the host's own `sys_nerr` is a different count over a different
+/// list, so this publishes Darwin's number rather than falling through to it.
+#[cfg(not(target_os = "macos"))]
+static SYS_NERR: libc::c_int = 107;
 
 #[cfg(test)]
 mod tests {
@@ -525,5 +539,25 @@ mod tests {
         let f: unsafe extern "C" fn() -> *mut libc::c_int =
             unsafe { std::mem::transmute(at as usize as *const ()) };
         assert_eq!(unsafe { f() }, guest_location());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn sys_nerr_is_the_darwin_string_count() {
+        use machish::fixups::{LibraryRef, SymbolRef};
+        use machish::resolve::{SymbolKind, SymbolProvider, SyntheticDylib};
+        assert_eq!(SYS_NERR, 107);
+        let mut lib = SyntheticDylib::new("<test>");
+        provide(&mut lib);
+        let resolved = lib
+            .resolve(&SymbolRef {
+                name: "_sys_nerr",
+                library: LibraryRef::Flat,
+                weak_import: false,
+            })
+            .expect("_sys_nerr is published");
+        assert_eq!(resolved.kind, SymbolKind::Data);
+        // SAFETY: the resolved address is `SYS_NERR`, a `const int`.
+        assert_eq!(unsafe { *(resolved.addr as *const libc::c_int) }, 107);
     }
 }

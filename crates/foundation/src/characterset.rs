@@ -88,6 +88,21 @@ unsafe extern "C" fn whitespace_and_newline_character_set(_class: Id, _sel: Sel)
     standard(WHITESPACE_AND_NEWLINE)
 }
 
+/// The standard whitespace-and-newline set, for a scanner's default.
+pub(crate) fn whitespace_and_newline_set() -> Id {
+    standard(WHITESPACE_AND_NEWLINE)
+}
+
+/// A set of the characters of `text`, autoreleased.
+#[cfg(test)]
+pub(crate) fn characters_in_string(text: &str) -> Id {
+    let ranges = text.chars().map(|c| (c as u32, c as u32)).collect();
+    make_custom(Members {
+        ranges,
+        inverted: false,
+    })
+}
+
 /// Whether a byte of a UTF-8 string is a member of `set`.
 ///
 /// FIXME (ACCURACY): the standard whitespace and newline sets hold only their
@@ -291,6 +306,324 @@ unsafe extern "C" fn punctuation_character_set(_class: Id, _sel: Sel) -> Id {
     standard(PUNCTUATION)
 }
 
+fn mutable_class() -> &'static objc::class::Class {
+    let base = objc::class::lookup(c"NSCharacterSet").expect("installed NSCharacterSet");
+    corefoundation::base::register(
+        c"NSMutableCharacterSet",
+        Some(base),
+        size_of::<Body>(),
+        false,
+    )
+}
+
+fn make_mutable(members: Members) -> Id {
+    let class = mutable_class();
+    // SAFETY: `Body` begins with `isa` and is the class's registered size.
+    let object: *mut Body = unsafe { corefoundation::base::allocate(class) };
+    // SAFETY: a newly allocated instance whose payload belongs to us.
+    unsafe { (*object).kind = CUSTOM };
+    custom()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(object as usize, members);
+    objc::arc::autorelease(object as Id)
+}
+
+fn members_of(set: Id) -> Members {
+    match kind_of(set) {
+        Some(CUSTOM) => custom()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(set as usize))
+            .cloned()
+            .unwrap_or_default(),
+        Some(_) => {
+            let mut ranges = Vec::new();
+            let mut start: Option<u32> = None;
+            for code in 0..=0xFFFFu32 {
+                let member = char::from_u32(code)
+                    // SAFETY: `set` is a live NSCharacterSet.
+                    .is_some_and(|c| unsafe { contains_char(set, c) });
+                match (member, start) {
+                    (true, None) => start = Some(code),
+                    (false, Some(from)) => {
+                        ranges.push((from, code - 1));
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(from) = start {
+                ranges.push((from, 0xFFFF));
+            }
+            Members {
+                ranges,
+                inverted: false,
+            }
+        }
+        None => Members::default(),
+    }
+}
+
+fn subtract_range(ranges: &[(u32, u32)], range: (u32, u32)) -> Vec<(u32, u32)> {
+    ranges
+        .iter()
+        .flat_map(|&(low, high)| {
+            let mut parts = Vec::new();
+            if low < range.0 {
+                parts.push((low, high.min(range.0 - 1)));
+            }
+            if high > range.1 {
+                parts.push((low.max(range.1 + 1), high));
+            }
+            parts
+        })
+        .collect()
+}
+
+fn normalize_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (low, high) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if low <= last.1.saturating_add(1) {
+                last.1 = last.1.max(high);
+                continue;
+            }
+        }
+        merged.push((low, high));
+    }
+    merged
+}
+
+fn effective_ranges(members: &Members) -> Vec<(u32, u32)> {
+    let norm = normalize_ranges(members.ranges.clone());
+    if !members.inverted {
+        return norm;
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0u32;
+    for (low, high) in norm {
+        if cursor < low {
+            out.push((cursor, low - 1));
+        }
+        if high == u32::MAX {
+            return out;
+        }
+        cursor = high + 1;
+    }
+    out.push((cursor, u32::MAX));
+    out
+}
+
+fn intersect_ranges(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let low = a[i].0.max(b[j].0);
+        let high = a[i].1.min(b[j].1);
+        if low <= high {
+            out.push((low, high));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+unsafe extern "C" fn mutable_init(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a newly allocated `NSMutableCharacterSet`.
+    unsafe { (*(receiver as *mut Body)).kind = CUSTOM };
+    custom()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(receiver as usize)
+        .or_default();
+    receiver
+}
+
+unsafe extern "C" fn mutable_dealloc(receiver: Id, _sel: Sel) {
+    custom()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(receiver as usize));
+    objc::arc::finalize(receiver);
+}
+
+unsafe extern "C" fn mutable_add_range(receiver: Id, _sel: Sel, range: crate::geometry::NSRange) {
+    if range.length == 0 {
+        return;
+    }
+    // SAFETY: `receiver` is an `NSMutableCharacterSet`.
+    unsafe {
+        CFCharacterSetAddCharactersInRange(receiver, range.location as isize, range.length as isize)
+    };
+}
+
+unsafe extern "C" fn mutable_remove_range(
+    receiver: Id,
+    _sel: Sel,
+    range: crate::geometry::NSRange,
+) {
+    if kind_of(receiver) != Some(CUSTOM) || range.length == 0 {
+        return;
+    }
+    let Some(r) = inclusive(range.location, range.length) else {
+        return;
+    };
+    let mut map = custom().lock().unwrap_or_else(|e| e.into_inner());
+    let members = map.entry(receiver as usize).or_default();
+    if members.inverted {
+        members.ranges.push(r);
+    } else {
+        members.ranges = subtract_range(&members.ranges, r);
+    }
+}
+
+unsafe extern "C" fn mutable_add_string(receiver: Id, _sel: Sel, text: Id) {
+    if kind_of(receiver) != Some(CUSTOM) || text.is_null() {
+        return;
+    }
+    // SAFETY: `text` is an `NSString`.
+    let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(text) }).into_owned();
+    for c in text.chars() {
+        // SAFETY: `receiver` is a mutable custom character set.
+        unsafe { CFCharacterSetAddCharactersInRange(receiver, c as isize, 1) };
+    }
+}
+
+unsafe extern "C" fn mutable_remove_string(receiver: Id, _sel: Sel, text: Id) {
+    if kind_of(receiver) != Some(CUSTOM) || text.is_null() {
+        return;
+    }
+    // SAFETY: `text` is an `NSString`.
+    let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(text) }).into_owned();
+    let mut map = custom().lock().unwrap_or_else(|e| e.into_inner());
+    let members = map.entry(receiver as usize).or_default();
+    for c in text.chars() {
+        let r = (c as u32, c as u32);
+        if members.inverted {
+            members.ranges.push(r);
+        } else {
+            members.ranges = subtract_range(&members.ranges, r);
+        }
+    }
+}
+
+unsafe extern "C" fn mutable_form_union(receiver: Id, _sel: Sel, other: Id) {
+    if kind_of(receiver) != Some(CUSTOM) || other.is_null() {
+        return;
+    }
+    let rhs = members_of(other);
+    let mut map = custom().lock().unwrap_or_else(|e| e.into_inner());
+    let lhs = map.entry(receiver as usize).or_default();
+    let mut combined = effective_ranges(lhs);
+    combined.extend(effective_ranges(&rhs));
+    lhs.ranges = normalize_ranges(combined);
+    lhs.inverted = false;
+}
+
+unsafe extern "C" fn mutable_form_intersection(receiver: Id, _sel: Sel, other: Id) {
+    if kind_of(receiver) != Some(CUSTOM) || other.is_null() {
+        return;
+    }
+    let rhs = members_of(other);
+    let mut map = custom().lock().unwrap_or_else(|e| e.into_inner());
+    let lhs = map.entry(receiver as usize).or_default();
+    let a = effective_ranges(lhs);
+    let b = effective_ranges(&rhs);
+    lhs.ranges = intersect_ranges(&a, &b);
+    lhs.inverted = false;
+}
+
+unsafe extern "C" fn mutable_invert(receiver: Id, _sel: Sel) {
+    if kind_of(receiver) != Some(CUSTOM) {
+        return;
+    }
+    let mut map = custom().lock().unwrap_or_else(|e| e.into_inner());
+    let members = map.entry(receiver as usize).or_default();
+    members.inverted = !members.inverted;
+}
+
+unsafe extern "C" fn mutable_with_string(_class: Id, _sel: Sel, text: Id) -> Id {
+    // SAFETY: a string, or nil.
+    let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(text) }).into_owned();
+    let ranges = text.chars().map(|c| (c as u32, c as u32)).collect();
+    make_mutable(Members {
+        ranges,
+        inverted: false,
+    })
+}
+
+unsafe extern "C" fn mutable_with_range(
+    _class: Id,
+    _sel: Sel,
+    range: crate::geometry::NSRange,
+) -> Id {
+    let ranges = match range.length {
+        0 => Vec::new(),
+        n => inclusive(range.location, n).into_iter().collect(),
+    };
+    make_mutable(Members {
+        ranges,
+        inverted: false,
+    })
+}
+
+fn mutable_from_standard(kind: usize) -> Id {
+    make_mutable(members_of(standard(kind)))
+}
+
+unsafe extern "C" fn mutable_whitespace(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(WHITESPACE)
+}
+
+unsafe extern "C" fn mutable_newline(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(NEWLINE)
+}
+
+unsafe extern "C" fn mutable_whitespace_and_newline(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(WHITESPACE_AND_NEWLINE)
+}
+
+unsafe extern "C" fn mutable_decimal_digit(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(DECIMAL_DIGITS)
+}
+
+unsafe extern "C" fn mutable_letter(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(LETTERS)
+}
+
+unsafe extern "C" fn mutable_alphanumeric(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(ALPHANUMERICS)
+}
+
+unsafe extern "C" fn mutable_punctuation(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(PUNCTUATION)
+}
+
+unsafe extern "C" fn mutable_control(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(CONTROL)
+}
+
+unsafe extern "C" fn mutable_lowercase(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(LOWERCASE)
+}
+
+unsafe extern "C" fn mutable_uppercase(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(UPPERCASE)
+}
+
+unsafe extern "C" fn mutable_symbol(_class: Id, _sel: Sel) -> Id {
+    mutable_from_standard(SYMBOLS)
+}
+
 pub(crate) fn install() {
     let class = corefoundation::base::register(c"NSCharacterSet", None, size_of::<Body>(), false);
     class_methods!(class, {
@@ -315,6 +648,34 @@ pub(crate) fn install() {
     methods!(class, {
         "invertedSet" => inverted_set, c"@16@0:8";
         "characterIsMember:" => character_is_member, c"c20@0:8S16";
+    });
+
+    let mutable = mutable_class();
+    class_methods!(mutable, {
+        "characterSetWithCharactersInString:" => mutable_with_string, c"@24@0:8@16";
+        "characterSetWithRange:" => mutable_with_range, c"@32@0:8{_NSRange=QQ}16";
+        "whitespaceCharacterSet" => mutable_whitespace, c"@16@0:8";
+        "newlineCharacterSet" => mutable_newline, c"@16@0:8";
+        "whitespaceAndNewlineCharacterSet" => mutable_whitespace_and_newline, c"@16@0:8";
+        "decimalDigitCharacterSet" => mutable_decimal_digit, c"@16@0:8";
+        "letterCharacterSet" => mutable_letter, c"@16@0:8";
+        "alphanumericCharacterSet" => mutable_alphanumeric, c"@16@0:8";
+        "punctuationCharacterSet" => mutable_punctuation, c"@16@0:8";
+        "controlCharacterSet" => mutable_control, c"@16@0:8";
+        "lowercaseLetterCharacterSet" => mutable_lowercase, c"@16@0:8";
+        "uppercaseLetterCharacterSet" => mutable_uppercase, c"@16@0:8";
+        "symbolCharacterSet" => mutable_symbol, c"@16@0:8";
+    });
+    methods!(mutable, {
+        "init" => mutable_init, c"@16@0:8";
+        "dealloc" => mutable_dealloc, c"v16@0:8";
+        "addCharactersInRange:" => mutable_add_range, c"v32@0:8{_NSRange=QQ}16";
+        "removeCharactersInRange:" => mutable_remove_range, c"v32@0:8{_NSRange=QQ}16";
+        "addCharactersInString:" => mutable_add_string, c"v24@0:8@16";
+        "removeCharactersInString:" => mutable_remove_string, c"v24@0:8@16";
+        "formUnionWithCharacterSet:" => mutable_form_union, c"v24@0:8@16";
+        "formIntersectionWithCharacterSet:" => mutable_form_intersection, c"v24@0:8@16";
+        "invert" => mutable_invert, c"v16@0:8";
     });
 }
 
@@ -507,6 +868,144 @@ mod tests {
             assert!(!contains(newline, b' '));
             assert!(contains(whitespace, b' ') && contains(whitespace, b'\t'));
             assert!(!contains(whitespace, b'\n'));
+        }
+    }
+
+    fn mutable() -> Id {
+        crate::bootstrap();
+        let object = objc::object::create_instance(mutable_class(), 0);
+        // SAFETY: a newly allocated `NSMutableCharacterSet`.
+        unsafe { mutable_init(object, objc::sel::get("init")) }
+    }
+
+    #[test]
+    fn a_mutable_set_adds_and_removes_characters() {
+        let set = mutable();
+        // SAFETY: a mutable set and strings/indices this test owns.
+        unsafe {
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'a' as u16),
+                0
+            );
+            mutable_add_string(
+                set,
+                objc::sel::get("addCharactersInString:"),
+                crate::string::from_str("abc"),
+            );
+            for c in ['a', 'b', 'c'] {
+                assert_eq!(
+                    character_is_member(set, objc::sel::get("characterIsMember:"), c as u16),
+                    1
+                );
+            }
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'd' as u16),
+                0
+            );
+            mutable_add_range(
+                set,
+                objc::sel::get("addCharactersInRange:"),
+                crate::geometry::NSRange {
+                    location: 'x' as usize,
+                    length: 2,
+                },
+            );
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'y' as u16),
+                1
+            );
+            mutable_remove_string(
+                set,
+                objc::sel::get("removeCharactersInString:"),
+                crate::string::from_str("b"),
+            );
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'b' as u16),
+                0
+            );
+            mutable_remove_range(
+                set,
+                objc::sel::get("removeCharactersInRange:"),
+                crate::geometry::NSRange {
+                    location: 'a' as usize,
+                    length: 1,
+                },
+            );
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'a' as u16),
+                0
+            );
+            mutable_invert(set, objc::sel::get("invert"));
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'a' as u16),
+                1
+            );
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'c' as u16),
+                0
+            );
+            objc::arc::release(set);
+        }
+    }
+
+    #[test]
+    fn a_mutable_set_forms_unions_and_intersections() {
+        let set = mutable();
+        // SAFETY: mutable sets this test owns.
+        unsafe {
+            mutable_add_string(
+                set,
+                objc::sel::get("addCharactersInString:"),
+                crate::string::from_str("abc"),
+            );
+            let other = characters_in_string("bcd");
+            mutable_form_union(set, objc::sel::get("formUnionWithCharacterSet:"), other);
+            for c in ['a', 'b', 'c', 'd'] {
+                assert_eq!(
+                    character_is_member(set, objc::sel::get("characterIsMember:"), c as u16),
+                    1
+                );
+            }
+            mutable_form_intersection(
+                set,
+                objc::sel::get("formIntersectionWithCharacterSet:"),
+                characters_in_string("cd"),
+            );
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'a' as u16),
+                0
+            );
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'd' as u16),
+                1
+            );
+            objc::arc::release(set);
+        }
+    }
+
+    #[test]
+    fn a_mutable_constructor_makes_an_independent_copy() {
+        crate::bootstrap();
+        // SAFETY: a class constructor and strings this test owns.
+        unsafe {
+            let set = mutable_with_string(
+                objc::class::ptr(mutable_class()) as Id,
+                objc::sel::get("characterSetWithCharactersInString:"),
+                crate::string::from_str("xy"),
+            );
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'x' as u16),
+                1
+            );
+            mutable_add_string(
+                set,
+                objc::sel::get("addCharactersInString:"),
+                crate::string::from_str("z"),
+            );
+            assert_eq!(
+                character_is_member(set, objc::sel::get("characterIsMember:"), 'z' as u16),
+                1
+            );
         }
     }
 }

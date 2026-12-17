@@ -15,7 +15,11 @@ mod interpose;
 pub mod numbers;
 pub mod scope;
 
-use std::{ffi::c_int, io, sync::LazyLock};
+use std::{
+    ffi::{VaList, c_int, c_long},
+    io,
+    sync::LazyLock,
+};
 
 pub use scope::{ScopedGuestSyscallContext, ScopedHostSyscallContext};
 
@@ -56,6 +60,47 @@ pub unsafe fn clock_gettime(clock: libc::clockid_t, ts: *mut libc::timespec) -> 
     unsafe { libc::clock_gettime(clock, ts) }
 }
 
+/// `int syscall(int number, ...)`.
+///
+/// Darwin's syscall numbers and this host's are different tables, so a call
+/// cannot be forwarded by number: an arbitrary `number` here names an unrelated
+/// entry on the host, and a wrong one is worse than none. The slot is published
+/// so that an unbound import is not left zero, but every call is refused with
+/// `ENOSYS`. A guest reaches the kernel through the imported libc functions
+/// above, and the raw instruction is interposed by this module where
+/// `ROSEMARY_SYSCALL_INTERPOSE` enables it.
+///
+/// # Safety
+///
+/// The caller's variadic arguments match whatever `number` names, and none is
+/// read here.
+#[cfg(not(target_os = "macos"))]
+unsafe extern "C" fn syscall_v(number: c_int, _arguments: VaList) -> c_long {
+    refuse(number)
+}
+
+/// What [`syscall_v`] answers: this host's number space is not Darwin's.
+#[cfg(not(target_os = "macos"))]
+fn refuse(_number: c_int) -> c_long {
+    crate::errno::set(libc::ENOSYS);
+    -1
+}
+
+#[cfg(not(target_os = "macos"))]
+crate::variadic! {
+    fn syscall(number: c_int) => syscall_v;
+}
+
+#[cfg(target_os = "macos")]
+exports::exports! {}
+
+#[cfg(not(target_os = "macos"))]
+exports::exports! {
+    functions in crate::library::SYSTEM_KERNEL {
+        "syscall" => syscall,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,5 +118,18 @@ mod tests {
             split_syscall_number(0xdead_0000_0000 | mach_msg),
             (SYSCALL_CLASS_MACH, mach::mach_msg_trap)
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn syscall_is_published_and_refuses_an_untranslatable_number() {
+        assert!(symbol("syscall").is_some(), "syscall must bind");
+        assert_eq!(
+            crate::library_of("syscall"),
+            Some(crate::library::SYSTEM_KERNEL),
+            "it is libsystem_kernel's"
+        );
+        assert_eq!(refuse(20), -1);
+        assert_eq!(crate::errno::get(), libc::ENOSYS);
     }
 }

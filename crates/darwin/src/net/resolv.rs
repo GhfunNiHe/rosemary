@@ -27,6 +27,20 @@ unsafe extern "C" fn dns_service_process_result(_reference: *mut c_void) -> i32 
 /// `void DNSServiceRefDeallocate(DNSServiceRef sdRef)`.
 unsafe extern "C" fn dns_service_ref_deallocate(_reference: *mut c_void) {}
 
+/// `DNSServiceErrorType DNSServiceSetDispatchQueue(DNSServiceRef sdRef,
+/// dispatch_queue_t queue)`.
+///
+/// A discovery reference is never live here - [`dns_service_query_record`]
+/// refuses to make one - so there is no queue to attach. Refused the same way
+/// the other DNSService calls are, so the caller takes its unsupported path
+/// rather than waiting on a callback that will never come.
+unsafe extern "C" fn dns_service_set_dispatch_queue(
+    _reference: *mut c_void,
+    _queue: *mut c_void,
+) -> i32 {
+    ERR_UNSUPPORTED
+}
+
 /// The callback type is opaque here; this stub never invokes it.
 unsafe extern "C" fn dns_service_query_record(
     reference: *mut *mut c_void,
@@ -129,6 +143,7 @@ exports::exports! {
         "DNSServiceProcessResult" => dns_service_process_result,
         "DNSServiceQueryRecord" => dns_service_query_record,
         "DNSServiceRefDeallocate" => dns_service_ref_deallocate,
+        "DNSServiceSetDispatchQueue" => dns_service_set_dispatch_queue,
         "DNSServiceRefSockFD" => dns_service_ref_sock_fd,
         "dns_configuration_copy" => dns_configuration_copy,
         "dns_configuration_free" => dns_configuration_free,
@@ -158,5 +173,13 @@ mod tests {
             assert!(symbol(name).is_some(), "{name} has no implementation");
             assert_eq!(crate::library_of(name), Some(library::RESOLV));
         }
+    }
+
+    #[test]
+    fn set_dispatch_queue_is_refused_as_unsupported() {
+        // SAFETY: two null handles, neither read.
+        let rc =
+            unsafe { dns_service_set_dispatch_queue(std::ptr::null_mut(), std::ptr::null_mut()) };
+        assert_eq!(rc, ERR_UNSUPPORTED);
     }
 }

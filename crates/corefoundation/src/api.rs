@@ -745,6 +745,49 @@ pub unsafe extern "C" fn CFStringGetCStringPtr(s: CFTypeRef, encoding: u32) -> *
     unsafe { string::as_string(s) }.map_or(std::ptr::null(), |s| s.c_string(encoding))
 }
 
+/// `Boolean CFStringGetPascalString(CFStringRef, StringPtr buffer, CFIndex
+/// bufferSize, CFStringEncoding encoding)`.
+///
+/// A Pascal string: one byte of character count, then the characters. That
+/// count is why the limit is 255 characters rather than the buffer's size, and
+/// why a longer string answers `false` however much room the caller offered.
+///
+/// Nothing is written unless the whole string fits, as
+/// [`CFStringGetCString`] promises: a caller that ignores the answer prints an
+/// empty string rather than a truncated one.
+pub unsafe extern "C" fn CFStringGetPascalString(
+    s: CFTypeRef,
+    buffer: *mut c_char,
+    buffer_size: CFIndex,
+    encoding: u32,
+) -> Boolean {
+    if buffer.is_null() || buffer_size < 1 {
+        return 0;
+    }
+    // The wide and table encodings are `CFStringGetCString`'s to convert, and
+    // its buffer is sized for the largest Pascal string plus the NUL it writes
+    // past the characters - which this call does not keep.
+    let mut scratch = [0u8; 256];
+    // SAFETY: a buffer of 256 bytes, and the caller's string.
+    if unsafe { CFStringGetCString(s, scratch.as_mut_ptr().cast(), 256, encoding) } == 0 {
+        return 0;
+    }
+    let length = scratch
+        .iter()
+        .position(|byte| *byte == 0)
+        .expect("a C string the call just terminated");
+    if length > 255 || length + 1 > buffer_size as usize {
+        return 0;
+    }
+    // SAFETY: the caller says `buffer` covers `buffer_size` bytes, and the
+    // length byte plus the characters fit inside that, as just checked.
+    unsafe {
+        *buffer = length as c_char;
+        std::ptr::copy_nonoverlapping(scratch.as_ptr(), buffer.add(1).cast(), length);
+    }
+    1
+}
+
 /// `CFStringGetBytes`: the general form, which reports how much it moved.
 /// `CFStringGetBytes`: the range's characters in an encoding, and how many of
 /// them fit.
@@ -1703,6 +1746,101 @@ pub unsafe extern "C" fn CFStringCreateArrayBySeparatingStrings(
     array
 }
 
+/// `CFArrayRef CFStringCreateArrayWithFindResults(CFAllocatorRef, CFStringRef,
+/// CFStringRef stringToFind, CFRange rangeToSearch, CFStringCompareFlags)`
+///
+/// Every non-overlapping match inside `rangeToSearch`, each as the `CFData`
+/// Apple documents - the `CFRange` it was found at, in the platform's byte
+/// order - rather than as a bare range a caller would have to know the size of.
+///
+/// A backwards or anchored search answers at most one range: the caller asked
+/// for one match, and continuing would search backwards through what it already
+/// found. An empty `stringToFind` answers an empty array rather than a match at
+/// every position, which is what the loop would otherwise produce.
+///
+/// `CFRange` arrives as its two fields here, as in [`CFStringFindWithOptions`].
+pub unsafe extern "C" fn CFStringCreateArrayWithFindResults(
+    _allocator: CFAllocatorRef,
+    text: CFTypeRef,
+    needle: CFTypeRef,
+    range_location: CFIndex,
+    range_length: CFIndex,
+    options: u64,
+) -> CFTypeRef {
+    let (Ok(start), Ok(length)) = (
+        usize::try_from(range_location),
+        usize::try_from(range_length),
+    ) else {
+        return std::ptr::null();
+    };
+    // SAFETY: live strings or null.
+    let (Some(searched), Some(found_text)) = (unsafe { string::as_string(text) }, unsafe {
+        string::as_string(needle)
+    }) else {
+        return std::ptr::null();
+    };
+    let Some(end) = start
+        .checked_add(length)
+        .filter(|end| *end <= searched.utf16().len())
+    else {
+        return std::ptr::null();
+    };
+    let policy = Policy::from_type_callbacks();
+    let mut found = Vec::new();
+    const SEARCHES_BACKWARDS: u64 = 4;
+    const ANCHORED: u64 = 8;
+    let once = options & (SEARCHES_BACKWARDS | ANCHORED) != 0;
+    let mut at = start;
+    while !found_text.utf16().is_empty() && at <= end {
+        let mut range = CFRange {
+            location: NOT_FOUND,
+            length: 0,
+        };
+        // SAFETY: both are live strings, and `range` is writable storage for the
+        // one result this call reports.
+        let hit = unsafe {
+            CFStringFindWithOptions(
+                text,
+                needle,
+                at as CFIndex,
+                (end - at) as CFIndex,
+                options,
+                &raw mut range,
+            )
+        };
+        if hit == 0 {
+            break;
+        }
+        found.push(range);
+        let Some(next) = usize::try_from(range.location)
+            .ok()
+            .and_then(|location| location.checked_add(usize::try_from(range.length).unwrap_or(0)))
+            .filter(|next| *next <= end && *next > at)
+        else {
+            break;
+        };
+        if once {
+            break;
+        }
+        at = next;
+    }
+    let pieces: Vec<CFTypeRef> = found
+        .iter()
+        .map(|range| {
+            let mut bytes = [0u8; 2 * size_of::<CFIndex>()];
+            bytes[..size_of::<CFIndex>()].copy_from_slice(&range.location.to_ne_bytes());
+            bytes[size_of::<CFIndex>()..].copy_from_slice(&range.length.to_ne_bytes());
+            collections::new_data(bytes.to_vec())
+        })
+        .collect();
+    let array = collections::new_array(&pieces, policy, false);
+    for piece in pieces {
+        // SAFETY: each piece was made above and is now held by the array.
+        unsafe { CFRelease(piece) };
+    }
+    array
+}
+
 /// `CFRange` is flattened to its two `CFIndex` fields by both 64-bit ABIs.
 pub unsafe extern "C" fn CFStringCompareWithOptions(
     a: CFTypeRef,
@@ -1881,7 +2019,10 @@ pub unsafe extern "C" fn CFArraySortValues(
 ///
 /// `CFRange` is passed as its two `CFIndex` fields, as in
 /// [`CFArraySortValues`]. Returns the absolute index of `value` in the array,
-/// or `kCFNotFound` (-1). The comparator is called with
+/// or, when it is absent, the index at which it would be inserted -
+/// `range.location + pos`, never `kCFNotFound`: a caller that finds a gap
+/// inserts there. `-1` only for a null comparator, a null array or a range the
+/// array does not cover. The comparator is called with
 /// `(element, value, context)`.
 pub unsafe extern "C" fn CFArrayBSearchValues(
     array: CFTypeRef,
@@ -1892,7 +2033,7 @@ pub unsafe extern "C" fn CFArrayBSearchValues(
     context: *mut c_void,
 ) -> CFIndex {
     let Some(comparator) = comparator else {
-        return -1;
+        return NOT_FOUND;
     };
     let (Ok(start), Some(end)) = (
         usize::try_from(range_location),
@@ -1900,12 +2041,12 @@ pub unsafe extern "C" fn CFArrayBSearchValues(
             .checked_add(range_length)
             .and_then(|end| usize::try_from(end).ok()),
     ) else {
-        return -1;
+        return NOT_FOUND;
     };
     let Some(values) = (unsafe { collections::array_view(array) })
         .and_then(|a| a.values.get(start..end).map(ToOwned::to_owned))
     else {
-        return -1;
+        return NOT_FOUND;
     };
     let (mut low, mut high) = (0usize, values.len());
     while low < high {
@@ -1917,7 +2058,8 @@ pub unsafe extern "C" fn CFArrayBSearchValues(
             std::cmp::Ordering::Equal => return start as CFIndex + mid as CFIndex,
         }
     }
-    -1
+    // The gap `value` belongs in, as Apple's answers rather than not-found.
+    start as CFIndex + low as CFIndex
 }
 
 /// The function called by [`CFArrayApplyFunction`] for each value in its range.
@@ -2241,6 +2383,25 @@ pub unsafe extern "C" fn CFDictionaryReplaceValue(
 pub unsafe extern "C" fn CFDictionaryRemoveValue(dictionary: CFTypeRef, key: CFTypeRef) {
     if let Some(d) = unsafe { collections::dictionary(dictionary) }.filter(|d| d.mutable) {
         d.discard(key);
+    }
+}
+
+/// `void CFDictionaryRemoveAllValues(CFMutableDictionaryRef)`
+///
+/// Every pair is out of the dictionary before any is released, as in
+/// [`CFDictionaryRemoveValue`]: a release callback may run guest code that looks
+/// the dictionary up, and it must not find what it is releasing.
+pub unsafe extern "C" fn CFDictionaryRemoveAllValues(dictionary: CFTypeRef) {
+    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
+        return;
+    };
+    if !d.mutable {
+        return;
+    }
+    let entries = d.take_all();
+    for (key, value) in entries {
+        d.keys.release(key);
+        d.values.release(value);
     }
 }
 
@@ -3289,6 +3450,17 @@ pub unsafe extern "C" fn CFURLCopyPathExtension(url: CFTypeRef) -> CFTypeRef {
 
 pub unsafe extern "C" fn CFURLCopyScheme(url: CFTypeRef) -> CFTypeRef {
     copied_url_piece(url, crate::url::Contents::scheme)
+}
+
+/// `Boolean CFURLCanBeDecomposed(CFURLRef)`
+///
+/// Whether the URL has the parts the `CFURLCopy...` accessors read. Every URL
+/// here is held as its absolute text, so the answer is yes - apart from a file
+/// reference URL, which names a file by identity and has no scheme, path or
+/// host to report, as on macOS.
+pub unsafe extern "C" fn CFURLCanBeDecomposed(url: CFTypeRef) -> Boolean {
+    // SAFETY: a URL or null.
+    unsafe { crate::url::as_url(url) }.is_some_and(|url| url.reference_target.is_none()) as Boolean
 }
 
 pub unsafe extern "C" fn CFURLCopyHostName(url: CFTypeRef) -> CFTypeRef {
@@ -4382,6 +4554,26 @@ pub unsafe extern "C" fn CFArrayCreateCopy(
     collections::new_array(&values, a.policy, false)
 }
 
+/// `CFMutableArrayRef CFArrayCreateMutableCopy(CFAllocatorRef, CFIndex capacity,
+/// CFArrayRef)`, whose capacity is a hint the same way
+/// [`CFArrayCreateMutable`]'s is.
+///
+/// Copied under the source's own callbacks, for the reason
+/// [`CFArrayCreateCopy`] gives: the values are retained the way the original
+/// promised, and the result is mutable.
+pub unsafe extern "C" fn CFArrayCreateMutableCopy(
+    _allocator: CFAllocatorRef,
+    _capacity: CFIndex,
+    array: CFTypeRef,
+) -> CFTypeRef {
+    let Some(a) = (unsafe { collections::array_view(array) }) else {
+        return std::ptr::null();
+    };
+    // A snapshot: a custom retain callback may re-enter the source array.
+    let values = a.values.to_vec();
+    collections::new_array(&values, a.policy, true)
+}
+
 pub unsafe extern "C" fn CFArrayInsertValueAtIndex(
     array: CFTypeRef,
     index: CFIndex,
@@ -5301,6 +5493,411 @@ mod bag_tests {
             assert_eq!(CFBagGetCountOfValue(bag, other), 1);
             assert_eq!(CFBagGetCount(bag), 3);
             CFRelease(bag);
+        }
+    }
+}
+
+#[cfg(test)]
+mod round10_tests {
+    use super::*;
+
+    fn text(s: &str) -> CFTypeRef {
+        crate::string::from_bytes(s.as_bytes(), false)
+    }
+
+    /// The copy is mutable while the source it came from is not, and a custom
+    /// callback policy is carried over as on macOS.
+    #[test]
+    fn a_mutable_array_copy_is_mutable_and_leaves_its_source_alone() {
+        crate::bootstrap();
+        let (a, b, c) = (text("a"), text("b"), text("c"));
+        let source = collections::new_array(&[a, b], Policy::from_type_callbacks(), false);
+        // SAFETY: a live array this test made.
+        let copy = unsafe { CFArrayCreateMutableCopy(std::ptr::null(), 0, source) };
+        assert!(!copy.is_null());
+        assert_ne!(copy, source);
+        // SAFETY: live arrays this test made.
+        unsafe {
+            assert_eq!(CFArrayGetCount(copy), 2);
+            assert_eq!(CFArrayGetValueAtIndex(copy, 0), a);
+            assert_eq!(CFArrayGetValueAtIndex(copy, 1), b);
+            CFArrayAppendValue(source, c);
+            assert_eq!(CFArrayGetCount(source), 2, "the immutable source stays put");
+            CFArrayAppendValue(copy, c);
+            assert_eq!(CFArrayGetCount(copy), 3);
+            assert_eq!(CFArrayGetValueAtIndex(copy, 2), c);
+            assert!(CFArrayCreateMutableCopy(std::ptr::null(), 0, std::ptr::null()).is_null());
+            assert!(CFArrayCreateMutableCopy(std::ptr::null(), 0, c).is_null());
+            CFRelease(copy);
+            CFRelease(source);
+            CFRelease(a);
+            CFRelease(b);
+            CFRelease(c);
+        }
+    }
+
+    /// Clearing a mutable dictionary releases every pair - so the values die
+    /// with it - and leaves the dictionary empty and usable; an immutable one is
+    /// left alone.
+    #[test]
+    fn removing_all_dictionary_values_empties_only_the_mutable_dictionary() {
+        crate::bootstrap();
+        let (k1, v1, k2, v2) = (text("one"), text("1"), text("two"), text("2"));
+        // SAFETY: live strings this test made.
+        unsafe {
+            let dictionary =
+                CFDictionaryCreateMutable(std::ptr::null(), 0, std::ptr::null(), std::ptr::null());
+            CFDictionarySetValue(dictionary, k1, v1);
+            CFDictionarySetValue(dictionary, k2, v2);
+            assert_eq!(CFDictionaryGetCount(dictionary), 2);
+            // The dictionary retained both, so the test's own references can go
+            // before the clear: a clear that leaked them would still count here.
+            CFRelease(k1);
+            CFRelease(v1);
+            CFRelease(k2);
+            CFRelease(v2);
+            CFDictionaryRemoveAllValues(dictionary);
+            assert_eq!(CFDictionaryGetCount(dictionary), 0);
+            assert!(CFDictionaryGetValue(dictionary, k1).is_null());
+            // Still usable after the clear.
+            let again = text("again");
+            CFDictionarySetValue(dictionary, again, again);
+            assert_eq!(CFDictionaryGetCount(dictionary), 1);
+            CFDictionaryRemoveAllValues(dictionary);
+            assert_eq!(CFDictionaryGetCount(dictionary), 0);
+            CFRelease(again);
+            CFRelease(dictionary);
+
+            // An immutable dictionary does not clear.
+            let key = text("k");
+            let value = text("v");
+            let fixed = CFDictionaryCreate(
+                std::ptr::null(),
+                &raw const key,
+                &raw const value,
+                1,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            assert_eq!(CFDictionaryGetCount(fixed), 1);
+            CFDictionaryRemoveAllValues(fixed);
+            assert_eq!(CFDictionaryGetCount(fixed), 1);
+            CFDictionaryRemoveAllValues(std::ptr::null());
+            CFDictionaryRemoveAllValues(key);
+            CFRelease(fixed);
+            CFRelease(key);
+            CFRelease(value);
+        }
+    }
+
+    #[test]
+    fn a_pascal_string_carries_its_length_then_its_bytes() {
+        crate::bootstrap();
+        let hello = text("hello");
+        let empty = text("");
+        let mut buffer = [0xAAu8; 260];
+        // SAFETY: a buffer described by its own length, and live strings.
+        unsafe {
+            assert_eq!(
+                CFStringGetPascalString(
+                    hello,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as CFIndex,
+                    string::encoding::UTF8,
+                ),
+                1
+            );
+            assert_eq!(buffer[0], 5);
+            assert_eq!(&buffer[1..6], b"hello");
+            assert_eq!(
+                CFStringGetPascalString(
+                    empty,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as CFIndex,
+                    string::encoding::UTF8,
+                ),
+                1
+            );
+            assert_eq!(buffer[0], 0);
+
+            // An ASCII string under the system's ASCII encoding is the same.
+            buffer.fill(0xAA);
+            assert_eq!(
+                CFStringGetPascalString(
+                    hello,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as CFIndex,
+                    string::encoding::ASCII,
+                ),
+                1
+            );
+            assert_eq!(buffer[0], 5);
+            assert_eq!(&buffer[1..6], b"hello");
+
+            // One byte short is refused and writes nothing.
+            buffer.fill(0xAA);
+            assert_eq!(
+                CFStringGetPascalString(
+                    hello,
+                    buffer.as_mut_ptr().cast(),
+                    5,
+                    string::encoding::UTF8,
+                ),
+                0
+            );
+            assert!(buffer.iter().all(|byte| *byte == 0xAA));
+
+            // 255 characters fit, 256 do not: the count is one byte.
+            let long = text(&"x".repeat(255));
+            assert_eq!(
+                CFStringGetPascalString(
+                    long,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as CFIndex,
+                    string::encoding::UTF8,
+                ),
+                1
+            );
+            assert_eq!(buffer[0], 255);
+            CFRelease(long);
+            let too_long = text(&"x".repeat(256));
+            assert_eq!(
+                CFStringGetPascalString(
+                    too_long,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as CFIndex,
+                    string::encoding::UTF8,
+                ),
+                0
+            );
+            CFRelease(too_long);
+
+            assert_eq!(
+                CFStringGetPascalString(hello, std::ptr::null_mut(), 16, string::encoding::UTF8),
+                0
+            );
+            assert_eq!(
+                CFStringGetPascalString(
+                    hello,
+                    buffer.as_mut_ptr().cast(),
+                    0,
+                    string::encoding::UTF8
+                ),
+                0
+            );
+            assert_eq!(
+                CFStringGetPascalString(
+                    std::ptr::null(),
+                    buffer.as_mut_ptr().cast(),
+                    16,
+                    string::encoding::UTF8
+                ),
+                0
+            );
+            CFRelease(hello);
+            CFRelease(empty);
+        }
+    }
+
+    fn range_of(data: CFTypeRef) -> (CFIndex, CFIndex) {
+        // SAFETY: a CFData this runtime holds.
+        unsafe {
+            assert_eq!(CFDataGetLength(data), 2 * size_of::<CFIndex>() as CFIndex);
+            let bytes =
+                std::slice::from_raw_parts(CFDataGetBytePtr(data), 2 * size_of::<CFIndex>());
+            (
+                CFIndex::from_ne_bytes(bytes[..size_of::<CFIndex>()].try_into().unwrap()),
+                CFIndex::from_ne_bytes(bytes[size_of::<CFIndex>()..].try_into().unwrap()),
+            )
+        }
+    }
+
+    #[test]
+    fn find_results_are_cfranges_in_cfdata() {
+        crate::bootstrap();
+        let haystack = text("a,b,c");
+        let comma = text(",");
+        // SAFETY: live strings this test made.
+        unsafe {
+            let found =
+                CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, comma, 0, 5, 0);
+            assert!(!found.is_null());
+            assert_eq!(CFArrayGetCount(found), 2);
+            assert_eq!(range_of(CFArrayGetValueAtIndex(found, 0)), (1, 1));
+            assert_eq!(range_of(CFArrayGetValueAtIndex(found, 1)), (3, 1));
+            CFRelease(found);
+
+            // No occurrence, and an empty needle, make an empty array rather
+            // than a missing one.
+            let z = text("z");
+            let empty_array =
+                CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, z, 0, 5, 0);
+            assert!(!empty_array.is_null());
+            assert_eq!(CFArrayGetCount(empty_array), 0);
+            CFRelease(empty_array);
+            let nothing = text("");
+            let empty_needle =
+                CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, nothing, 0, 5, 0);
+            assert!(!empty_needle.is_null());
+            assert_eq!(CFArrayGetCount(empty_needle), 0);
+            CFRelease(empty_needle);
+            CFRelease(z);
+            CFRelease(nothing);
+
+            // Case-insensitive finds both case variants.
+            let cases = text("AbAB");
+            let ab = text("ab");
+            let insensitive =
+                CFStringCreateArrayWithFindResults(std::ptr::null(), cases, ab, 0, 4, 1);
+            assert_eq!(CFArrayGetCount(insensitive), 2);
+            assert_eq!(range_of(CFArrayGetValueAtIndex(insensitive, 0)), (0, 2));
+            assert_eq!(range_of(CFArrayGetValueAtIndex(insensitive, 1)), (2, 2));
+            CFRelease(insensitive);
+
+            // Only inside the searched range.
+            let bounded = text("xxYYxx");
+            let xx = text("xx");
+            let inside = CFStringCreateArrayWithFindResults(std::ptr::null(), bounded, xx, 2, 4, 0);
+            assert_eq!(CFArrayGetCount(inside), 1);
+            assert_eq!(range_of(CFArrayGetValueAtIndex(inside, 0)), (4, 2));
+            CFRelease(inside);
+
+            // A backwards search answers the last match once.
+            let backwards =
+                CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, comma, 0, 5, 4);
+            assert_eq!(CFArrayGetCount(backwards), 1);
+            assert_eq!(range_of(CFArrayGetValueAtIndex(backwards, 0)), (3, 1));
+            CFRelease(backwards);
+
+            // A range past the end, or a non-string, makes no array.
+            assert!(
+                CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, comma, 0, 6, 0)
+                    .is_null()
+            );
+            assert!(
+                CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, comma, 5, 1, 0)
+                    .is_null()
+            );
+            assert!(
+                CFStringCreateArrayWithFindResults(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    comma,
+                    0,
+                    1,
+                    0
+                )
+                .is_null()
+            );
+            CFRelease(cases);
+            CFRelease(ab);
+            CFRelease(bounded);
+            CFRelease(xx);
+            CFRelease(haystack);
+            CFRelease(comma);
+        }
+    }
+
+    #[test]
+    fn only_urls_with_parts_can_be_decomposed() {
+        crate::bootstrap();
+        let https = crate::url::new("https://example.com/a/b?c=d");
+        let file = crate::url::new_file_url("/tmp/report.docx", false);
+        let reference = crate::url::new_file_reference("123.456", "file:///tmp/report.docx");
+        let base = crate::url::new("https://example.com/base/page");
+        let relative_text = text("child.md");
+        // SAFETY: live objects this test made.
+        unsafe {
+            assert_eq!(CFURLCanBeDecomposed(https), 1);
+            assert_eq!(CFURLCanBeDecomposed(file), 1);
+            assert_eq!(CFURLCanBeDecomposed(reference), 0);
+            let relative = CFURLCreateWithString(std::ptr::null(), relative_text, base);
+            assert!(!relative.is_null());
+            assert_eq!(CFURLCanBeDecomposed(relative), 1);
+            assert_eq!(CFURLCanBeDecomposed(std::ptr::null()), 0);
+            assert_eq!(CFURLCanBeDecomposed(relative_text), 0);
+            CFRelease(relative);
+            CFRelease(relative_text);
+            CFRelease(base);
+            CFRelease(reference);
+            CFRelease(file);
+            CFRelease(https);
+        }
+    }
+
+    /// `CFArrayBSearchValues` with a comparator over integer pointers: a value
+    /// present answers its index, and an absent one the index it would be
+    /// inserted at rather than `-1`.
+    #[test]
+    fn a_binary_search_answers_the_insertion_index_for_an_absent_value() {
+        crate::bootstrap();
+        unsafe extern "C" fn compare(
+            a: CFTypeRef,
+            b: CFTypeRef,
+            _context: *mut std::ffi::c_void,
+        ) -> CFIndex {
+            match (a as CFIndex).cmp(&(b as CFIndex)) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }
+        }
+        let values: [CFTypeRef; 3] = [
+            10usize as CFTypeRef,
+            20usize as CFTypeRef,
+            30usize as CFTypeRef,
+        ];
+        // SAFETY: an array of pointer-sized values with null callbacks, and an
+        // integer pointer in place of the value searched for.
+        unsafe {
+            let array = CFArrayCreate(std::ptr::null(), values.as_ptr(), 3, std::ptr::null());
+            let search = |v: usize, location: CFIndex, length: CFIndex| {
+                CFArrayBSearchValues(
+                    array,
+                    location,
+                    length,
+                    v as CFTypeRef,
+                    Some(compare),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(search(10, 0, 3), 0);
+            assert_eq!(search(20, 0, 3), 1);
+            assert_eq!(search(30, 0, 3), 2);
+            assert_eq!(search(5, 0, 3), 0, "before the first");
+            assert_eq!(search(15, 0, 3), 1, "between 10 and 20");
+            assert_eq!(search(25, 0, 3), 2, "between 20 and 30");
+            assert_eq!(search(40, 0, 3), 3, "past the last");
+            // The insertion index is absolute, counted from the array's start.
+            assert_eq!(search(25, 1, 2), 2);
+            assert_eq!(search(5, 1, 2), 1);
+            assert_eq!(search(40, 1, 2), 3);
+            // A null comparator, a null array or a bad range is -1.
+            assert_eq!(
+                CFArrayBSearchValues(
+                    array,
+                    0,
+                    3,
+                    20usize as CFTypeRef,
+                    None,
+                    std::ptr::null_mut()
+                ),
+                -1
+            );
+            assert_eq!(
+                CFArrayBSearchValues(
+                    std::ptr::null(),
+                    0,
+                    0,
+                    20usize as CFTypeRef,
+                    Some(compare),
+                    std::ptr::null_mut()
+                ),
+                -1
+            );
+            assert_eq!(search(20, 0, 4), -1);
+            assert_eq!(search(20, -1, 2), -1);
+            CFRelease(array);
         }
     }
 }

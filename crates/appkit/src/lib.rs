@@ -88,13 +88,17 @@ mod paragraph;
 pub mod pasteboard;
 mod pasteboard_manager;
 mod pdf;
+mod popover;
 mod popup;
 pub mod raster;
 mod responder;
 pub mod screen;
 pub mod script;
 mod scroll;
+mod secure;
 mod segmented;
+mod shadow;
+mod sharing_service;
 mod sheet;
 mod slider;
 mod split;
@@ -103,6 +107,8 @@ mod switch;
 mod tab;
 mod table;
 pub mod text;
+mod text_attachment;
+mod text_storage;
 pub mod textinput;
 mod transaction;
 mod transform;
@@ -159,6 +165,9 @@ pub fn bootstrap() {
         animation::install();
         transform::install();
         paragraph::install();
+        popover::install();
+        shadow::install();
+        sharing_service::install();
         backing::install();
         popup::install();
         scroll::install();
@@ -175,6 +184,9 @@ pub fn bootstrap() {
         coreanimation::install();
         transaction::install();
         text::install();
+        text_attachment::install();
+        text_storage::install();
+        secure::install();
         html::install();
         label::install();
         // Last of the controls (text fields and labels included): a cell
@@ -417,6 +429,7 @@ exports::exports! {
         "NSAccessibilityRoleDescription" => accessibility::NSAccessibilityRoleDescription,
         "NSAccessibilityRoleDescriptionForUIElement" => accessibility::NSAccessibilityRoleDescriptionForUIElement,
         "NSAccessibilityUnignoredAncestor" => accessibility::NSAccessibilityUnignoredAncestor,
+        "NSAccessibilityUnignoredChildren" => accessibility::NSAccessibilityUnignoredChildren,
         "NSAccessibilityFrameInView" => accessibility::NSAccessibilityFrameInView,
         // FIXME (PORTABILITY): this needs to be ported to macOS
         #[cfg(not(target_os = "macos"))]
@@ -1167,6 +1180,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSImageNameStatusUnavailable", "NSStatusUnavailable"),
     ("_NSBackgroundColorAttributeName", "NSBackgroundColor"),
     ("_NSShadowAttributeName", "NSShadow"),
+    ("_NSCursorAttributeName", "NSCursor"),
     ("_NSStrikethroughStyleAttributeName", "NSStrikethrough"),
     ("_NSExpansionAttributeName", "NSExpansion"),
     ("_NSGlyphInfoAttributeName", "NSGlyphInfo"),
@@ -1298,5 +1312,42 @@ mod tests {
         // SAFETY: the symbol points at the six-double static above.
         let fields = unsafe { std::slice::from_raw_parts(*identity as *const f64, 6) };
         assert_eq!(fields, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    }
+
+    /// Round 10's classes and string globals are all in `data_symbols`, each
+    /// class with its metaclass.
+    #[test]
+    fn round10_classes_and_cursor_attribute_are_exported() {
+        let symbols = data_symbols();
+        for name in [
+            "NSAccessibilityElement",
+            "NSTextAttachment",
+            "NSTextAttachmentViewProvider",
+            "NSShadow",
+            "NSPopover",
+            "NSPopoverTouchBarItem",
+            "NSSharingService",
+            "NSTextStorage",
+            "NSSecureTextField",
+        ] {
+            for prefix in ["_OBJC_CLASS_$_", "_OBJC_METACLASS_$_"] {
+                let symbol = format!("{prefix}{name}");
+                let (_, address) = symbols
+                    .iter()
+                    .find(|(n, _)| *n == symbol)
+                    .unwrap_or_else(|| panic!("{symbol} is exported"));
+                assert_ne!(*address, 0, "{symbol}");
+            }
+        }
+        let (_, cell) = symbols
+            .iter()
+            .find(|(n, _)| n == "_NSCursorAttributeName")
+            .expect("cursor attribute name is published");
+        // SAFETY: the cell is a word this crate leaked.
+        let object = unsafe { *(*cell as *const u64) } as objc::object::Id;
+        assert_eq!(
+            unsafe { foundation::string::bytes(object) },
+            b"NSCursor".to_vec()
+        );
     }
 }

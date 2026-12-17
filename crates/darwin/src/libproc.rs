@@ -17,6 +17,155 @@ const FDTYPE_SOCKET: u32 = 2;
 const FDTYPE_KQUEUE: u32 = 5;
 const FDTYPE_PIPE: u32 = 6;
 
+/// `PROC_PIDFDVNODEINFO` and `PROC_PIDFDVNODEPATHINFO`, the two descriptor
+/// flavours a vnode-backed descriptor answers.
+const PROC_PIDFDVNODEINFO: c_int = 1;
+const PROC_PIDFDVNODEPATHINFO: c_int = 2;
+
+/// `PROX_FDTYPE_VNODE`: the `fi_type` a vnode-backed descriptor reports.
+const PROX_FDTYPE_VNODE: i32 = 1;
+
+/// `MAXPATHLEN`, the size of `vip_path`.
+const MAXPATHLEN: usize = 1024;
+
+/// `struct proc_fileinfo`, the header both vnode descriptor records start with.
+///
+/// The `off_t fifset` is the descriptor's current file offset, eight-byte
+/// aligned, which is why the two `uint32_t` fields ahead of it leave no gap.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: i64,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+const _: () = assert!(size_of::<ProcFileInfo>() == 24);
+
+/// `struct vstat`: the fields of Darwin's `struct stat` that
+/// `proc_pidfdinfo`'s vnode records carry, in the order `proc_info.h` lays them
+/// out - which differs from `struct stat`'s: `vst_rdev` sits near the end and
+/// the two spares trail it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vstat {
+    vst_dev: u32,
+    vst_mode: u16,
+    vst_nlink: u16,
+    vst_ino: u64,
+    vst_uid: u32,
+    vst_gid: u32,
+    vst_atime: i64,
+    vst_atimensec: i64,
+    vst_mtime: i64,
+    vst_mtimensec: i64,
+    vst_ctime: i64,
+    vst_ctimensec: i64,
+    vst_birthtime: i64,
+    vst_birthtimensec: i64,
+    vst_size: i64,
+    vst_blocks: i64,
+    vst_blksize: i32,
+    vst_flags: u32,
+    vst_gen: u32,
+    vst_rdev: u32,
+    vst_qspare0: i32,
+    vst_qspare1: i64,
+    vst_qspare2: i64,
+}
+
+const _: () = assert!(size_of::<Vstat>() == 144);
+
+impl Vstat {
+    /// The vstat fields from the Darwin `struct stat` an `fstat` gave.
+    fn of(stat: &crate::stat::Stat) -> Vstat {
+        Vstat {
+            vst_dev: stat.dev as u32,
+            vst_mode: stat.mode,
+            vst_nlink: stat.nlink,
+            vst_ino: stat.ino,
+            vst_uid: stat.uid,
+            vst_gid: stat.gid,
+            vst_atime: stat.atime.sec,
+            vst_atimensec: stat.atime.nsec,
+            vst_mtime: stat.mtime.sec,
+            vst_mtimensec: stat.mtime.nsec,
+            vst_ctime: stat.ctime.sec,
+            vst_ctimensec: stat.ctime.nsec,
+            vst_birthtime: stat.birthtime.sec,
+            vst_birthtimensec: stat.birthtime.nsec,
+            vst_size: stat.size,
+            vst_blocks: stat.blocks,
+            vst_blksize: stat.blksize,
+            vst_flags: stat.flags,
+            vst_gen: stat.generation,
+            vst_rdev: stat.rdev as u32,
+            vst_qspare0: stat.lspare,
+            vst_qspare1: stat.qspare[0],
+            vst_qspare2: stat.qspare[1],
+        }
+    }
+}
+
+/// `struct vnode_info`: a vstat, the vnode's type, and the file-system id.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VnodeInfo {
+    vs_vi_stat: Vstat,
+    vs_vi_type: i32,
+    vs_vi_pad: i32,
+    vs_vi_fsid: [i32; 2],
+}
+
+const _: () = assert!(size_of::<VnodeInfo>() == 160);
+
+/// `struct vnode_info_path`: a vnode info with the descriptor's path appended.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VnodeInfoPath {
+    vip_vi: VnodeInfo,
+    vip_path: [u8; MAXPATHLEN],
+}
+
+const _: () = assert!(size_of::<VnodeInfoPath>() == 1184);
+
+/// `struct vnode_fdinfo`: `PROC_PIDFDVNODEINFO`'s answer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VnodeFdInfo {
+    pfi: ProcFileInfo,
+    pvi: VnodeInfo,
+}
+
+const _: () = assert!(size_of::<VnodeFdInfo>() == 184);
+
+/// `struct vnode_fdinfowithpath`: `PROC_PIDFDVNODEPATHINFO`'s answer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VnodeFdInfoWithPath {
+    pvip_fi: ProcFileInfo,
+    pvip_vi: VnodeInfoPath,
+}
+
+const _: () = assert!(size_of::<VnodeFdInfoWithPath>() == 1208);
+
+/// The vnode type a `struct stat` mode names: `VREG`, `VDIR`, `VCHR`, `VBLK`,
+/// `VLNK`, `VSOCK`, `VFIFO`, in the numbers `vnode.h` gives them.
+fn vnode_type(mode: u16) -> i32 {
+    match mode & libc::S_IFMT as u16 {
+        m if m == libc::S_IFREG as u16 => 1,
+        m if m == libc::S_IFDIR as u16 => 2,
+        m if m == libc::S_IFBLK as u16 => 3,
+        m if m == libc::S_IFCHR as u16 => 4,
+        m if m == libc::S_IFLNK as u16 => 5,
+        m if m == libc::S_IFSOCK as u16 => 6,
+        m if m == libc::S_IFIFO as u16 => 7,
+        _ => 8,
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct ProcTaskInfo {
@@ -138,6 +287,103 @@ pub unsafe extern "C" fn proc_pidinfo(
         _ => {
             crate::errno::set(libc::EINVAL);
             0
+        }
+    }
+}
+
+/// The `O_*` flags a descriptor was opened with, for `fi_openflags`.
+fn open_flags(fd: c_int) -> u32 {
+    // SAFETY: an open descriptor; `F_GETFL` writes no out-parameter.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 { 0 } else { flags as u32 }
+}
+
+/// `int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int buffersize)`.
+///
+/// Only a vnode-backed descriptor of this process is answered, for the two
+/// flavours that carry a `struct vstat` (`PROC_PIDFDVNODEINFO` and
+/// `PROC_PIDFDVNODEPATHINFO`). Another process's descriptor table is not this
+/// process's to read, so its pid is refused as Apple refuses it; and the
+/// socket, pipe and kernel-queue flavours have layouts this tree does not
+/// publish, so they are refused with `EINVAL` rather than filled wrongly.
+///
+/// # Safety
+///
+/// `buffer` is null or writable for `size` bytes.
+pub unsafe extern "C" fn proc_pidfdinfo(
+    pid: c_int,
+    fd: c_int,
+    flavor: c_int,
+    buffer: *mut c_void,
+    size: c_int,
+) -> c_int {
+    if size < 0 {
+        crate::errno::set(libc::EINVAL);
+        return 0;
+    }
+    let me = crate::process::host_self();
+    if pid != 0 && crate::process::host_pid(pid) != me {
+        crate::errno::set(libc::ESRCH);
+        return 0;
+    }
+    let Some(descriptor) = starnix::process::descriptors()
+        .ok()
+        .and_then(|fds| fds.into_iter().find(|entry| entry.fd == fd))
+    else {
+        crate::errno::set(libc::EBADF);
+        return 0;
+    };
+    if !matches!(flavor, PROC_PIDFDVNODEINFO | PROC_PIDFDVNODEPATHINFO)
+        || descriptor.kind != starnix::process::DescriptorKind::File
+    {
+        crate::errno::set(libc::EINVAL);
+        return 0;
+    }
+    // SAFETY: a zeroed `struct stat` is what the host is asked to fill.
+    let mut host: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `host` is a live local; a closed descriptor is refused.
+    if unsafe { libc::fstat(fd, &mut host) } != 0 {
+        crate::errno::set(libc::EBADF);
+        return 0;
+    }
+    let stat = crate::stat::from_host(&host);
+    // The offset a `read` would land at, which is what `fi_offset` names.
+    // SAFETY: `fd` is open; no out-parameter is written here.
+    let offset = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) }.max(0);
+    let file = ProcFileInfo {
+        fi_openflags: open_flags(fd),
+        fi_offset: offset,
+        fi_type: PROX_FDTYPE_VNODE,
+        ..ProcFileInfo::default()
+    };
+    let vnode = VnodeInfo {
+        vs_vi_stat: Vstat::of(&stat),
+        vs_vi_type: vnode_type(stat.mode),
+        vs_vi_pad: 0,
+        vs_vi_fsid: [0; 2],
+    };
+    match flavor {
+        PROC_PIDFDVNODEINFO => {
+            let record = VnodeFdInfo {
+                pfi: file,
+                pvi: vnode,
+            };
+            // SAFETY: the caller's buffer.
+            unsafe { copy_record(record, buffer, size) }
+        }
+        _ => {
+            // SAFETY: every field is plain data and all-zero is valid.
+            let mut record: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+            record.pvip_fi = file;
+            record.pvip_vi.vip_vi = vnode;
+            if let Some(path) = starnix::fd::resolved(fd).or_else(|| starnix::fd::path(fd)) {
+                use std::os::unix::ffi::OsStrExt as _;
+                let bytes = path.as_os_str().as_bytes();
+                let len = bytes.len().min(MAXPATHLEN - 1);
+                record.pvip_vi.vip_path[..len].copy_from_slice(&bytes[..len]);
+            }
+            // SAFETY: the caller's buffer.
+            unsafe { copy_record(record, buffer, size) }
         }
     }
 }
@@ -598,6 +844,7 @@ exports::exports! {
         "kpersona_pidinfo" => kpersona_pidinfo,
         "proc_get_wakemon_params" => proc_get_wakemon_params,
         "proc_pidinfo" => proc_pidinfo,
+        "proc_pidfdinfo" => proc_pidfdinfo,
         "proc_name" => proc_name,
         "proc_pidpath" => proc_pidpath,
         "proc_pid_rusage" => proc_pid_rusage,
@@ -706,5 +953,51 @@ mod tests {
         assert_eq!((rc, rate, flags), (0, -1, WAKEMON_DISABLE));
         let rc = unsafe { proc_get_wakemon_params(me, std::ptr::null_mut(), &mut flags) };
         assert_eq!(rc, crate::errno::from_host(libc::EFAULT));
+    }
+
+    #[test]
+    fn fdinfo_reports_a_vnode_backed_descriptor() {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::File::open("/dev/null").expect("/dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: a plain-data record this test sized.
+        let mut record: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
+        let bytes = unsafe {
+            proc_pidfdinfo(
+                0,
+                fd,
+                PROC_PIDFDVNODEPATHINFO,
+                (&raw mut record).cast(),
+                size_of::<VnodeFdInfoWithPath>() as c_int,
+            )
+        };
+        assert_eq!(bytes, size_of::<VnodeFdInfoWithPath>() as c_int);
+        assert_eq!(record.pvip_fi.fi_type, PROX_FDTYPE_VNODE);
+        assert_eq!(record.pvip_vi.vip_vi.vs_vi_type, 4, "a character device");
+        let path = &record.pvip_vi.vip_path;
+        let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+        assert_eq!(&path[..end], b"/dev/null");
+
+        // The size-only form hands back the size without writing.
+        // SAFETY: a null buffer asks only for the size.
+        let wanted = unsafe { proc_pidfdinfo(0, fd, PROC_PIDFDVNODEINFO, std::ptr::null_mut(), 0) };
+        assert_eq!(wanted, size_of::<VnodeFdInfo>() as c_int);
+    }
+
+    #[test]
+    fn fdinfo_refuses_another_process_an_unknown_fd_and_an_unknown_flavour() {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: a plain-data record.
+        let mut record: VnodeFdInfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<VnodeFdInfo>() as c_int;
+        let mut ask = |pid, fd, flavor| unsafe {
+            proc_pidfdinfo(pid, fd, flavor, (&raw mut record).cast(), size)
+        };
+        assert_eq!(ask(1, 0, PROC_PIDFDVNODEINFO), 0, "another process");
+        assert_eq!(ask(0, 1 << 20, PROC_PIDFDVNODEINFO), 0, "not open");
+        assert_eq!(crate::errno::get(), libc::EBADF);
+        let file = std::fs::File::open("/dev/null").expect("/dev/null");
+        assert_eq!(ask(0, file.as_raw_fd(), 999), 0, "unknown flavour");
+        assert_eq!(crate::errno::get(), libc::EINVAL);
     }
 }
