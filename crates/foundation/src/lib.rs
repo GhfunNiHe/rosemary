@@ -310,6 +310,7 @@ pub const CLASSES: &[&str] = &[
     "NSFileManager",
     "NSLocale",
     "NSException",
+    "NSAssertionHandler",
     "NSRunLoop",
     "NSTimer",
     "NSTimeZone",
@@ -417,6 +418,7 @@ fn zeroed<T>() -> u64 {
 }
 
 pub const STRING_GLOBALS: &[(&str, &str)] = &[
+    ("_NSAssertionHandlerKey", exception::ASSERTION_HANDLER_KEY),
     ("_NSLocalizedDescriptionKey", "NSLocalizedDescription"),
     (
         "_NSLocalizedFailureReasonErrorKey",

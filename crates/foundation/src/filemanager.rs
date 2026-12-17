@@ -448,6 +448,40 @@ fn directory_url(path: &str) -> Id {
     unsafe { corefoundation::api::CFAutorelease(url) as Id }
 }
 
+// FIXME (ACCURACY): Rosemary does not enforce application-group entitlements.
+unsafe extern "C" fn group_container_url(_receiver: Id, _sel: Sel, identifier: Id) -> Id {
+    use std::os::unix::fs::DirBuilderExt;
+
+    // SAFETY: the identifier is an NSString or nil.
+    let Ok(group) = String::from_utf8(unsafe { crate::string::bytes(identifier) }) else {
+        return std::ptr::null_mut();
+    };
+    // A group names a single directory below Group Containers.
+    if matches!(group.as_str(), "" | "." | "..") || group.contains(['/', '\0']) {
+        return std::ptr::null_mut();
+    }
+    let guest = format!(
+        "{}/Library/Group Containers/{group}",
+        crate::home_directory()
+    );
+    let host = prefix::ns::existing_host_path(&guest);
+    for child in [
+        "Library/Application Support",
+        "Library/Caches",
+        "Library/Preferences",
+    ] {
+        if std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(host.join(child))
+            .is_err()
+        {
+            return std::ptr::null_mut();
+        }
+    }
+    directory_url(&guest)
+}
+
 /// `-URLsForDirectory:inDomains:`, the `NSURL` form of
 /// `NSSearchPathForDirectoriesInDomains`.
 ///
@@ -1693,6 +1727,7 @@ pub(crate) fn install() {
             => url_for_directory, c"@52@0:8Q16Q24@32c40^@44";
         "getRelationship:ofDirectoryAtURL:toItemAtURL:error:"
             => get_relationship, c"B48@0:8^q16@24@32^@40";
+        "containerURLForSecurityApplicationGroupIdentifier:" => group_container_url, c"@24@0:8@16";
         "URLForUbiquityContainerIdentifier:" => no_ubiquity_container, c"@24@0:8@16";
         "setDelegate:" => set_delegate, c"v24@0:8@16";
         "delegate" => delegate, c"@16@0:8";
@@ -1814,6 +1849,93 @@ mod tests {
         assert_eq!(url_relationship("/a/b", "/a/b/c/../d"), 0);
         assert_eq!(url_relationship("/a/b", "/a/bc"), 2);
         assert_eq!(url_relationship("/", "/a"), 0);
+    }
+
+    #[test]
+    fn group_container_uses_the_guest_home() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The prefix is process-wide. Give this test a private home.
+        const CHILD: &str = "ROSEMARY_GROUP_CONTAINER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let root = std::env::temp_dir().join(format!("rosemary-group-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "filemanager::tests::group_container_uses_the_guest_home",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("ROSEMARY_PREFIX", &root)
+                .env_remove("ROSEMARY_PREFIX_HOME")
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let manager = manager();
+        let selector = objc::sel::get("containerURLForSecurityApplicationGroupIdentifier:");
+        // SAFETY: the selector takes an NSString and returns an autoreleased NSURL.
+        let send: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let pool = objc::arc::pool_push();
+        let group = |name: &str| unsafe {
+            send(
+                manager,
+                selector,
+                objc::arc::autorelease(crate::string::from_str(name)),
+            )
+        };
+        let prefix = prefix::Prefix::at(std::env::var_os("ROSEMARY_PREFIX").unwrap());
+        let home = format!("/Users/{}", prefix::layout::user_name());
+        assert_eq!(crate::home_directory(), home);
+        let parent = format!("{home}/Library/Group Containers");
+        let guest = format!("{parent}/group.example");
+        let host = prefix.drive().join(guest.trim_start_matches('/'));
+        assert_eq!(prefix::ns::host_path(&guest), host);
+        let url = group("group.example");
+        assert!(host.is_dir());
+        let permissions = host.metadata().unwrap().permissions();
+        assert_eq!(permissions.mode() & PERMISSION_BITS, 0o700);
+        for child in [
+            "Library/Application Support",
+            "Library/Caches",
+            "Library/Preferences",
+        ] {
+            let directory = host.join(child);
+            assert!(directory.is_dir());
+            assert_eq!(
+                directory.metadata().unwrap().permissions().mode() & PERMISSION_BITS,
+                0o700
+            );
+        }
+        let contents = unsafe { corefoundation::url::as_url(url as _) }.unwrap();
+        assert_eq!(contents.file_path().as_deref(), Some(guest.as_str()));
+        assert!(contents.text.ends_with('/'));
+        let appended = unsafe {
+            send(
+                directory_url(&parent),
+                objc::sel::get("URLByAppendingPathComponent:"),
+                objc::arc::autorelease(crate::string::from_str("group.example")),
+            )
+        };
+        let appended = unsafe { corefoundation::url::as_url(appended as _) }.unwrap();
+        assert_eq!(appended.text, contents.text);
+        let saved = host.join("Library/Preferences/example.plist");
+        std::fs::write(&saved, b"preserved").unwrap();
+        assert!(!group("group.example").is_null());
+        assert_eq!(std::fs::read(&saved).unwrap(), b"preserved");
+        std::fs::remove_dir_all(&host).unwrap();
+        std::fs::write(&host, b"occupied").unwrap();
+        assert!(group("group.example").is_null());
+        assert!(unsafe { send(manager, selector, std::ptr::null_mut()) }.is_null());
+        for invalid in ["", ".", "..", "../other", "a/b", "a\0b"] {
+            assert!(group(invalid).is_null());
+        }
+        objc::arc::pool_pop(pool);
     }
 
     /// The three the runner uses, on a directory this test makes and removes.

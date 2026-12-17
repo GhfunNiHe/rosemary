@@ -219,6 +219,25 @@ pub struct DarwinThread {
     _syscalls: crate::syscall::ScopedGuestSyscallContext,
 }
 
+static THREAD_PREPARE_HOOK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static PREPARED_WITH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+pub fn set_thread_prepare_hook(hook: fn()) {
+    THREAD_PREPARE_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+fn prepare_thread() {
+    let hook = THREAD_PREPARE_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if hook != 0 && PREPARED_WITH.replace(hook) != hook {
+        let prepare = unsafe { core::mem::transmute::<usize, fn()>(hook) };
+        prepare();
+    }
+}
+
 /// Whether Darwin code can find this thread's array where it looks for it. On
 /// aarch64 Linux that takes Rosemary's kernel module, probed on first ask.
 pub fn can_enter_darwin() -> bool {
@@ -250,6 +269,7 @@ fn swaps() -> bool {
 
 impl DarwinThread {
     pub fn enter() -> DarwinThread {
+        prepare_thread();
         if !entered() {
             set_thread_pointer(tsd_base());
         }

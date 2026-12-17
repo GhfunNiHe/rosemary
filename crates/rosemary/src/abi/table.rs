@@ -499,6 +499,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // inside the mirror rather than `rosemary`'s.
     sig!("CFBundleCopyExecutableURL", P, P),
     sig!("CFBundleCopyPrivateFrameworksURL", P, P),
+    sig!("CFBundleCopySharedSupportURL", P, P),
     sig!("CFBundleCopyBundleLocalizations", P, P),
     sig!("CFBundleCopyPreferredLocalizationsFromArray", P, P),
     sig!("CFBundleCopyLocalizationsForPreferences", P, P, P),
@@ -563,6 +564,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFBooleanGetValue", BOOL, P),
     sig!("CFDateCreate", P, P, F64),
     sig!("CFDateGetAbsoluteTime", F64, P),
+    sig!("CFDateGetTimeIntervalSinceDate", F64, P, P),
     sig!("CFAllocatorGetDefault", P),
     sig!("CFAllocatorGetTypeID", U64),
     // `CFDataRef CFDataCreate(CFAllocatorRef, const UInt8 *, CFIndex)` - the
@@ -584,6 +586,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFDictionaryAddValue", V, P, P, P),
     cbsig!([1], "CFDictionaryApplyFunction", V, P, P, P),
     sig!("CFDictionaryContainsKey", BOOL, P, P),
+    sig!("CFDictionaryContainsValue", BOOL, P, P),
     sig!("CFDictionaryGetCount", I64, P),
     sig!("CFDictionaryCreate", P, P, P, P, I64, P, P),
     sig!("CFDictionaryCreateMutable", P, P, I64, P, P),
@@ -594,6 +597,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFDictionaryGetValue", P, P, P),
     sig!("CFDictionaryGetValueIfPresent", BOOL, P, P, P),
     sig!("CFDictionarySetValue", V, P, P, P),
+    sig!("CFDictionaryRemoveValue", V, P, P),
     sig!("CFDictionaryReplaceValue", V, P, P, P),
     sig!("CFEqual", BOOL, P, P),
     sig!("CFGetTypeID", U64, P),
@@ -616,6 +620,19 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFLocaleCopyAvailableLocaleIdentifiers", P),
     sig!("CFLocaleGetIdentifier", P, P),
     sig!("CFLocaleGetValue", P, P, P),
+    sig!("CFLocaleCreate", P, P, P),
+    sig!("CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier", U32, P),
+    sig!(
+        "CFLocaleCreateLocaleIdentifierFromWindowsLocaleCode",
+        P,
+        P,
+        U32
+    ),
+    sig!("CFStringTokenizerGetTypeID", U64),
+    sig!("CFStringTokenizerCreate", P, P, P, I64, I64, U64, P),
+    sig!("CFStringTokenizerSetString", V, P, P, I64, I64),
+    sig!("CFStringTokenizerGoToTokenAtIndex", U64, P, I64),
+    sig!("CFStringTokenizerAdvanceToNextToken", U64, P),
     sig!("CFNetworkCopySystemProxySettings", P),
     //
     // The callback is argument two and the host calls it on whatever thread
@@ -771,6 +788,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `void CFArrayGetValues(CFArrayRef, CFRange, const void **)`, flattened.
     sig!("CFArrayGetValues", V, P, I64, I64, P),
     sig!("CFStringConvertEncodingToIANACharSetName", P, U32),
+    sig!("CFStringConvertEncodingToWindowsCodepage", U32, U32),
     sig!("CFStringConvertEncodingToNSStringEncoding", U64, U32),
     sig!("CFPropertyListCreateDeepCopy", P, P, P, U64),
     sig!("CFBundleCopyInfoDictionaryInDirectory", P, P),
@@ -781,6 +799,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFStringCreateWithCharacters", P, P, P, I64),
     sig!("CFStringCreateWithCharactersNoCopy", P, P, P, I64, P),
     sig!("CFStringCreateWithCString", P, P, P, U32),
+    vsig!("CFStringCreateWithFormat", P, P, P, P),
+    sig!("CFStringCreateWithFormatAndArguments", P, P, P, P, P),
     // `CFStringRef CFStringCreateWithBytes(CFAllocatorRef, const UInt8 *bytes,
     // CFIndex numBytes, CFStringEncoding, Boolean isExternalRepresentation)`.
     sig!("CFStringCreateWithBytes", P, P, P, I64, U32, BOOL),
@@ -789,6 +809,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // AMD64 and AAPCS64 agree on passing one in two consecutive integer
     // registers.
     sig!("CFStringGetBytes", I64, P, I64, I64, U32, U8, U8, P, I64, P),
+    sig!("CFStringCreateFromExternalRepresentation", P, P, P, U32),
     sig!("CFStringCreateExternalRepresentation", P, P, P, U32, U8),
     // A `UniChar` is a `UInt16`.
     sig!("CFStringGetCharacterAtIndex", U16, P, I64),
@@ -817,8 +838,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFStringGetIntValue", I32, P),
     sig!("CFStringGetDoubleValue", F64, P),
     sig!("CFStringAppend", V, P, P),
+    vsig!("CFStringAppendFormat", V, P, P, P),
+    sig!("CFStringAppendFormatAndArguments", V, P, P, P, P),
     sig!("CFStringInsert", V, P, I64, P),
     sig!("CFStringDelete", V, P, I64, I64),
+    sig!("CFStringTrim", V, P, P),
+    sig!("CFStringTrimWhitespace", V, P),
     // `CFRange` by value, flattened, as `CFStringGetBytes` settled.
     sig!("CFStringReplace", V, P, I64, I64, P),
     sig!("CFStringReplaceAll", V, P, P),
@@ -870,6 +895,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFURLCopyAbsoluteURL", P, P),
     sig!("CFURLCopyPath", P, P),
     sig!("CFURLCopyLastPathComponent", P, P),
+    sig!("CFURLCopyPathExtension", P, P),
+    sig!("CFURLCreateFileReferenceURL", P, P, P, P),
     sig!("CFURLCopyScheme", P, P),
     sig!("CFURLCopyHostName", P, P),
     sig!("CFURLGetPortNumber", I32, P),
@@ -900,6 +927,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFURLCreateCopyDeletingPathExtension", P, P, P),
     sig!("CFURLGetFileSystemRepresentation", U8, P, U8, P, I64),
     sig!("CFUUIDCreate", P, P),
+    sig!("CFUUIDCreateFromString", P, P, P),
     sig!("CFUUIDCreateString", P, P, P),
     //
     // Everything SDL3's Cocoa backend asks about a screen: which displays
@@ -4907,6 +4935,7 @@ pub static REFUSED: &[(&str, &str)] = &[
     // native backend calls it directly, with no marshaller in the way.
     ("CFUUIDGetUUIDBytes", AGGREGATE),
     ("CFStringFind", AGGREGATE),
+    ("CFStringTokenizerGetCurrentTokenRange", AGGREGATE),
     // Seventeen parameters: an allocator and the sixteen bytes of a UUID.
     (
         "CFUUIDGetConstantUUIDWithBytes",
@@ -5196,6 +5225,8 @@ mod tests {
             "CFStringGetBytes",
             "CFStringCompareWithOptions",
             "CFStringFindWithOptions",
+            "CFStringTokenizerCreate",
+            "CFStringTokenizerSetString",
             "CFArrayGetValues",
             "CFStringCreateWithSubstring",
             "CFStringGetCharacters",

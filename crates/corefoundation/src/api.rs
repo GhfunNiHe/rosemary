@@ -423,14 +423,30 @@ pub unsafe extern "C" fn CFStringCreateWithBytes(
     bytes: *const u8,
     length: CFIndex,
     encoding: u32,
-    _external_representation: Boolean,
+    external_representation: Boolean,
 ) -> CFTypeRef {
     if bytes.is_null() || length < 0 {
         return std::ptr::null();
     }
     // SAFETY: the caller says `bytes` covers `length` bytes.
     let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
-    string::from_encoded(slice, encoding)
+    if external_representation == 0 {
+        return string::from_encoded(slice, encoding);
+    }
+    use string::encoding::{UTF8, UTF16, UTF16_BE, UTF32, UTF32_BE};
+    let (order, skip) = string::stream_encoding(slice, encoding);
+    match (encoding, skip) {
+        (UTF8, _) => {
+            let bytes = slice.strip_prefix(b"\xef\xbb\xbf").unwrap_or(slice);
+            if std::str::from_utf8(bytes).is_err() {
+                return std::ptr::null();
+            }
+            string::from_encoded(bytes, UTF8)
+        }
+        (UTF16, 0) => string::from_encoded(slice, UTF16_BE),
+        (UTF32, 0) => string::from_encoded(slice, UTF32_BE),
+        _ => string::from_encoded(&slice[skip..], order),
+    }
 }
 
 /// `CFStringCreateWithCharactersNoCopy`: copied, and the buffer given back, as
@@ -965,6 +981,25 @@ unsafe fn get_bytes_utf32(
     (at - start) as CFIndex
 }
 
+pub unsafe extern "C" fn CFStringCreateFromExternalRepresentation(
+    allocator: CFAllocatorRef,
+    data: CFTypeRef,
+    encoding: u32,
+) -> CFTypeRef {
+    let Some(bytes) = (unsafe { collections::data(data) }) else {
+        return std::ptr::null();
+    };
+    unsafe {
+        CFStringCreateWithBytes(
+            allocator,
+            bytes.as_ptr(),
+            bytes.len() as CFIndex,
+            encoding,
+            1,
+        )
+    }
+}
+
 pub unsafe extern "C" fn CFStringCreateExternalRepresentation(
     _allocator: CFAllocatorRef,
     string: CFTypeRef,
@@ -1154,6 +1189,66 @@ pub unsafe extern "C" fn CFStringDelete(target: CFTypeRef, location: CFIndex, le
     bytes.drain(location..end);
     // SAFETY: the caller's target is a mutable string.
     unsafe { string::set_bytes(target, &bytes) };
+}
+
+pub unsafe extern "C" fn CFStringTrim(target: CFTypeRef, trim_string: CFTypeRef) {
+    let Some(pattern) = (unsafe { string::as_string(trim_string) }) else {
+        return;
+    };
+    let pattern = pattern.units();
+    if pattern.is_empty() {
+        return;
+    }
+    unsafe {
+        trim_string_units(target, |mut units| {
+            while let Some(rest) = units.strip_prefix(pattern.as_slice()) {
+                units = rest;
+            }
+            while let Some(rest) = units.strip_suffix(pattern.as_slice()) {
+                units = rest;
+            }
+            units
+        })
+    }
+}
+
+pub unsafe extern "C" fn CFStringTrimWhitespace(target: CFTypeRef) {
+    fn whitespace(unit: &u16) -> bool {
+        const ZERO_WIDTH_SPACE: u16 = 0x200b;
+        *unit == ZERO_WIDTH_SPACE
+            || char::from_u32(u32::from(*unit)).is_some_and(char::is_whitespace)
+    }
+    unsafe {
+        trim_string_units(target, |mut units| {
+            while units.first().is_some_and(whitespace) {
+                units = &units[1..];
+            }
+            while units.last().is_some_and(whitespace) {
+                units = &units[..units.len() - 1];
+            }
+            units
+        })
+    }
+}
+
+unsafe fn trim_string_units(target: CFTypeRef, trim: impl FnOnce(&[u16]) -> &[u16]) {
+    if !unsafe { string::is_mutable(target) } {
+        return;
+    }
+    let Some(value) = (unsafe { string::as_string(target) }) else {
+        return;
+    };
+    let units = value.units();
+    let trimmed = trim(&units);
+    if trimmed.len() == units.len() {
+        return;
+    }
+    if value.is_wide() {
+        unsafe { string::set_utf16(target, trimmed) };
+    } else {
+        let bytes: Vec<_> = trimmed.iter().map(|&unit| unit as u8).collect();
+        unsafe { string::set_bytes(target, &bytes) };
+    }
 }
 
 pub unsafe extern "C" fn CFStringAppendCString(
@@ -1446,8 +1541,8 @@ pub unsafe extern "C" fn CFStringHasSuffix(string: CFTypeRef, suffix: CFTypeRef)
 
 #[repr(C)]
 pub struct CFRange {
-    location: CFIndex,
-    length: CFIndex,
+    pub location: CFIndex,
+    pub length: CFIndex,
 }
 
 /// Find a string inside a caller-selected UTF-16 range.
@@ -1525,7 +1620,7 @@ pub unsafe extern "C" fn CFStringFindWithOptions(
 }
 
 /// `kCFNotFound`.
-const NOT_FOUND: CFIndex = -1;
+pub(crate) const NOT_FOUND: CFIndex = -1;
 
 /// `CFRange CFStringFind(CFStringRef, CFStringRef, CFStringCompareFlags)`:
 /// the whole string searched, and `{kCFNotFound, 0}` for no match.
@@ -2078,6 +2173,12 @@ pub unsafe extern "C" fn CFDictionaryReplaceValue(
     }
 }
 
+pub unsafe extern "C" fn CFDictionaryRemoveValue(dictionary: CFTypeRef, key: CFTypeRef) {
+    if let Some(d) = unsafe { collections::dictionary(dictionary) }.filter(|d| d.mutable) {
+        d.discard(key);
+    }
+}
+
 pub unsafe extern "C" fn CFDictionaryGetCount(dictionary: CFTypeRef) -> CFIndex {
     if let Some(d) = unsafe { collections::dictionary(dictionary) } {
         return d.len() as CFIndex;
@@ -2143,6 +2244,20 @@ pub unsafe extern "C" fn CFDictionaryContainsKey(dictionary: CFTypeRef, key: CFT
         return d.get(key).is_some() as Boolean;
     }
     unsafe { collections::constant_dictionary_get(dictionary, key) }.is_some() as Boolean
+}
+
+pub unsafe extern "C" fn CFDictionaryContainsValue(
+    dictionary: CFTypeRef,
+    value: CFTypeRef,
+) -> Boolean {
+    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+        return d.entries().iter().any(|&(_, v)| d.values.equal(v, value)) as Boolean;
+    }
+    let Some((_, values)) = (unsafe { collections::constant_dictionary(dictionary) }) else {
+        return 0;
+    };
+    let policy = Policy::from_type_callbacks();
+    values.iter().any(|&v| policy.equal(v, value)) as Boolean
 }
 
 /// `CFDictionaryGetKeysAndValues`: both sides, in one pass, into the caller's
@@ -2418,47 +2533,83 @@ const INVALID_ENCODING: u32 = 0xffff_ffff;
 /// Apple's encodings by Windows code page and by IANA name, for the conversions
 /// below. Only encodings CoreFoundation names; an unknown one answers
 /// `kCFStringEncodingInvalidId`, as Apple's does.
-const NAMED_ENCODINGS: &[(u32, &str, u32)] = &[
-    (65001, "utf-8", string::encoding::UTF8),
-    (1200, "utf-16le", string::encoding::UTF16_LE),
-    (1201, "utf-16be", string::encoding::UTF16_BE),
-    (12000, "utf-32le", string::encoding::UTF32_LE),
-    (12001, "utf-32be", string::encoding::UTF32_BE),
-    (20127, "us-ascii", string::encoding::ASCII),
-    (10000, "macintosh", string::encoding::MAC_ROMAN),
-    (1252, "windows-1252", string::encoding::WINDOWS_LATIN1),
-    (1250, "windows-1250", 0x0501),
-    (1251, "windows-1251", 0x0502),
-    (1253, "windows-1253", 0x0503),
-    (1254, "windows-1254", 0x0504),
-    (1255, "windows-1255", 0x0505),
-    (1256, "windows-1256", 0x0506),
-    (1257, "windows-1257", 0x0507),
-    (1258, "windows-1258", 0x0508),
-    (28591, "iso-8859-1", string::encoding::ISO_LATIN_1),
-    (28592, "iso-8859-2", 0x0202),
-    (28593, "iso-8859-3", 0x0203),
-    (28594, "iso-8859-4", 0x0204),
-    (28595, "iso-8859-5", 0x0205),
-    (28596, "iso-8859-6", 0x0206),
-    (28597, "iso-8859-7", 0x0207),
-    (28598, "iso-8859-8", 0x0208),
-    (28599, "iso-8859-9", 0x0209),
-    (28605, "iso-8859-15", 0x020f),
-    (437, "ibm437", 0x0400),
-    (850, "ibm850", 0x0410),
-    (852, "ibm852", 0x0411),
-    (866, "ibm866", 0x041b),
-    (932, "shift_jis", 0x0a01),
-    (936, "gbk", 0x0421),
-    (949, "ks_c_5601-1987", 0x0422),
-    (950, "big5", 0x0a03),
-    (20866, "koi8-r", 0x0a02),
-    (21866, "koi8-u", 0x0a08),
-    (51932, "euc-jp", 0x0920),
-    (51936, "gb2312", 0x0930),
-    (51949, "euc-kr", 0x0940),
-    (54936, "gb18030", 0x0632),
+const NAMED_ENCODINGS: &[(u32, Option<&str>, u32)] = &[
+    (65000, Some("utf-7"), 0x0400_0100),
+    (65001, Some("utf-8"), string::encoding::UTF8),
+    (1200, Some("utf-16"), string::encoding::UTF16),
+    (1201, Some("utf-16be"), string::encoding::UTF16_BE),
+    (65005, Some("utf-32"), string::encoding::UTF32),
+    (65006, Some("utf-32be"), string::encoding::UTF32_BE),
+    (20127, Some("us-ascii"), string::encoding::ASCII),
+    (10000, Some("macintosh"), string::encoding::MAC_ROMAN),
+    (10001, None, 0x0001),
+    (10002, None, 0x0002),
+    (10003, None, 0x0003),
+    (10004, None, 0x0004),
+    (10005, None, 0x0005),
+    (10006, None, 0x0006),
+    (10007, None, 0x0007),
+    (10021, None, 0x0015),
+    (10008, None, 0x0019),
+    (10029, None, 0x001d),
+    (10081, None, 0x0023),
+    (10082, None, 0x0024),
+    (10079, None, 0x0025),
+    (10010, None, 0x0026),
+    (10017, None, 0x0098),
+    (1252, Some("windows-1252"), string::encoding::WINDOWS_LATIN1),
+    (1250, Some("windows-1250"), 0x0501),
+    (1251, Some("windows-1251"), 0x0502),
+    (1253, Some("windows-1253"), 0x0503),
+    (1254, Some("windows-1254"), 0x0504),
+    (1255, Some("windows-1255"), 0x0505),
+    (1256, Some("windows-1256"), 0x0506),
+    (1257, Some("windows-1257"), 0x0507),
+    (1258, Some("windows-1258"), 0x0508),
+    (1361, None, 0x0510),
+    (28591, Some("iso-8859-1"), string::encoding::ISO_LATIN_1),
+    (28592, Some("iso-8859-2"), 0x0202),
+    (28593, Some("iso-8859-3"), 0x0203),
+    (28594, Some("iso-8859-4"), 0x0204),
+    (28595, Some("iso-8859-5"), 0x0205),
+    (28596, Some("iso-8859-6"), 0x0206),
+    (28597, Some("iso-8859-7"), 0x0207),
+    (28598, Some("iso-8859-8"), 0x0208),
+    (28599, Some("iso-8859-9"), 0x0209),
+    (28605, Some("iso-8859-15"), 0x020f),
+    (437, Some("ibm437"), 0x0400),
+    (737, None, 0x0405),
+    (775, None, 0x0406),
+    (850, Some("ibm850"), 0x0410),
+    (851, None, 0x0411),
+    (852, Some("ibm852"), 0x0412),
+    (855, None, 0x0413),
+    (857, None, 0x0414),
+    (860, None, 0x0415),
+    (861, None, 0x0416),
+    (862, None, 0x0417),
+    (863, None, 0x0418),
+    (864, None, 0x0419),
+    (865, None, 0x041a),
+    (866, Some("ibm866"), 0x041b),
+    (869, None, 0x041c),
+    (874, None, 0x041d),
+    (932, None, 0x0420),
+    (936, Some("gbk"), 0x0421),
+    (949, Some("ks_c_5601-1987"), 0x0422),
+    (950, None, 0x0423),
+    (20866, Some("koi8-r"), 0x0a02),
+    (21866, Some("koi8-u"), 0x0a08),
+    (50221, Some("iso-2022-jp"), 0x0820),
+    (50227, Some("iso-2022-cn"), 0x0830),
+    (50225, Some("iso-2022-kr"), 0x0840),
+    (51932, Some("euc-jp"), 0x0920),
+    (51936, Some("gb2312"), 0x0930),
+    (51950, Some("euc-tw"), 0x0931),
+    (51949, Some("euc-kr"), 0x0940),
+    (54936, Some("gb18030"), 0x0632),
+    (52936, Some("hz-gb-2312"), 0x0a05),
+    (37, Some("ibm037"), 0x0c02),
 ];
 
 /// The bit an `NSStringEncoding` carries when it is a `CFStringEncoding` with
@@ -2514,10 +2665,37 @@ pub unsafe extern "C" fn CFStringConvertNSStringEncodingToEncoding(encoding: u64
 
 /// `CFStringEncoding CFStringConvertWindowsCodepageToEncoding(UInt32)`.
 pub unsafe extern "C" fn CFStringConvertWindowsCodepageToEncoding(codepage: u32) -> u32 {
+    const ISO_8859_CODEPAGE_BASE: u32 = 28590;
+    if (ISO_8859_CODEPAGE_BASE + 1..=ISO_8859_CODEPAGE_BASE + 16).contains(&codepage) {
+        return 0x0200 + (codepage - ISO_8859_CODEPAGE_BASE);
+    }
     NAMED_ENCODINGS
         .iter()
         .find(|(page, _, _)| *page == codepage)
         .map_or(INVALID_ENCODING, |(_, _, encoding)| *encoding)
+}
+
+pub unsafe extern "C" fn CFStringConvertEncodingToWindowsCodepage(encoding: u32) -> u32 {
+    const ENCODING_FAMILY_MASK: u32 = 0x0f00;
+    const ENCODING_BASE_MASK: u32 = 0x0fff;
+    const ISO_8859_CODEPAGE_BASE: u32 = 28590;
+    const UTF7: u32 = 0x0400_0100;
+    match encoding & ENCODING_FAMILY_MASK {
+        0x0100 => match encoding {
+            UTF7 => 65000,
+            string::encoding::UTF8 => 65001,
+            string::encoding::UTF16 => 1200,
+            string::encoding::UTF16_BE => 1201,
+            string::encoding::UTF32 => 65005,
+            string::encoding::UTF32_BE => 65006,
+            _ => INVALID_ENCODING,
+        },
+        0x0200 => ISO_8859_CODEPAGE_BASE + (encoding & 0xff),
+        _ => NAMED_ENCODINGS
+            .iter()
+            .find(|(_, _, base)| *base == encoding & ENCODING_BASE_MASK)
+            .map_or(INVALID_ENCODING, |(page, _, _)| *page),
+    }
 }
 
 /// The encoding IANA's charset `name` means, matched the way
@@ -2533,14 +2711,17 @@ pub fn encoding_for_charset_name(name: &str) -> Option<u32> {
         "ascii" => "us-ascii",
         "latin1" | "iso_8859-1" => "iso-8859-1",
         "cp1252" => "windows-1252",
-        "sjis" | "x-sjis" => "shift_jis",
+        "sjis" | "x-sjis" | "shift_jis" => return Some(0x0a01),
+        "big5" => return Some(0x0a03),
         "utf-16" => return Some(string::encoding::UTF16),
+        "utf-16le" => return Some(string::encoding::UTF16_LE),
         "utf-32" => return Some(string::encoding::UTF32),
+        "utf-32le" => return Some(string::encoding::UTF32_LE),
         other => other,
     };
     NAMED_ENCODINGS
         .iter()
-        .find(|(_, iana, _)| *iana == name)
+        .find(|(_, iana, _)| *iana == Some(name))
         .map(|(_, _, encoding)| *encoding)
 }
 
@@ -2936,30 +3117,30 @@ pub unsafe extern "C" fn CFURLCreateWithString(
     let Ok(text) = std::str::from_utf8(&text_bytes) else {
         return std::ptr::null();
     };
-    let Some(base) = (unsafe { crate::url::as_url(base) }) else {
+    let Some(base_contents) = (unsafe { crate::url::as_url(base) }) else {
         return crate::url::new(text);
     };
     if text.contains(':') {
         return crate::url::new(text);
     }
     let absolute = if text.starts_with('/') {
-        match base.text.find("://") {
+        match base_contents.text.find("://") {
             Some(scheme_end) => {
-                let authority_end = base.text[scheme_end + 3..]
+                let authority_end = base_contents.text[scheme_end + 3..]
                     .find('/')
-                    .map_or(base.text.len(), |slash| scheme_end + 3 + slash);
-                format!("{}{text}", &base.text[..authority_end])
+                    .map_or(base_contents.text.len(), |slash| scheme_end + 3 + slash);
+                format!("{}{text}", &base_contents.text[..authority_end])
             }
             None => text.to_string(),
         }
     } else {
-        let directory_end = base
+        let directory_end = base_contents
             .text
             .rfind('/')
-            .map_or(base.text.len(), |slash| slash + 1);
-        format!("{}{text}", &base.text[..directory_end])
+            .map_or(base_contents.text.len(), |slash| slash + 1);
+        format!("{}{text}", &base_contents.text[..directory_end])
     };
-    crate::url::new(&absolute)
+    crate::url::new_relative(&absolute, text, base)
 }
 
 pub unsafe extern "C" fn CFURLGetString(url: CFTypeRef) -> CFTypeRef {
@@ -2997,6 +3178,14 @@ pub unsafe extern "C" fn CFURLCopyLastPathComponent(url: CFTypeRef) -> CFTypeRef
             .unwrap_or_default()
             .to_string()
     })
+}
+
+pub unsafe extern "C" fn CFURLCopyPathExtension(url: CFTypeRef) -> CFTypeRef {
+    unsafe { crate::url::as_url(url) }
+        .and_then(crate::url::Contents::path_extension)
+        .map_or(std::ptr::null(), |extension| {
+            string::from_bytes(extension.as_bytes(), false)
+        })
 }
 
 pub unsafe extern "C" fn CFURLCopyScheme(url: CFTypeRef) -> CFTypeRef {
@@ -3277,6 +3466,17 @@ pub unsafe extern "C" fn CFUUIDGetTypeID() -> CFTypeID {
 
 pub unsafe extern "C" fn CFUUIDCreate(_allocator: CFAllocatorRef) -> CFTypeRef {
     crate::uuid::new(crate::uuid::generate())
+}
+
+/// `CFUUIDRef CFUUIDCreateFromString(CFAllocatorRef, CFStringRef)`
+pub unsafe extern "C" fn CFUUIDCreateFromString(
+    _allocator: CFAllocatorRef,
+    text: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: a CFString or null.
+    unsafe { string::as_string(text) }
+        .and_then(|text| crate::uuid::parse_cf(&text.utf16()))
+        .map_or(std::ptr::null(), crate::uuid::new)
 }
 
 /// `CFStringRef CFUUIDCreateString(CFAllocatorRef, CFUUIDRef)`
@@ -4472,6 +4672,32 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_queries_values_and_releases_only_the_removed_pair() {
+        crate::bootstrap();
+        let (key, value, equal_value) = (text(c"key"), text(c"value"), text(c"value"));
+        let dictionary = collections::new_dictionary(
+            &[(key, value)],
+            Policy::from_key_callbacks(),
+            Policy::from_type_callbacks(),
+            true,
+        );
+        // SAFETY: all objects have a reference owned by this test.
+        unsafe {
+            assert_eq!(CFDictionaryContainsValue(dictionary, equal_value), 1);
+            assert_eq!(CFDictionaryContainsValue(dictionary, key), 0);
+            CFDictionaryRemoveValue(dictionary, equal_value);
+            assert_eq!(CFDictionaryGetCount(dictionary), 1);
+            CFDictionaryRemoveValue(dictionary, key);
+            assert_eq!(CFDictionaryContainsValue(dictionary, value), 0);
+            assert_eq!(CFGetRetainCount(key), 1);
+            assert_eq!(CFGetRetainCount(value), 1);
+            for object in [dictionary, key, value, equal_value] {
+                CFRelease(object);
+            }
+        }
+    }
+
+    #[test]
     fn replace_value_changes_only_a_present_key() {
         crate::bootstrap();
         // SAFETY: a mutable dictionary and strings this test made.
@@ -4551,6 +4777,58 @@ mod tests {
                 INVALID_ENCODING
             );
         }
+    }
+
+    #[test]
+    fn windows_code_pages_preserve_corefoundation_canonical_encodings() {
+        unsafe {
+            for (encoding, page) in [
+                (string::encoding::UTF8, 65001),
+                (string::encoding::UTF16, 1200),
+                (string::encoding::UTF16_BE, 1201),
+                (string::encoding::UTF32, 65005),
+                (string::encoding::UTF32_BE, 65006),
+                (0x0420, 932),
+                (0x0423, 950),
+                (0x0411, 851),
+                (0x0412, 852),
+                (0x0820, 50221),
+                (0x0001, 10001),
+                (0x0210, 28606),
+            ] {
+                assert_eq!(CFStringConvertEncodingToWindowsCodepage(encoding), page);
+                assert_eq!(CFStringConvertWindowsCodepageToEncoding(page), encoding);
+            }
+            for encoding in [
+                0x0a01,
+                0x0a03,
+                string::encoding::UTF16_LE,
+                string::encoding::UTF32_LE,
+                INVALID_ENCODING,
+            ] {
+                assert_eq!(
+                    CFStringConvertEncodingToWindowsCodepage(encoding),
+                    INVALID_ENCODING
+                );
+            }
+            for page in [0, 12000, 12001] {
+                assert_eq!(
+                    CFStringConvertWindowsCodepageToEncoding(page),
+                    INVALID_ENCODING
+                );
+            }
+        }
+        assert_eq!(encoding_for_charset_name("shift_jis"), Some(0x0a01));
+        assert_eq!(encoding_for_charset_name("big5"), Some(0x0a03));
+        assert_eq!(encoding_for_charset_name("ibm852"), Some(0x0412));
+        assert_eq!(
+            encoding_for_charset_name("utf-16le"),
+            Some(string::encoding::UTF16_LE)
+        );
+        assert_eq!(
+            encoding_for_charset_name("utf-32le"),
+            Some(string::encoding::UTF32_LE)
+        );
     }
 
     #[test]

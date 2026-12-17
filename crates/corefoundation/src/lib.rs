@@ -31,6 +31,7 @@ pub mod stream;
 pub mod string;
 pub mod sysconfig;
 pub mod timezone;
+mod tokenizer;
 pub mod tzif;
 pub mod url;
 pub mod urlresource;
@@ -83,6 +84,7 @@ exports::exports! {
         "CFStringGetMaximumSizeForEncoding" => api::CFStringGetMaximumSizeForEncoding,
         "CFStringGetCStringPtr" => api::CFStringGetCStringPtr,
         "CFStringGetBytes" => api::CFStringGetBytes,
+        "CFStringCreateFromExternalRepresentation" => api::CFStringCreateFromExternalRepresentation,
         "CFStringCreateExternalRepresentation" => api::CFStringCreateExternalRepresentation,
         "CFStringCompare" => api::CFStringCompare,
         "CFStringHasPrefix" => api::CFStringHasPrefix,
@@ -109,6 +111,8 @@ exports::exports! {
         "CFStringAppend" => api::CFStringAppend,
         "CFStringInsert" => api::CFStringInsert,
         "CFStringDelete" => api::CFStringDelete,
+        "CFStringTrim" => api::CFStringTrim,
+        "CFStringTrimWhitespace" => api::CFStringTrimWhitespace,
         "CFStringAppendCString" => api::CFStringAppendCString,
         "CFStringReplace" => api::CFStringReplace,
         "CFStringReplaceAll" => api::CFStringReplaceAll,
@@ -145,8 +149,10 @@ exports::exports! {
         "CFDictionaryApplyFunction" => api::CFDictionaryApplyFunction,
         "CFDictionaryGetValueIfPresent" => api::CFDictionaryGetValueIfPresent,
         "CFDictionaryContainsKey" => api::CFDictionaryContainsKey,
+        "CFDictionaryContainsValue" => api::CFDictionaryContainsValue,
         "CFDictionaryGetKeysAndValues" => api::CFDictionaryGetKeysAndValues,
         "CFDictionaryAddValue" => api::CFDictionaryAddValue,
+        "CFDictionaryRemoveValue" => api::CFDictionaryRemoveValue,
         "CFNumberGetType" => api::CFNumberGetType,
         "CFNumberIsFloatType" => api::CFNumberIsFloatType,
         "CFNumberGetByteSize" => api::CFNumberGetByteSize,
@@ -160,6 +166,7 @@ exports::exports! {
         "CFDataReplaceBytes" => api::CFDataReplaceBytes,
         "CFUUIDGetTypeID" => api::CFUUIDGetTypeID,
         "CFUUIDCreate" => api::CFUUIDCreate,
+        "CFUUIDCreateFromString" => api::CFUUIDCreateFromString,
         "CFUUIDCreateFromUUIDBytes" => api::CFUUIDCreateFromUUIDBytes,
         "CFUUIDGetUUIDBytes" => api::CFUUIDGetUUIDBytes,
         "CFUUIDCreateString" => api::CFUUIDCreateString,
@@ -185,6 +192,7 @@ exports::exports! {
         "CFURLCopyAbsoluteURL" => api::CFURLCopyAbsoluteURL,
         "CFURLCopyPath" => api::CFURLCopyPath,
         "CFURLCopyLastPathComponent" => api::CFURLCopyLastPathComponent,
+        "CFURLCopyPathExtension" => api::CFURLCopyPathExtension,
         "CFURLCopyScheme" => api::CFURLCopyScheme,
         "CFURLCopyHostName" => api::CFURLCopyHostName,
         "CFURLGetPortNumber" => api::CFURLGetPortNumber,
@@ -243,6 +251,7 @@ exports::exports! {
         "CFDataGetBytes" => api::CFDataGetBytes,
         "CFStringGetSystemEncoding" => api::CFStringGetSystemEncoding,
         "CFStringConvertWindowsCodepageToEncoding" => api::CFStringConvertWindowsCodepageToEncoding,
+        "CFStringConvertEncodingToWindowsCodepage" => api::CFStringConvertEncodingToWindowsCodepage,
         "CFStringConvertEncodingToNSStringEncoding" => api::CFStringConvertEncodingToNSStringEncoding,
         "CFStringConvertNSStringEncodingToEncoding" => api::CFStringConvertNSStringEncodingToEncoding,
         "CFStringConvertIANACharSetNameToEncoding" => api::CFStringConvertIANACharSetNameToEncoding,
@@ -262,6 +271,7 @@ exports::exports! {
         "CFRunLoopGetNextTimerFireDate" => api::CFRunLoopGetNextTimerFireDate,
     }
     groups {
+        tokenizer,
         decl,
         calendar,
         preferences,
@@ -782,6 +792,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trimming_repeated_strings_matches_whole_prefixes_then_suffixes() {
+        bootstrap();
+        for (source, pattern, expected) in [
+            ("* * * *abc * ", "* ", "*abc "),
+            ("ababcabab", "ab", "c"),
+            ("ababa", "aba", "ba"),
+            ("abc", "", "abc"),
+            ("xyzxyz", "xyz", ""),
+            ("😀中😀😀", "😀", "中"),
+        ] {
+            let original = string::from_bytes(source.as_bytes(), false);
+            let trim = string::from_bytes(pattern.as_bytes(), false);
+            unsafe {
+                let target = api::CFStringCreateMutableCopy(std::ptr::null(), 0, original);
+                api::CFStringTrim(target, trim);
+                assert_eq!(
+                    string::as_string(target).unwrap().utf8(),
+                    expected.as_bytes()
+                );
+                api::CFStringTrim(original, trim);
+                assert_eq!(
+                    string::as_string(original).unwrap().utf8(),
+                    source.as_bytes()
+                );
+                api::CFRelease(target);
+                api::CFRelease(trim);
+                api::CFRelease(original);
+            }
+        }
+    }
+
+    #[test]
+    fn trimming_whitespace_includes_line_breaks_and_zero_width_spaces() {
+        bootstrap();
+        for (input, expected) in [
+            ("\t\nabc def\r ", "abc def"),
+            ("\u{200b}中\u{3000}文\u{2029}\u{00a0}", "中\u{3000}文"),
+            ("\u{0085}\u{2028}", ""),
+            (" \u{feff}\0 ", "\u{feff}\0"),
+        ] {
+            let target = string::new_mutable();
+            unsafe {
+                string::set_bytes(target, input.as_bytes());
+                api::CFStringTrimWhitespace(target);
+                assert_eq!(
+                    string::as_string(target).unwrap().utf8(),
+                    expected.as_bytes()
+                );
+                api::CFRelease(target);
+            }
+        }
+    }
+
+    #[test]
+    fn trimming_preserves_unpaired_surrogates_and_allows_self_aliasing() {
+        bootstrap();
+        let target = string::new_mutable();
+        let marker = string::from_utf16(&[0xd800]);
+        unsafe {
+            string::set_utf16(target, &[0xd800, 0xd801, 0xd800]);
+            api::CFStringTrim(target, marker);
+            assert_eq!(string::as_string(target).unwrap().utf16(), [0xd801]);
+            api::CFStringTrim(target, target);
+            assert_eq!(api::CFStringGetLength(target), 0);
+            api::CFRelease(marker);
+            api::CFRelease(target);
+        }
+    }
+
     /// Case mapping is Unicode's, in whichever representation the string has,
     /// and only a mutable string is rewritten.
     #[test]
@@ -913,6 +993,99 @@ mod tests {
         let marked: Vec<u8> = [0, 0, 0xFE, 0xFF].into_iter().chain(be32).collect();
         assert_eq!(read(&marked, string::encoding::UTF32), text);
         assert_eq!(read(&be16, string::encoding::UTF16_BE), text);
+    }
+
+    #[test]
+    fn external_strings_honor_byte_order_marks_and_explicit_encodings() {
+        use string::encoding::{UTF8, UTF16, UTF16_BE, UTF32};
+        bootstrap();
+        for (encoding, bytes, expected) in [
+            (UTF8, b"\xef\xbb\xbfA\0B".as_slice(), "A\0B"),
+            (UTF16, b"\xff\xfeA\0", "A"),
+            (UTF16, b"\0A", "A"),
+            (UTF16_BE, b"\xfe\xff\0A", "\u{feff}A"),
+            (UTF32, b"\0\0\xfe\xff\0\0\0A", "A"),
+            (UTF32, b"\0\0\0A", "A"),
+            (UTF8, b"", ""),
+        ] {
+            let data = collections::new_data(bytes.to_vec());
+            unsafe {
+                let decoded =
+                    api::CFStringCreateFromExternalRepresentation(std::ptr::null(), data, encoding);
+                api::CFRelease(data);
+                assert_eq!(
+                    string::as_string(decoded).unwrap().utf8(),
+                    expected.as_bytes()
+                );
+                api::CFRelease(decoded);
+            }
+        }
+    }
+
+    #[test]
+    fn external_utf8_substrings_use_utf16_offsets() {
+        bootstrap();
+        let data = collections::new_data("\u{4e2d}\u{1f3a9}B".as_bytes().to_vec());
+        unsafe {
+            let decoded = api::CFStringCreateFromExternalRepresentation(
+                std::ptr::null(),
+                data,
+                string::encoding::UTF8,
+            );
+            api::CFRelease(data);
+            assert_eq!(api::CFStringGetLength(decoded), 4);
+            let pair = api::CFStringCreateWithSubstring(std::ptr::null(), decoded, 1, 2);
+            assert_eq!(
+                string::as_string(pair).unwrap().utf8(),
+                "\u{1f3a9}".as_bytes()
+            );
+            api::CFRelease(pair);
+            api::CFRelease(decoded);
+        }
+    }
+
+    #[test]
+    fn external_strings_reject_undecodable_data() {
+        use string::encoding::{ASCII, UTF8, UTF32_BE};
+        bootstrap();
+        for (encoding, bytes) in [
+            (UTF8, b"\xc0\x80".as_slice()),
+            (ASCII, b"\xff"),
+            (UTF32_BE, b"\x00\x11\x00\x00"),
+            (u32::MAX, b"abc"),
+        ] {
+            let data = collections::new_data(bytes.to_vec());
+            unsafe {
+                let decoded =
+                    api::CFStringCreateFromExternalRepresentation(std::ptr::null(), data, encoding);
+                assert!(decoded.is_null());
+                api::CFRelease(data);
+            }
+        }
+    }
+
+    #[test]
+    fn external_strings_round_trip_non_bmp_text_and_embedded_nuls() {
+        use string::encoding::{UTF8, UTF16, UTF16_LE, UTF32, UTF32_BE};
+        bootstrap();
+        let text = "A\0\u{1f3a9}".as_bytes();
+        let original = string::from_bytes(text, false);
+        for encoding in [UTF8, UTF16, UTF16_LE, UTF32, UTF32_BE] {
+            unsafe {
+                let data = api::CFStringCreateExternalRepresentation(
+                    std::ptr::null(),
+                    original,
+                    encoding,
+                    0,
+                );
+                let decoded =
+                    api::CFStringCreateFromExternalRepresentation(std::ptr::null(), data, encoding);
+                assert_eq!(string::as_string(decoded).unwrap().utf8(), text);
+                api::CFRelease(decoded);
+                api::CFRelease(data);
+            }
+        }
+        unsafe { api::CFRelease(original) };
     }
 
     /// `CFStringGetBytes` in UTF-16: the byte order the encoding names, a mark

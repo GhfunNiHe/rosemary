@@ -188,6 +188,12 @@ To run a guest in a prefix of its own for separate saves/preferences:
 ROSEMARY_PREFIX=~/prefixes/game rosemary run ~/games/Foo.app/Contents/MacOS/Foo
 ```
 
+Application groups share `~/Library/Group Containers/<group-identifier>` within
+the prefix. The built-in `NSFileManager` creates the group directory and its
+`Library/Application Support`, `Library/Caches`, and `Library/Preferences`
+subdirectories with mode `0700`. Rosemary does not check application-group
+entitlements.
+
 ### The Darwin base
 
 A prefix also holds a **base**: the [MiniDarwin](https://github.com/V3L0C1T13S/minidarwin)

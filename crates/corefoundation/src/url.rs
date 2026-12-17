@@ -166,6 +166,35 @@ impl Contents {
         percent_decode(trim_trailing_slash(self.encoded_path()), b"/\0")
     }
 
+    pub fn path_extension(&self) -> Option<String> {
+        let source = self
+            .reference_target
+            .as_deref()
+            .or(self.relative.as_deref())
+            .unwrap_or(&self.text);
+        let source = Contents::bare(source);
+        let path = source.encoded_path();
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let component = percent_decode(path.rsplit('/').next().unwrap_or_default(), b"");
+        let (stem, extension) = component.rsplit_once('.')?;
+        if stem.is_empty()
+            || extension.is_empty()
+            || extension.chars().any(|character| {
+                matches!(
+                    character,
+                    ' ' | '/'
+                        | '\u{061c}'
+                        | '\u{200e}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+            })
+        {
+            return None;
+        }
+        Some(extension.to_string())
+    }
+
     /// Delete only the final extension, preserving the other URL components.
     pub fn deleting_path_extension(&self) -> String {
         let range = self.path_range();
@@ -316,6 +345,7 @@ pub fn new_relative(absolute: &str, relative: &str, base: CFTypeRef) -> CFTypeRe
 }
 
 /// A file reference URL naming the file at `target` (a file URL's text).
+// FIXME (ACCURACY): The cached path does not follow renames or survive serialization.
 pub fn new_file_reference(id: &str, target: &str) -> CFTypeRef {
     let url = new(&format!("file:///.file/id={id}"));
     // SAFETY: `url` is a URL `new` just made, with live contents.
@@ -374,6 +404,80 @@ pub unsafe fn as_url<'a>(url: CFTypeRef) -> Option<&'a Contents> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extensions_use_the_decoded_last_component_and_reject_invalid_suffixes() {
+        crate::bootstrap();
+        for (text, expected) in [
+            ("file:///tmp/report.docx", Some("docx")),
+            ("https://example.com/a.tar.gz?x=.txt#b.pdf", Some("gz")),
+            ("file:///tmp/archive.zip/", Some("zip")),
+            ("file:///tmp/archive.zip//", None),
+            ("file:///tmp/.hidden", None),
+            ("file:///tmp/.hidden.txt", Some("txt")),
+            ("file:///tmp/name.", None),
+            ("file:///tmp/name", None),
+            ("file:///tmp/name%2Etxt", Some("txt")),
+            ("file:///tmp/name.%E4%B8%AD", Some("中")),
+            ("file:///tmp/name.%20txt", None),
+            ("file:///tmp/name.txt%2Fmore", None),
+            ("file:///tmp/name.%E2%80%AEtxt", None),
+            ("file:///tmp/%2Ehidden", None),
+            ("file:///tmp/%2F.txt", Some("txt")),
+            ("file:///", None),
+            ("https://example.com?x=.txt", None),
+        ] {
+            let url = new(text);
+            unsafe {
+                let extension = crate::api::CFURLCopyPathExtension(url);
+                let actual = crate::string::as_string(extension)
+                    .map(|string| String::from_utf8(string.utf8()).unwrap());
+                assert_eq!(actual.as_deref(), expected, "{text}");
+                crate::api::CFRelease(extension);
+                crate::api::CFRelease(url);
+            }
+        }
+    }
+
+    #[test]
+    fn extensions_use_relative_paths_and_file_reference_targets() {
+        crate::bootstrap();
+        let base = new("https://example.com/base.txt");
+        for (absolute, relative, expected) in [
+            ("https://example.com/child.md", "child.md", Some("md")),
+            ("https://example.com/base.txt#anchor", "#anchor", None),
+            ("https://example.com/base.txt?query", "?query", None),
+        ] {
+            let url = new_relative(absolute, relative, base);
+            unsafe {
+                assert_eq!(as_url(url).unwrap().path_extension().as_deref(), expected);
+                crate::api::CFRelease(url);
+            }
+        }
+        for (reference, expected) in [
+            ("child.md", Some("md")),
+            ("#anchor", None),
+            ("?query", None),
+        ] {
+            let text = crate::string::from_bytes(reference.as_bytes(), false);
+            unsafe {
+                let url = crate::api::CFURLCreateWithString(std::ptr::null(), text, base);
+                assert_eq!(as_url(url).unwrap().path_extension().as_deref(), expected);
+                crate::api::CFRelease(url);
+                crate::api::CFRelease(text);
+            }
+        }
+        let reference = new_file_reference("123.456", "file:///tmp/report.docx");
+        unsafe {
+            assert_eq!(
+                as_url(reference).unwrap().path_extension().as_deref(),
+                Some("docx")
+            );
+            assert!(crate::api::CFURLCopyPathExtension(std::ptr::null()).is_null());
+            crate::api::CFRelease(reference);
+            crate::api::CFRelease(base);
+        }
+    }
 
     #[test]
     fn file_urls_separate_suffixes_and_preserve_escaped_separators() {

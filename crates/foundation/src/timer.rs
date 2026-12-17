@@ -178,7 +178,8 @@ unsafe extern "C" fn time_interval_since_now(receiver: Id, _sel: Sel) -> f64 {
 }
 
 unsafe extern "C" fn time_interval_since_date(receiver: Id, _sel: Sel, other: Id) -> f64 {
-    date_of(receiver) - date_of(other)
+    // SAFETY: both arguments are NSDate objects.
+    unsafe { cf::CFDateGetTimeIntervalSinceDate(receiver, other) }
 }
 
 unsafe extern "C" fn time_interval_since_1970(receiver: Id, _sel: Sel) -> f64 {
@@ -673,11 +674,16 @@ pub mod cf {
         super::date_of(date)
     }
 
+    pub(super) unsafe extern "C" fn CFDateGetTimeIntervalSinceDate(date: Id, other: Id) -> f64 {
+        super::date_of(date) - super::date_of(other)
+    }
+
     exports::exports! {
         functions {
             "CFDateGetTypeID" => CFDateGetTypeID,
             "CFDateCreate" => CFDateCreate,
             "CFDateGetAbsoluteTime" => CFDateGetAbsoluteTime,
+            "CFDateGetTimeIntervalSinceDate" => CFDateGetTimeIntervalSinceDate,
         }
     }
 }
@@ -689,6 +695,20 @@ mod tests {
 
     static REPEATED: AtomicUsize = AtomicUsize::new(0);
     static ONCE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn cf_date_interval_preserves_sign_and_fractional_seconds() {
+        crate::bootstrap();
+        let earlier = make_date(-0.5);
+        let later = make_date(0.75);
+        // SAFETY: both dates are retained until the end of the test.
+        unsafe {
+            assert_eq!(cf::CFDateGetTimeIntervalSinceDate(earlier, later), -1.25);
+            assert_eq!(cf::CFDateGetTimeIntervalSinceDate(later, earlier), 1.25);
+        }
+        objc::arc::release(earlier);
+        objc::arc::release(later);
+    }
 
     unsafe extern "C" fn repeated(_receiver: Id, _sel: Sel, _timer: Id) {
         REPEATED.fetch_add(1, Ordering::SeqCst);

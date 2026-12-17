@@ -159,6 +159,10 @@ fn apple_framework(identifier: &str) -> Option<String> {
 }
 
 impl Layout {
+    fn shared_support(&self) -> PathBuf {
+        self.contents.join("SharedSupport")
+    }
+
     /// The bundle `executable` is inside, or `None` for a loose binary.
     pub fn enclosing(executable: &Path) -> Option<Layout> {
         // Absolute, always. Apple's `-bundlePath` is, and a program that joins
@@ -616,6 +620,13 @@ pub mod cf {
     unsafe extern "C" fn CFBundleCopyPrivateFrameworksURL(bundle: Id) -> Id {
         match layout(bundle) {
             Some(bundle) => file_url(&bundle.frameworks, true),
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    unsafe extern "C" fn CFBundleCopySharedSupportURL(bundle: Id) -> Id {
+        match layout(bundle) {
+            Some(bundle) => file_url(&bundle.shared_support(), true),
             None => std::ptr::null_mut(),
         }
     }
@@ -1131,6 +1142,7 @@ pub mod cf {
             "CFBundleCopyBundleURL" => CFBundleCopyBundleURL,
             "CFBundleCopyResourcesDirectoryURL" => CFBundleCopyResourcesDirectoryURL,
             "CFBundleCopyPrivateFrameworksURL" => CFBundleCopyPrivateFrameworksURL,
+            "CFBundleCopySharedSupportURL" => CFBundleCopySharedSupportURL,
             "CFBundleCopyBuiltInPlugInsURL" => CFBundleCopyBuiltInPlugInsURL,
             "CFBundleCopyBundleLocalizations" => CFBundleCopyBundleLocalizations,
             "CFBundleCopyLocalizationsForPreferences" => CFBundleCopyLocalizationsForPreferences,
@@ -2004,8 +2016,6 @@ pub(crate) mod class {
         }))
     }
 
-    const SHARED_SUPPORT: &str = "SharedSupport";
-
     unsafe extern "C" fn private_frameworks_path(receiver: Id, _sel: Sel) -> Id {
         path(unsafe { layout_of(receiver) }.map(|b| b.frameworks.clone()))
     }
@@ -2028,11 +2038,11 @@ pub(crate) mod class {
     /// `Contents/SharedSupport`, answered whether or not it exists, as
     /// CFBundle answers.
     unsafe extern "C" fn shared_support_path(receiver: Id, _sel: Sel) -> Id {
-        path(unsafe { layout_of(receiver) }.map(|b| b.contents.join(SHARED_SUPPORT)))
+        path(unsafe { layout_of(receiver) }.map(super::Layout::shared_support))
     }
 
     unsafe extern "C" fn shared_support_url(receiver: Id, _sel: Sel) -> Id {
-        url(unsafe { layout_of(receiver) }.map(|b| b.contents.join(SHARED_SUPPORT)))
+        url(unsafe { layout_of(receiver) }.map(super::Layout::shared_support))
     }
 
     unsafe extern "C" fn bundle_identifier(receiver: Id, _sel: Sel) -> Id {

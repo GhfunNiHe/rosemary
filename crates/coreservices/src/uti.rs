@@ -3,10 +3,10 @@
 //! same kind of data, plus the `kUT*` / `kLS*` `CFStringRef` constant cells
 //! `CoreServices.framework` exports.
 //!
-//! Only a table of the common types; Launch Services' database of every
-//! installed application's declarations has no counterpart here. A tag the
-//! table lacks gets a dynamic identifier, as Apple's does, which converts back
-//! to the tag it came from.
+//! Common types and the current application's Info.plist declarations are
+//! available. Launch Services' database of other installed applications has no
+//! counterpart here. An unknown tag gets a dynamic identifier that converts
+//! back to the tag it came from.
 
 use std::ffi::c_void;
 
@@ -14,9 +14,65 @@ use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
 use corefoundation::string::encoding;
 
-pub(crate) use corefoundation::uti::{
-    FILENAME_EXTENSION, MIME_TYPE, OS_TYPE, identifier_for, tag_for,
-};
+pub(crate) use corefoundation::uti::{FILENAME_EXTENSION, MIME_TYPE, OS_TYPE};
+
+fn tags<'declaration>(
+    declaration: &'declaration corefoundation::plist::Value,
+    tag_class: &str,
+) -> impl Iterator<Item = &'declaration str> {
+    use corefoundation::plist::Value;
+    let value = declaration
+        .get("UTTypeTagSpecification")
+        .and_then(|tags| tags.get(tag_class));
+    value.and_then(Value::as_str).into_iter().chain(
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+    )
+}
+
+fn declared_identifier_for(
+    info: &corefoundation::plist::Value,
+    tag_class: &str,
+    tag: &str,
+) -> Option<String> {
+    crate::uttype::declarations(info).find_map(|declaration| {
+        let identifier = declaration.get("UTTypeIdentifier")?.as_str()?;
+        crate::uttype::declaration_in(info, identifier)?;
+        tags(declaration, tag_class)
+            .any(|declared| {
+                if tag_class == OS_TYPE {
+                    declared == tag
+                } else {
+                    declared.eq_ignore_ascii_case(tag)
+                }
+            })
+            .then(|| identifier.to_ascii_lowercase())
+    })
+}
+
+pub(crate) fn identifier_for(tag_class: &str, tag: &str) -> Option<String> {
+    let system = corefoundation::uti::identifier_for(tag_class, tag)?;
+    if !system.starts_with(corefoundation::uti::DYNAMIC) {
+        return Some(system);
+    }
+    foundation::bundle::main()
+        .and_then(|bundle| declared_identifier_for(&bundle.info, tag_class, tag))
+        .or(Some(system))
+}
+
+pub(crate) fn tag_for(identifier: &str, tag_class: &str) -> Option<String> {
+    if identifier.starts_with(corefoundation::uti::DYNAMIC) {
+        return corefoundation::uti::tag_for(identifier, tag_class);
+    }
+    corefoundation::uti::tag_for(&identifier.to_ascii_lowercase(), tag_class).or_else(|| {
+        tags(crate::uttype::declaration(identifier)?, tag_class)
+            .next()
+            .map(str::to_string)
+    })
+}
 
 const PASTEBOARD_TYPE: &str = "com.apple.nspasteboard-type";
 
@@ -351,9 +407,7 @@ pub unsafe extern "C" fn UTTypeEqual(first: *const c_void, second: *const c_void
 
 /// `Boolean UTTypeConformsTo(CFStringRef inUTI, CFStringRef inConformsToUTI)`
 ///
-/// Against the declared types' table, so a type only an application declares
-/// (which Launch Services would know from that application) conforms only
-/// to itself, as on a Mac without that application.
+/// Includes the current application's declared conformance hierarchy.
 pub unsafe extern "C" fn UTTypeConformsTo(identifier: *const c_void, other: *const c_void) -> u8 {
     match (read(identifier), read(other)) {
         (Some(identifier), Some(other)) => u8::from(crate::uttype::conforms(&identifier, &other)),
@@ -425,7 +479,10 @@ pub unsafe extern "C" fn UTTypeCopyDescription(identifier: *const c_void) -> *co
         .find(|(id, _)| id.eq_ignore_ascii_case(&identifier))
     {
         Some((_, text)) => make(text),
-        None => std::ptr::null(),
+        None => crate::uttype::declaration(&identifier)
+            .and_then(|declaration| declaration.get("UTTypeDescription"))
+            .and_then(corefoundation::plist::Value::as_str)
+            .map_or(std::ptr::null(), make),
     }
 }
 
@@ -463,7 +520,10 @@ pub unsafe extern "C" fn UTTypeCopyDeclaration(identifier: *const c_void) -> *co
         .chain(corefoundation::uti::TYPES.iter().map(|row| row.0))
         .find(|id| id.eq_ignore_ascii_case(&requested));
     let Some(canonical) = canonical else {
-        return std::ptr::null();
+        return crate::uttype::declaration(&requested).map_or(std::ptr::null(), |declaration| {
+            let object = foundation::objectify::object(declaration, "UTType declaration");
+            unsafe { corefoundation::api::CFRetain(object as CFTypeRef) }
+        });
     };
 
     let mut top: Vec<(CFTypeRef, CFTypeRef)> = vec![(make("UTTypeIdentifier"), make(canonical))];
@@ -519,6 +579,43 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_tags_accept_strings_and_arrays_with_exported_precedence() {
+        let info = corefoundation::plist::parse(br#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>UTExportedTypeDeclarations</key><array>
+                <dict><key>UTTypeIdentifier</key><string>org.example.document</string>
+                    <key>UTTypeTagSpecification</key><dict>
+                        <key>public.filename-extension</key><array><string>example</string><string>exm</string></array>
+                        <key>public.mime-type</key><string>application/x-example</string>
+                        <key>com.apple.ostype</key><string>ExMP</string>
+                    </dict></dict>
+            </array>
+            <key>UTImportedTypeDeclarations</key><array>
+                <dict><key>UTTypeIdentifier</key><string>org.example.competitor</string>
+                    <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><string>example</string></dict></dict>
+            </array>
+        </dict></plist>"#).unwrap();
+        for (class, tag) in [
+            (FILENAME_EXTENSION, "EXM"),
+            (MIME_TYPE, "application/x-example"),
+            (OS_TYPE, "ExMP"),
+        ] {
+            assert_eq!(
+                declared_identifier_for(&info, class, tag).as_deref(),
+                Some("org.example.document")
+            );
+        }
+        assert_eq!(
+            declared_identifier_for(&info, FILENAME_EXTENSION, "example").as_deref(),
+            Some("org.example.document")
+        );
+        assert_eq!(declared_identifier_for(&info, OS_TYPE, "exmp"), None);
+        assert_eq!(
+            declared_identifier_for(&info, FILENAME_EXTENSION, "missing"),
+            None
+        );
+    }
 
     #[test]
     fn ostype_strings_round_trip_ascii_padding_and_mac_roman() {

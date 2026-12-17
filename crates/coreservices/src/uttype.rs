@@ -3,15 +3,16 @@
 //!
 //! One object per identifier, kept for the process, so identity is equality and
 //! `NSObject`'s `-isEqual:` and `-hash` are already right. The types are the
-//! ones [`crate::uti`] knows plus the hierarchy below; an identifier outside
-//! both is undeclared, and `+typeWithIdentifier:` answers nil for it as Apple's
-//! does.
+//! ones [`crate::uti`] knows, the hierarchy below, and the current application's
+//! Info.plist declarations. `+typeWithIdentifier:` answers nil for undeclared
+//! identifiers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
 use corefoundation::base::CFTypeRef;
+use corefoundation::plist::Value;
 use objc::class::Class;
 use objc::object::Id;
 use objc::sel::Sel;
@@ -174,10 +175,44 @@ fn class() -> &'static Class {
 }
 
 pub(crate) fn is_declared(identifier: &str) -> bool {
-    CONFORMS.iter().any(|(id, _)| *id == identifier)
+    CONFORMS
+        .iter()
+        .any(|(id, _)| id.eq_ignore_ascii_case(identifier))
         || corefoundation::uti::TYPES
             .iter()
-            .any(|row| row.0 == identifier)
+            .any(|row| row.0.eq_ignore_ascii_case(identifier))
+        || declaration(identifier).is_some()
+}
+
+pub(crate) fn declarations(info: &Value) -> impl Iterator<Item = &Value> {
+    ["UTExportedTypeDeclarations", "UTImportedTypeDeclarations"]
+        .into_iter()
+        .filter_map(|key| info.get(key).and_then(Value::as_array))
+        .flatten()
+}
+
+pub(crate) fn declaration_in<'info>(info: &'info Value, identifier: &str) -> Option<&'info Value> {
+    declarations(info).find(|declaration| {
+        declaration
+            .get("UTTypeIdentifier")
+            .and_then(Value::as_str)
+            .is_some_and(|declared| {
+                valid_identifier(declared) && declared.eq_ignore_ascii_case(identifier)
+            })
+    })
+}
+
+pub(crate) fn declaration(identifier: &str) -> Option<&'static Value> {
+    declaration_in(&foundation::bundle::main()?.info, identifier)
+}
+
+fn valid_identifier(identifier: &str) -> bool {
+    !identifier.is_empty()
+        && identifier.chars().all(|character| {
+            !character.is_ascii()
+                || character.is_ascii_alphanumeric()
+                || matches!(character, '.' | '-')
+        })
 }
 
 /// The one object for `identifier`, made on first use and never freed.
@@ -201,8 +236,15 @@ fn intern(identifier: &str) -> Id {
 /// The type for `identifier`, or nil for one that is neither declared nor
 /// dynamic.
 fn lookup(identifier: &str) -> Id {
-    match is_declared(identifier) || identifier.starts_with(corefoundation::uti::DYNAMIC) {
-        true => intern(identifier),
+    if identifier.starts_with(corefoundation::uti::DYNAMIC) {
+        return intern(identifier);
+    }
+    if !valid_identifier(identifier) {
+        return std::ptr::null_mut();
+    }
+    let identifier = identifier.to_ascii_lowercase();
+    match is_declared(&identifier) {
+        true => intern(&identifier),
         false => std::ptr::null_mut(),
     }
 }
@@ -231,16 +273,116 @@ unsafe fn text(text: Id) -> Option<String> {
 /// Whether `identifier` is `other` (matched ASCII-case-insensitively, as UTIs
 /// are) or reaches it through [`CONFORMS`].
 pub(crate) fn conforms(identifier: &str, other: &str) -> bool {
-    identifier.eq_ignore_ascii_case(other)
-        || CONFORMS
-            .iter()
-            .find(|(id, _)| id.eq_ignore_ascii_case(identifier))
-            .is_some_and(|(_, parents)| parents.iter().any(|parent| conforms(parent, other)))
+    conforms_in(
+        foundation::bundle::main().map(|bundle| &bundle.info),
+        identifier,
+        other,
+    )
+}
+
+fn conforms_in(info: Option<&Value>, identifier: &str, other: &str) -> bool {
+    let mut pending = vec![identifier.to_ascii_lowercase()];
+    let mut visited = HashSet::new();
+    while let Some(identifier) = pending.pop() {
+        if identifier.eq_ignore_ascii_case(other) {
+            return true;
+        }
+        if !visited.insert(identifier.clone()) {
+            continue;
+        }
+        if let Some((_, parents)) = CONFORMS.iter().find(|(id, _)| *id == identifier) {
+            pending.extend(parents.iter().map(|parent| parent.to_ascii_lowercase()));
+        }
+        if let Some(parents) = info
+            .and_then(|info| declaration_in(info, &identifier))
+            .and_then(|declaration| declaration.get("UTTypeConformsTo"))
+        {
+            match parents {
+                Value::String(parent) => pending.push(parent.to_ascii_lowercase()),
+                Value::Array(parents) => pending.extend(
+                    parents
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_ascii_lowercase),
+                ),
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 unsafe extern "C" fn type_with_identifier(_class: Id, _sel: Sel, identifier: Id) -> Id {
     // SAFETY: an `NSString` or nil.
     unsafe { text(identifier) }.map_or(std::ptr::null_mut(), |id| lookup(&id))
+}
+
+unsafe fn declared_type(identifier: Id, parent: Option<Id>, imported: bool) -> Id {
+    let Some(mut identifier) = (unsafe { text(identifier) }) else {
+        return std::ptr::null_mut();
+    };
+    // FIXME (ACCURACY): Declarations from other installed applications are not registered.
+    if !is_declared(&identifier) {
+        return std::ptr::null_mut();
+    }
+    let found = lookup(&identifier);
+    if found.is_null() {
+        return found;
+    }
+    let expected = match parent {
+        Some(parent) => {
+            if parent.is_null()
+                || !unsafe { corefoundation::base::is_kind_of(parent as CFTypeRef, class()) }
+            {
+                return std::ptr::null_mut();
+            }
+            Some(unsafe { identifier_of(parent) })
+        }
+        None => None,
+    };
+    let allowed = |identifier: &str| match &expected {
+        Some(parent) => conforms(identifier, parent),
+        None => conforms(identifier, "public.data") || conforms(identifier, "com.apple.package"),
+    };
+    if !allowed(&identifier) {
+        return std::ptr::null_mut();
+    }
+    if imported
+        && let Some(extension) = crate::uti::tag_for(&identifier, crate::uti::FILENAME_EXTENSION)
+        && let Some(preferred) =
+            crate::uti::identifier_for(crate::uti::FILENAME_EXTENSION, &extension)
+        && is_declared(&preferred)
+        && allowed(&preferred)
+    {
+        identifier = preferred;
+    }
+    lookup(&identifier)
+}
+
+unsafe extern "C" fn imported_type(_class: Id, _sel: Sel, identifier: Id) -> Id {
+    unsafe { declared_type(identifier, None, true) }
+}
+
+unsafe extern "C" fn exported_type(_class: Id, _sel: Sel, identifier: Id) -> Id {
+    unsafe { declared_type(identifier, None, false) }
+}
+
+unsafe extern "C" fn imported_conforming_type(
+    _class: Id,
+    _sel: Sel,
+    identifier: Id,
+    parent: Id,
+) -> Id {
+    unsafe { declared_type(identifier, Some(parent), true) }
+}
+
+unsafe extern "C" fn exported_conforming_type(
+    _class: Id,
+    _sel: Sel,
+    identifier: Id,
+    parent: Id,
+) -> Id {
+    unsafe { declared_type(identifier, Some(parent), false) }
 }
 
 unsafe extern "C" fn type_with_extension(_class: Id, _sel: Sel, extension: Id) -> Id {
@@ -324,6 +466,26 @@ unsafe extern "C" fn is_declared_type(receiver: Id, _sel: Sel) -> u8 {
 fn install(class: &'static Class) {
     let meta = class.metaclass();
     for (name, imp, types) in [
+        (
+            "importedTypeWithIdentifier:",
+            imported_type as *const c_void,
+            c"@24@0:8@16",
+        ),
+        (
+            "exportedTypeWithIdentifier:",
+            exported_type as *const c_void,
+            c"@24@0:8@16",
+        ),
+        (
+            "importedTypeWithIdentifier:conformingToType:",
+            imported_conforming_type as *const c_void,
+            c"@32@0:8@16@24",
+        ),
+        (
+            "exportedTypeWithIdentifier:conformingToType:",
+            exported_conforming_type as *const c_void,
+            c"@32@0:8@16@24",
+        ),
         (
             "typeWithIdentifier:",
             type_with_identifier as *const c_void,
@@ -427,5 +589,93 @@ mod tests {
         foundation::bootstrap();
         assert_eq!(lookup("public.vcard"), lookup("public.vcard"));
         assert!(lookup("org.example.undeclared").is_null());
+        assert_eq!(lookup("PUBLIC.VCARD"), lookup("public.vcard"));
+    }
+
+    #[test]
+    fn local_type_constructors_preserve_exported_and_resolve_imported_types() {
+        foundation::bootstrap();
+        let identifier = foundation::string::from_str("public.utf8-plain-text");
+        unsafe {
+            assert_eq!(
+                exported_type(std::ptr::null_mut(), std::ptr::null(), identifier),
+                lookup("public.utf8-plain-text")
+            );
+            assert_eq!(
+                imported_type(std::ptr::null_mut(), std::ptr::null(), identifier),
+                lookup("public.plain-text")
+            );
+            assert!(
+                imported_conforming_type(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    identifier,
+                    lookup("public.image")
+                )
+                .is_null()
+            );
+            assert_eq!(
+                exported_conforming_type(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    identifier,
+                    lookup("public.text")
+                ),
+                lookup("public.utf8-plain-text")
+            );
+            assert!(
+                exported_type(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut())
+                    .is_null()
+            );
+        }
+        objc::arc::release(identifier);
+        for invalid in [
+            "",
+            "org.example.bad/type",
+            "org.example.bad type",
+            "org.example.unknown",
+            "dyn.example",
+        ] {
+            let identifier = foundation::string::from_str(invalid);
+            unsafe {
+                assert!(
+                    imported_type(std::ptr::null_mut(), std::ptr::null(), identifier).is_null()
+                );
+            }
+            objc::arc::release(identifier);
+        }
+    }
+
+    #[test]
+    fn bundle_declaration_conformance_terminates_cycles_and_honors_imports() {
+        let info = corefoundation::plist::parse(br#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>UTExportedTypeDeclarations</key><array>
+                <dict><key>UTTypeIdentifier</key><string>org.example.document</string>
+                    <key>UTTypeConformsTo</key><string>org.example.parent</string></dict>
+                <dict><key>UTTypeIdentifier</key><string>org.example.cycle</string>
+                    <key>UTTypeConformsTo</key><array><string>org.example.document</string></array></dict>
+            </array>
+            <key>UTImportedTypeDeclarations</key><array>
+                <dict><key>UTTypeIdentifier</key><string>org.example.parent</string>
+                    <key>UTTypeConformsTo</key><array><string>org.example.cycle</string><string>public.text</string></array></dict>
+                <dict><key>UTTypeIdentifier</key><string>org.example.document</string>
+                    <key>UTTypeConformsTo</key><string>public.image</string></dict>
+            </array>
+        </dict></plist>"#).unwrap();
+        assert!(conforms_in(
+            Some(&info),
+            "ORG.EXAMPLE.DOCUMENT",
+            "public.data"
+        ));
+        assert!(!conforms_in(
+            Some(&info),
+            "org.example.document",
+            "public.image"
+        ));
+        assert!(!conforms_in(
+            Some(&info),
+            "org.example.document",
+            "org.example.unknown"
+        ));
     }
 }

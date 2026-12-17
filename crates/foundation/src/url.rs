@@ -397,7 +397,7 @@ unsafe extern "C" fn url_by_appending_path_component(receiver: Id, _sel: Sel, na
         return std::ptr::null_mut();
     };
     let joined = format!("{}/{name}", base.trim_end_matches('/'));
-    let directory = std::path::Path::new(&joined).is_dir();
+    let directory = prefix::ns::existing_host_path(&joined).is_dir();
     autoreleased_file_url(&joined, directory)
 }
 
@@ -465,17 +465,7 @@ unsafe extern "C" fn path_extension(receiver: Id, _sel: Sel) -> Id {
     let Some(url) = (unsafe { corefoundation::url::as_url(receiver as _) }) else {
         return std::ptr::null_mut();
     };
-    let path = url.path();
-    let component = path
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-    let extension = component
-        .rsplit_once('.')
-        .filter(|(stem, _)| !stem.is_empty())
-        .map_or("", |(_, ext)| ext);
-    autoreleased(extension)
+    autoreleased(url.path_extension().as_deref().unwrap_or_default())
 }
 
 unsafe extern "C" fn path_components(receiver: Id, _sel: Sel) -> Id {
@@ -513,16 +503,6 @@ unsafe extern "C" fn url_by_deleting_path_extension(receiver: Id, _sel: Sel) -> 
     unsafe { corefoundation::api::CFAutorelease(url) as Id }
 }
 
-fn reachability_error_code(error: &std::io::Error) -> i64 {
-    match error.raw_os_error() {
-        Some(libc::ENOENT) => 260,
-        Some(libc::EACCES | libc::EPERM) => 257,
-        Some(libc::ENAMETOOLONG | libc::EINVAL) => 258,
-        _ if error.kind() == std::io::ErrorKind::InvalidInput => 258,
-        _ => 256,
-    }
-}
-
 /// Reachability concerns the directory entry, including a dangling symlink.
 /// On success Foundation leaves the caller's error word untouched.
 unsafe extern "C" fn check_resource_is_reachable(receiver: Id, _sel: Sel, error: *mut Id) -> u8 {
@@ -544,7 +524,7 @@ unsafe extern "C" fn check_resource_is_reachable(receiver: Id, _sel: Sel, error:
     if error.is_null() {
         return 0;
     }
-    let code = reachability_error_code(&cause);
+    let code = crate::error::file_read_code(&cause);
     let description = format!("The resource at {path} could not be reached: {cause}");
     let path_value = crate::string::from_str(&path);
     let description_value = crate::string::from_str(&description);
@@ -607,6 +587,7 @@ exports::exports! {
     functions {
         "CFURLResourceIsReachable" => CFURLResourceIsReachable,
         "CFURLCheckResourceIsReachable" => CFURLResourceIsReachable,
+        "CFURLCreateFileReferenceURL" => CFURLCreateFileReferenceURL,
     }
 }
 
@@ -950,32 +931,53 @@ unsafe extern "C" fn is_file_reference_url(receiver: Id, _sel: Sel) -> u8 {
     u8::from(is_reference)
 }
 
-/// `-fileReferenceURL`: `file:///.file/id=<device>.<inode>`, which keeps naming
-/// the file across renames. nil when the file does not exist or the URL is not
-/// a file URL, as Apple answers.
+/// `-fileReferenceURL`: nil when the file does not exist or the URL is not a file URL.
 unsafe extern "C" fn file_reference_url(receiver: Id, _sel: Sel) -> Id {
+    objc::arc::autorelease(unsafe {
+        CFURLCreateFileReferenceURL(std::ptr::null_mut(), receiver, std::ptr::null_mut())
+    })
+}
+
+#[allow(non_snake_case)]
+unsafe extern "C" fn CFURLCreateFileReferenceURL(_allocator: Id, url: Id, error: *mut Id) -> Id {
+    let result = unsafe { create_file_reference(url) };
+    match result {
+        Ok(reference) => reference,
+        Err((code, description)) => {
+            if let Some(error) = unsafe { error.as_mut() } {
+                *error = crate::error::create("NSCocoaErrorDomain", code, &description, &[]);
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+unsafe fn create_file_reference(receiver: Id) -> Result<Id, (i64, String)> {
     use std::os::unix::fs::MetadataExt;
-    // SAFETY: the receiver is an `NSURL`.
-    let Some(url) =
-        (unsafe { corefoundation::url::as_url(receiver as corefoundation::base::CFTypeRef) })
-    else {
-        return std::ptr::null_mut();
+
+    const READ_UNSUPPORTED_SCHEME: i64 = 262;
+    let url = unsafe { corefoundation::url::as_url(receiver as _) };
+    let Some(url) = url.filter(|url| url.is_file_url()) else {
+        return Err((
+            READ_UNSUPPORTED_SCHEME,
+            "The URL could not be converted because it is not a file URL.".to_string(),
+        ));
     };
     if url.reference_target.is_some() {
-        return objc::arc::autorelease(objc::arc::retain(receiver));
+        return Ok(objc::arc::retain(receiver));
     }
-    let Some(path) = url.file_path() else {
-        return std::ptr::null_mut();
-    };
-    let Ok(meta) = std::fs::metadata(prefix::ns::existing_host_path(&path)) else {
-        return std::ptr::null_mut();
-    };
+    let path = url.path();
+    let meta = std::fs::metadata(prefix::ns::existing_host_path(&path)).map_err(|cause| {
+        (
+            crate::error::file_read_code(&cause),
+            format!("The resource at {path} could not be referenced: {cause}"),
+        )
+    })?;
     let target = corefoundation::url::new_file_url(&path, meta.is_dir());
-    // SAFETY: a URL this call just made.
     let target_text = unsafe { text_of(target as Id) }.unwrap_or_default();
     objc::arc::release(target as Id);
     let id = format!("{}.{}", meta.dev(), meta.ino());
-    objc::arc::autorelease(corefoundation::url::new_file_reference(&id, &target_text) as Id)
+    Ok(corefoundation::url::new_file_reference(&id, &target_text) as Id)
 }
 
 /// `-URLByResolvingSymlinksInPath`: symlinks are resolved when the path exists;
@@ -1247,21 +1249,87 @@ unsafe extern "C" fn url_copy_with_zone(receiver: Id, sel: Sel, _zone: *const ()
 #[cfg(test)]
 mod tests {
     #[test]
-    fn reachability_maps_host_failures_to_cocoa_read_errors() {
-        for (errno, expected) in [
-            (libc::ENOENT, 260),
-            (libc::EACCES, 257),
-            (libc::EPERM, 257),
-            (libc::ENAMETOOLONG, 258),
-            (libc::EINVAL, 258),
-            (libc::ENOTDIR, 256),
-            (libc::EIO, 256),
-        ] {
+    fn file_reference_creation_shares_the_foundation_path_and_owns_failure_errors() {
+        use objc::object::Id;
+
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let directory =
+            std::env::temp_dir().join(format!("rosemary-cf-file-ref-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("original.txt");
+        std::fs::write(&file, b"contents").unwrap();
+        let guest = prefix::ns::to_guest(&file).unwrap();
+        let url = corefoundation::url::new_file_url(guest.to_str().unwrap(), false) as Id;
+        let marker = crate::error::create("TestDomain", 5, "unchanged", &[]);
+        let mut error = marker;
+        unsafe {
+            let reference =
+                super::CFURLCreateFileReferenceURL(std::ptr::null_mut(), url, &mut error);
+            assert!(!reference.is_null());
+            assert_eq!(error, marker);
             assert_eq!(
-                super::reachability_error_code(&std::io::Error::from_raw_os_error(errno)),
-                expected
+                super::is_file_reference_url(reference, objc::sel::get("isFileReferenceURL")),
+                1
             );
+            let contents = corefoundation::url::as_url(reference as _).unwrap();
+            assert_eq!(contents.file_path().as_deref(), guest.to_str());
+            let same =
+                super::CFURLCreateFileReferenceURL(std::ptr::null_mut(), reference, &mut error);
+            assert_eq!(same, reference);
+            objc::arc::release(same);
+            let objc_reference = super::file_reference_url(url, objc::sel::get("fileReferenceURL"));
+            assert_eq!(
+                corefoundation::url::as_url(objc_reference as _)
+                    .unwrap()
+                    .text,
+                contents.text
+            );
+            objc::arc::release(reference);
+            objc::arc::release(url);
+            objc::arc::release(marker);
         }
+        let missing = prefix::ns::to_guest(&directory.join("missing")).unwrap();
+        let missing_url = corefoundation::url::new_file_url(missing.to_str().unwrap(), false) as Id;
+        let non_file = corefoundation::url::new("https://example.test/") as Id;
+        for (url, expected) in [(missing_url, 260), (non_file, 262)] {
+            let mut error = std::ptr::null_mut();
+            unsafe {
+                assert!(
+                    super::CFURLCreateFileReferenceURL(std::ptr::null_mut(), url, &mut error)
+                        .is_null()
+                );
+                assert!(!error.is_null());
+                let send: unsafe extern "C" fn(Id, objc::sel::Sel) -> i64 =
+                    std::mem::transmute(objc::msg::entry());
+                assert_eq!(send(error, objc::sel::get("code")), expected);
+                assert_eq!(corefoundation::api::CFGetRetainCount(error as _), 1);
+                objc::arc::release(error);
+                objc::arc::release(url);
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn path_extensions_share_corefoundation_validation_and_use_an_empty_string_for_none() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        for (text, expected) in [
+            ("file:///tmp/report%2Edocx", "docx"),
+            ("file:///tmp/.hidden", ""),
+            ("file:///tmp/report.txt%2Fextra", ""),
+        ] {
+            let url = corefoundation::url::new(text);
+            unsafe {
+                let extension = super::path_extension(url as _, objc::sel::get("pathExtension"));
+                assert!(!extension.is_null());
+                assert_eq!(crate::string::bytes(extension), expected.as_bytes());
+                corefoundation::api::CFRelease(url);
+            }
+        }
+        objc::arc::pool_pop(pool);
     }
 
     #[test]

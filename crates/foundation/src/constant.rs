@@ -354,8 +354,7 @@ mod tests {
         let cf = array as CFTypeRef;
         // SAFETY: both the literal and its two strings outlive these calls.
         unsafe {
-            let send: unsafe extern "C" fn(Id, Sel) -> Id =
-                std::mem::transmute(objc::msg::entry());
+            let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
             let count: unsafe extern "C" fn(Id, Sel) -> usize =
                 std::mem::transmute(objc::msg::entry());
             let at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
@@ -442,6 +441,8 @@ mod tests {
         unsafe {
             let dict = &literal as *const ConstantDictionary as Id;
             let dict_cf = dict as corefoundation::base::CFTypeRef;
+            assert_eq!(api::CFDictionaryContainsValue(dict_cf, v1.cast()), 1);
+            assert_eq!(api::CFDictionaryContainsValue(dict_cf, k1.cast()), 0);
             let count: unsafe extern "C" fn(Id, Sel) -> usize =
                 std::mem::transmute(objc::msg::entry());
             let send0: unsafe extern "C" fn(Id, Sel) -> Id =

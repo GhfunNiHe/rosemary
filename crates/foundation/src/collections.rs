@@ -787,45 +787,68 @@ unsafe extern "C" fn dictionary_description(receiver: Id, _sel: Sel) -> Id {
 /// Nil for a file that cannot be read, which is Apple's answer and the one a
 /// caller checks for - a program asking for a file it may not have is asking a
 /// question, not making a mistake.
-unsafe extern "C" fn data_with_contents_of_file(_class: Id, _sel: Sel, path: Id) -> Id {
-    // SAFETY: an `NSString`, or nil.
-    let path = unsafe { crate::string::bytes(path) };
-    let Ok(path) = String::from_utf8(path) else {
-        return std::ptr::null_mut();
-    };
-    // The guest named it, so it is read at this host's spelling.
-    let Ok(bytes) = std::fs::read(prefix::ns::existing_host_path(&path)) else {
-        return std::ptr::null_mut();
-    };
-    let data = collections::new_data(bytes);
-    // SAFETY: a fresh object.
-    unsafe { api::CFAutorelease(data) as Id }
+unsafe extern "C" fn data_with_contents_of_file(class: Id, sel: Sel, path: Id) -> Id {
+    unsafe { data_with_contents_of_file_options(class, sel, path, 0, std::ptr::null_mut()) }
 }
 
-/// `+dataWithContentsOfFile:options:error:`. The reading options only tune
-/// how the file is read (mapped, uncached), not what is answered.
 unsafe extern "C" fn data_with_contents_of_file_options(
-    class: Id,
-    sel: Sel,
+    _class: Id,
+    _sel: Sel,
     path: Id,
-    _options: u64,
+    options: u64,
     error: *mut Id,
 ) -> Id {
-    // SAFETY: forwarded unchanged.
-    let data = unsafe { data_with_contents_of_file(class, sel, path) };
-    if !error.is_null() {
-        // `NSFileReadNoSuchFileError` or nothing: the caller passed a writable
-        // `NSError **`.
-        unsafe {
-            *error = match data.is_null() {
-                true => {
-                    crate::error::make("NSCocoaErrorDomain", 260, "The file couldn't be opened.")
-                }
-                false => std::ptr::null_mut(),
-            };
-        }
+    // SAFETY: an NSString or nil, and an optional writable NSError **.
+    unsafe { read_data_file(&crate::string::bytes(path), options, error) }
+}
+
+// The reading options only tune how the file is read (mapped, uncached).
+unsafe fn read_data_file(path: &[u8], _options: u64, error: *mut Id) -> Id {
+    let result = std::str::from_utf8(path)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+        .and_then(|path| std::fs::read(prefix::ns::existing_host_path(path)));
+    if let Some(error) = unsafe { error.as_mut() } {
+        *error = match &result {
+            Ok(_) => std::ptr::null_mut(),
+            Err(cause) => crate::error::make(
+                "NSCocoaErrorDomain",
+                crate::error::file_read_code(cause),
+                &format!("The file couldn't be opened: {cause}"),
+            ),
+        };
     }
-    data
+    match result {
+        Ok(bytes) => unsafe { api::CFAutorelease(collections::new_data(bytes)) as Id },
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn data_with_contents_of_url_options(
+    _class: Id,
+    _sel: Sel,
+    url: Id,
+    options: u64,
+    error: *mut Id,
+) -> Id {
+    let path = unsafe { corefoundation::url::as_url(url.cast()) }.and_then(|url| url.file_path());
+    let Some(path) = path else {
+        if !error.is_null() {
+            const NS_FILE_READ_UNSUPPORTED_SCHEME_ERROR: i64 = 262;
+            unsafe {
+                *error = crate::error::make(
+                    "NSCocoaErrorDomain",
+                    NS_FILE_READ_UNSUPPORTED_SCHEME_ERROR,
+                    "The data couldn't be read because the URL is not a file URL.",
+                );
+            }
+        }
+        return std::ptr::null_mut();
+    };
+    unsafe { read_data_file(path.as_bytes(), options, error) }
+}
+
+unsafe extern "C" fn data_with_contents_of_url(class: Id, sel: Sel, url: Id) -> Id {
+    unsafe { data_with_contents_of_url_options(class, sel, url, 0, std::ptr::null_mut()) }
 }
 
 /// A property list file's root object, autoreleased, if it is an array
@@ -2262,6 +2285,23 @@ unsafe extern "C" fn data_init_with_contents_of_file(receiver: Id, sel: Sel, pat
     objc::arc::retain(unsafe { data_with_contents_of_file(receiver, sel, path) })
 }
 
+unsafe extern "C" fn data_init_with_contents_of_url_options(
+    receiver: Id,
+    sel: Sel,
+    url: Id,
+    options: u64,
+    error: *mut Id,
+) -> Id {
+    let data = unsafe { data_with_contents_of_url_options(receiver, sel, url, options, error) };
+    objc::arc::retain(data);
+    objc::arc::release(receiver);
+    data
+}
+
+unsafe extern "C" fn data_init_with_contents_of_url(receiver: Id, sel: Sel, url: Id) -> Id {
+    unsafe { data_init_with_contents_of_url_options(receiver, sel, url, 0, std::ptr::null_mut()) }
+}
+
 /// `NSDataBase64DecodingIgnoreUnknownCharacters`.
 const BASE64_IGNORE_UNKNOWN_CHARACTERS: usize = 1 << 0;
 
@@ -3282,6 +3322,9 @@ pub(crate) fn install() {
         "dataWithContentsOfFile:" => data_with_contents_of_file, c"@24@0:8@16";
         "dataWithContentsOfFile:options:error:"
             => data_with_contents_of_file_options, c"@40@0:8@16Q24^@32";
+        "dataWithContentsOfURL:" => data_with_contents_of_url, c"@24@0:8@16";
+        "dataWithContentsOfURL:options:error:"
+            => data_with_contents_of_url_options, c"@40@0:8@16Q24^@32";
     });
     methods!(data, {
         "writeToFile:atomically:" => write_to_file, c"B28@0:8@16c24";
@@ -3292,6 +3335,9 @@ pub(crate) fn install() {
         "initWithBytesNoCopy:length:" => data_init_no_copy, c"@32@0:8^v16Q24";
         "initWithBytesNoCopy:length:freeWhenDone:" => data_init_no_copy_free, c"@36@0:8^v16Q24B32";
         "initWithContentsOfFile:" => data_init_with_contents_of_file, c"@24@0:8@16";
+        "initWithContentsOfURL:" => data_init_with_contents_of_url, c"@24@0:8@16";
+        "initWithContentsOfURL:options:error:"
+            => data_init_with_contents_of_url_options, c"@40@0:8@16Q24^@32";
         "copy" => data_copy, c"@16@0:8";
         "copyWithZone:" => data_copy_with_zone, c"@24@0:8^v16";
         "mutableCopy" => data_copy, c"@16@0:8";
@@ -3479,6 +3525,84 @@ mod tests {
         // SAFETY: a data object this test made.
         assert_eq!(unsafe { data_contents(data) }, source);
         objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn data_url_reading_preserves_bytes_and_reports_missing_files() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let path = std::env::temp_dir().join(format!("rosemary-data-url-{}", std::process::id()));
+        let bytes = [0, 1, 0xff, b'\n'];
+        std::fs::write(&path, bytes).unwrap();
+        let guest = prefix::ns::to_guest(&path).unwrap();
+        let url = corefoundation::url::new_file_url(&guest.to_string_lossy(), false) as Id;
+        let class = objc::class::lookup(c"NSData").unwrap();
+        let factory: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let read: unsafe extern "C" fn(Id, Sel, Id, u64, *mut Id) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let owned;
+        unsafe {
+            let data = factory(
+                objc::class::ptr(class) as Id,
+                objc::sel::get("dataWithContentsOfURL:"),
+                url,
+            );
+            assert!(!data.is_null());
+            assert_eq!(data_contents(data), bytes);
+            let mut error = class as *const _ as Id;
+            owned = read(
+                objc::object::create_instance(class, 0),
+                objc::sel::get("initWithContentsOfURL:options:error:"),
+                url,
+                0,
+                &mut error,
+            );
+            assert!(!owned.is_null());
+            assert!(error.is_null());
+            assert_eq!(data_contents(owned), bytes);
+            std::fs::remove_file(&path).unwrap();
+            let missing = read(
+                objc::class::ptr(class) as Id,
+                objc::sel::get("dataWithContentsOfURL:options:error:"),
+                url,
+                0,
+                &mut error,
+            );
+            assert!(missing.is_null());
+            assert!(!error.is_null());
+            assert_eq!(crate::send_scalar::<isize>(error, "code"), Some(260));
+            let parent = guest.parent().unwrap();
+            let directory =
+                corefoundation::url::new_file_url(&parent.to_string_lossy(), true) as Id;
+            let unreadable = read(
+                objc::class::ptr(class) as Id,
+                objc::sel::get("dataWithContentsOfURL:options:error:"),
+                directory,
+                0,
+                &mut error,
+            );
+            assert!(unreadable.is_null());
+            assert_eq!(crate::send_scalar::<isize>(error, "code"), Some(256));
+            objc::arc::release(directory);
+            let unsupported = corefoundation::url::new("unsupported://example/data") as Id;
+            assert!(
+                read(
+                    objc::class::ptr(class) as Id,
+                    objc::sel::get("dataWithContentsOfURL:options:error:"),
+                    unsupported,
+                    0,
+                    &mut error,
+                )
+                .is_null()
+            );
+            assert_eq!(crate::send_scalar::<isize>(error, "code"), Some(262));
+            objc::arc::release(unsupported);
+        }
+        objc::arc::release(url);
+        objc::arc::pool_pop(pool);
+        assert_eq!(unsafe { data_contents(owned) }, bytes);
+        objc::arc::release(owned);
     }
 
     #[test]

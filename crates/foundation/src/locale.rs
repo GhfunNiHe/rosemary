@@ -3,6 +3,8 @@ use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
 
+mod icu;
+
 /// The locale name this process runs under, as `language_REGION`.
 fn posix() -> String {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
@@ -427,6 +429,19 @@ pub mod cf {
         interned(&unsafe { super::locale_of(locale) }.identifier)
     }
 
+    unsafe extern "C" fn CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier(identifier: Id) -> u32 {
+        super::icu::windows().code(unsafe { crate::string::bytes(identifier) })
+    }
+
+    unsafe extern "C" fn CFLocaleCreateLocaleIdentifierFromWindowsLocaleCode(
+        _allocator: Id,
+        code: u32,
+    ) -> Id {
+        super::icu::windows()
+            .identifier(code)
+            .map_or(std::ptr::null_mut(), |name| crate::string::from_str(&name))
+    }
+
     /// `CFTypeRef CFLocaleGetValue(CFLocaleRef, CFLocaleKey key)`.
     ///
     /// The same components `-objectForKey:` answers, by the same key text - a
@@ -514,6 +529,8 @@ pub mod cf {
             "CFLocaleGetSystem" => CFLocaleGetSystem,
             "CFLocaleCopyCurrent" => CFLocaleCopyCurrent,
             "CFLocaleGetIdentifier" => CFLocaleGetIdentifier,
+            "CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier" => CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier,
+            "CFLocaleCreateLocaleIdentifierFromWindowsLocaleCode" => CFLocaleCreateLocaleIdentifierFromWindowsLocaleCode,
             "CFLocaleGetValue" => CFLocaleGetValue,
         }
     }
@@ -548,6 +565,56 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_locale_codes_preserve_region_script_and_sort_order() {
+        crate::bootstrap();
+        let lookup = cf::symbol("CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier").unwrap();
+        let create = cf::symbol("CFLocaleCreateLocaleIdentifierFromWindowsLocaleCode").unwrap();
+        let lookup: unsafe extern "C" fn(Id) -> u32 =
+            unsafe { std::mem::transmute(lookup as usize) };
+        let create: unsafe extern "C" fn(Id, u32) -> Id =
+            unsafe { std::mem::transmute(create as usize) };
+        let code = |name: &str| {
+            let name = crate::string::from_str(name);
+            let result = unsafe { lookup(name) };
+            objc::arc::release(name);
+            result
+        };
+        let identifier = |code| unsafe { create(std::ptr::null_mut(), code) };
+        assert_eq!(unsafe { lookup(std::ptr::null_mut()) }, 0);
+        for invalid in ["", "zz_ZZ", "en_US\0extra", "中文"] {
+            assert_eq!(code(invalid), 0);
+        }
+        assert!(identifier(u32::MAX).is_null());
+        if !icu::windows().available() {
+            assert_eq!(code("en_US"), 0);
+            assert!(identifier(0x0409).is_null());
+            return;
+        }
+        assert_eq!(code("zh_Hans_CN"), 0x0804);
+        for (name, expected, canonical) in [
+            ("en", 0x0009, "en"),
+            ("en-Latn-US", 0x0409, "en_US"),
+            ("zh-Hans-CN", 0x0804, "zh_CN"),
+            ("zh_Hant_TW", 0x0404, "zh_TW"),
+            ("sr-Latn-RS", 0x241a, "sr-Latn_RS"),
+            (
+                "de_DE@collation=phonebook",
+                0x10407,
+                "de_DE@collation=phonebook",
+            ),
+        ] {
+            assert_eq!(code(name), expected, "{name}");
+            let result = identifier(expected);
+            assert_eq!(
+                unsafe { crate::string::bytes(result) },
+                canonical.as_bytes()
+            );
+            assert_eq!(unsafe { lookup(result) }, expected);
+            objc::arc::release(result);
+        }
+    }
 
     /// A `Get` hands back the same object every time and does not hand over a
     /// reference with it - so the one thing that must be true is that it is the

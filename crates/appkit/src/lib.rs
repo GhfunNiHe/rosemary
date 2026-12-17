@@ -610,6 +610,10 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSMenuDidBeginTrackingNotification",
     "NSMenuDidEndTrackingNotification",
     "NSWorkspaceDidActivateApplicationNotification",
+    "NSWorkspaceDidLaunchApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
+    "NSWorkspaceActiveSpaceDidChangeNotification",
+    "NSWorkspaceWillPowerOffNotification",
     // Observed by Max and CrossOver; nothing hides the application or calls
     // `-updateWindows` here.
     "NSApplicationWillUnhideNotification",
