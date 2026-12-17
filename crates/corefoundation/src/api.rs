@@ -388,6 +388,26 @@ pub unsafe extern "C" fn CFStringCreateWithCString(
     string::from_encoded(bytes, encoding)
 }
 
+/// `CFStringRef CFStringCreateWithPascalString(CFAllocatorRef,
+/// ConstStringPtr, CFStringEncoding)`.
+///
+/// The first byte is the length; the encoding says how to read what follows.
+pub unsafe extern "C" fn CFStringCreateWithPascalString(
+    _allocator: CFAllocatorRef,
+    pascal: *const u8,
+    encoding: u32,
+) -> CFTypeRef {
+    if pascal.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: a Pascal string begins with its one-byte length.
+    let length = unsafe { *pascal } as usize;
+    // SAFETY: the caller says the Pascal string covers `length` bytes after the
+    // length byte.
+    let bytes = unsafe { std::slice::from_raw_parts(pascal.add(1), length) };
+    string::from_encoded(bytes, encoding)
+}
+
 pub unsafe extern "C" fn CFStringCreateWithFileSystemRepresentation(
     _allocator: CFAllocatorRef,
     path: *const c_char,
@@ -1539,6 +1559,7 @@ pub unsafe extern "C" fn CFStringHasSuffix(string: CFTypeRef, suffix: CFTypeRef)
     s.utf16().ends_with(&p.utf16()) as Boolean
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct CFRange {
     pub location: CFIndex,
@@ -1853,6 +1874,50 @@ pub unsafe extern "C" fn CFArraySortValues(
     {
         slot.copy_from_slice(&values);
     }
+}
+
+/// `CFIndex CFArrayBSearchValues(CFArrayRef, CFRange, const void *,
+/// CFComparatorFunction, void *)`
+///
+/// `CFRange` is passed as its two `CFIndex` fields, as in
+/// [`CFArraySortValues`]. Returns the absolute index of `value` in the array,
+/// or `kCFNotFound` (-1). The comparator is called with
+/// `(element, value, context)`.
+pub unsafe extern "C" fn CFArrayBSearchValues(
+    array: CFTypeRef,
+    range_location: CFIndex,
+    range_length: CFIndex,
+    value: CFTypeRef,
+    comparator: Option<ComparatorFunction>,
+    context: *mut c_void,
+) -> CFIndex {
+    let Some(comparator) = comparator else {
+        return -1;
+    };
+    let (Ok(start), Some(end)) = (
+        usize::try_from(range_location),
+        range_location
+            .checked_add(range_length)
+            .and_then(|end| usize::try_from(end).ok()),
+    ) else {
+        return -1;
+    };
+    let Some(values) = (unsafe { collections::array_view(array) })
+        .and_then(|a| a.values.get(start..end).map(ToOwned::to_owned))
+    else {
+        return -1;
+    };
+    let (mut low, mut high) = (0usize, values.len());
+    while low < high {
+        let mid = low + (high - low) / 2;
+        // SAFETY: `comparator` is supplied by the caller with this signature.
+        match unsafe { comparator(values[mid], value, context) }.cmp(&0) {
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid,
+            std::cmp::Ordering::Equal => return start as CFIndex + mid as CFIndex,
+        }
+    }
+    -1
 }
 
 /// The function called by [`CFArrayApplyFunction`] for each value in its range.
@@ -2763,6 +2828,40 @@ pub unsafe extern "C" fn CFArrayContainsValue(
         .values
         .get(start..end)
         .is_some_and(|slice| slice.iter().any(|v| contents.policy.equal(*v, value))) as Boolean
+}
+
+/// `CFIndex CFArrayGetFirstIndexOfValue(CFArrayRef, CFRange, const void *)`,
+/// with the range flattened. Returns the absolute index, or `kCFNotFound`.
+///
+/// # Safety
+///
+/// As [`CFArrayContainsValue`].
+pub unsafe extern "C" fn CFArrayGetFirstIndexOfValue(
+    array: CFTypeRef,
+    range_location: CFIndex,
+    range_length: CFIndex,
+    value: CFTypeRef,
+) -> CFIndex {
+    let Some(contents) = (unsafe { collections::array_view(array) }) else {
+        return -1;
+    };
+    let (Ok(start), Ok(count)) = (
+        usize::try_from(range_location),
+        usize::try_from(range_length),
+    ) else {
+        return -1;
+    };
+    let end = start.saturating_add(count).min(contents.values.len());
+    contents
+        .values
+        .get(start..end)
+        .and_then(|slice| {
+            slice
+                .iter()
+                .position(|&item| contents.policy.equal(item, value))
+                .map(|offset| (start + offset) as CFIndex)
+        })
+        .unwrap_or(-1)
 }
 
 /// `void CFArrayAppendArray(CFMutableArrayRef, CFArrayRef, CFRange)`, with the

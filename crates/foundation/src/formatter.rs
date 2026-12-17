@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 
 use corefoundation::base::{CFIndex, CFTypeRef};
+use corefoundation::collections::Number;
 use objc::class::Class;
 use objc::object::Id;
 
@@ -184,7 +185,13 @@ impl NumberFormat {
     }
 
     fn grouping_separator(&self) -> &str {
-        self.settings.grouping_separator.as_deref().unwrap_or(",")
+        match self.settings.grouping_separator.as_deref() {
+            Some(separator) => separator,
+            // A locale whose decimal separator is the comma groups with the
+            // full stop; the other way round would make the two indistinct.
+            None if self.decimal_separator().starts_with(',') => ".",
+            None => ",",
+        }
     }
 
     fn grouping_size(&self) -> usize {
@@ -256,6 +263,184 @@ impl NumberFormat {
             out.push_str(&fraction);
         }
         out
+    }
+
+    /// Parse a numeric prefix using this formatter's style and separators.
+    ///
+    /// Returns the value and how many UTF-16 code units it consumed. Trailing
+    /// text that is not part of the number is left unconsumed, which is what
+    /// `CFNumberFormatterCreateNumberFromString` reports through `rangep`.
+    /// With `integers_only`, the parse stops before the decimal separator and
+    /// does not read a fractional part or exponent.
+    fn parse_number(&self, text: &str, integers_only: bool) -> Option<(Number, usize)> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut offsets = Vec::with_capacity(chars.len() + 1);
+        let mut unit_count = 0usize;
+        offsets.push(0);
+        for ch in &chars {
+            unit_count += ch.len_utf16();
+            offsets.push(unit_count);
+        }
+        let starts_with = |at: usize, needle: &[char]| {
+            !needle.is_empty() && chars.get(at..).is_some_and(|rest| rest.starts_with(needle))
+        };
+        let decimal: Vec<char> = self.decimal_separator().chars().collect();
+        let grouping: Vec<char> = self.grouping_separator().chars().collect();
+        let grouping_separate = !grouping.is_empty() && grouping != decimal;
+        let symbol: Vec<char> = match self.is_currency() {
+            true => self
+                .currency_symbol
+                .as_deref()
+                .unwrap_or("$")
+                .chars()
+                .collect(),
+            false => Vec::new(),
+        };
+
+        let mut i = 0;
+        while chars.get(i).is_some_and(|ch| ch.is_whitespace()) {
+            i += 1;
+        }
+        let mut negative = false;
+        let accounting = self.style == number_style::CURRENCY_ACCOUNTING;
+        let mut open_paren = false;
+        if accounting && chars.get(i) == Some(&'(') {
+            open_paren = true;
+            negative = true;
+            i += 1;
+        }
+        let mut sign_seen = false;
+        match chars.get(i) {
+            Some('-') => {
+                negative = !negative;
+                sign_seen = true;
+                i += 1;
+            }
+            Some('+') => {
+                sign_seen = true;
+                i += 1;
+            }
+            _ => {}
+        }
+        if starts_with(i, &symbol) {
+            i += symbol.len();
+        }
+        if !sign_seen {
+            match chars.get(i) {
+                Some('-') => {
+                    negative = !negative;
+                    i += 1;
+                }
+                Some('+') => {
+                    i += 1;
+                }
+                _ => {}
+            }
+        }
+        while chars.get(i).is_some_and(|ch| ch.is_whitespace()) {
+            i += 1;
+        }
+
+        let mut integer = String::new();
+        let mut integer_digits = false;
+        loop {
+            match chars.get(i) {
+                Some(ch) if ch.is_ascii_digit() => {
+                    integer.push(*ch);
+                    integer_digits = true;
+                    i += 1;
+                }
+                _ if grouping_separate && starts_with(i, &grouping) => {
+                    let after = i + grouping.len();
+                    let next_is_digit = chars.get(after).is_some_and(|ch| ch.is_ascii_digit());
+                    if integer_digits && next_is_digit {
+                        i = after;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        let mut fraction = String::new();
+        let mut fraction_digits = false;
+        if !integers_only && starts_with(i, &decimal) {
+            let after = i + decimal.len();
+            if chars.get(after).is_some_and(|ch| ch.is_ascii_digit()) {
+                fraction_digits = true;
+                i = after;
+                while let Some(ch) = chars.get(i).filter(|ch| ch.is_ascii_digit()) {
+                    fraction.push(*ch);
+                    i += 1;
+                }
+            }
+        }
+
+        let mut exponent = String::new();
+        if !integers_only && matches!(chars.get(i).copied(), Some('e' | 'E')) {
+            let mut j = i + 1;
+            let mut exp_sign = None;
+            if matches!(chars.get(j).copied(), Some('+' | '-')) {
+                exp_sign = Some(chars[j]);
+                j += 1;
+            }
+            let digit_start = j;
+            while chars.get(j).is_some_and(|ch| ch.is_ascii_digit()) {
+                j += 1;
+            }
+            if j > digit_start {
+                exponent.push('e');
+                if let Some(sign) = exp_sign {
+                    exponent.push(sign);
+                }
+                for ch in &chars[digit_start..j] {
+                    exponent.push(*ch);
+                }
+                i = j;
+            }
+        }
+
+        let is_percent = self.style == number_style::PERCENT;
+        if is_percent && chars.get(i) == Some(&'%') {
+            i += 1;
+        }
+        if open_paren {
+            if chars.get(i) != Some(&')') {
+                return None;
+            }
+            i += 1;
+        }
+        if !integer_digits && !fraction_digits {
+            return None;
+        }
+
+        let mut literal = String::new();
+        if negative {
+            literal.push('-');
+        }
+        match integer_digits {
+            true => literal.push_str(&integer),
+            false => literal.push('0'),
+        }
+        if fraction_digits {
+            literal.push('.');
+            literal.push_str(&fraction);
+        }
+        literal.push_str(&exponent);
+
+        let as_float: f64 = literal.parse().ok()?;
+        let value = if is_percent {
+            Number::Float(as_float / 100.0)
+        } else if fraction_digits || !exponent.is_empty() {
+            Number::Float(as_float)
+        } else {
+            match literal.parse::<i64>() {
+                Ok(integer) => Number::Integer(integer),
+                Err(_) => Number::Float(as_float),
+            }
+        };
+        Some((value, offsets[i]))
     }
 }
 
@@ -1645,7 +1830,7 @@ pub mod cf {
     use corefoundation::base::{CFIndex, CFTypeRef};
     use objc::object::Id;
 
-    use super::{Calendar, DateFormat, MONTHS, NumberFormat, WEEKDAYS};
+    use super::{Calendar, DateFormat, MONTHS, Number, NumberFormat, WEEKDAYS, number_style};
 
     /// `CFNumberFormatterRef CFNumberFormatterCreate(CFAllocatorRef,
     /// CFLocaleRef, CFNumberFormatterStyle)`
@@ -1656,15 +1841,20 @@ pub mod cf {
     unsafe extern "C" fn CFNumberFormatterCreate(
         _allocator: CFTypeRef,
         _locale: CFTypeRef,
-        style: i32,
+        style: corefoundation::base::CFIndex,
     ) -> CFTypeRef {
         super::make(
             super::number_class(),
             NumberFormat {
-                style,
+                style: i32::try_from(style).unwrap_or(style as i32),
                 ..Default::default()
             },
         )
+    }
+
+    /// `CFTypeID CFNumberFormatterGetTypeID(void)`
+    pub(super) unsafe extern "C" fn CFNumberFormatterGetTypeID() -> corefoundation::base::CFTypeID {
+        corefoundation::base::type_id_of(super::number_class())
     }
 
     /// `void CFNumberFormatterSetProperty(CFNumberFormatterRef, CFStringRef key,
@@ -1699,6 +1889,23 @@ pub mod cf {
                 let text = unsafe { crate::string::bytes(value as Id) };
                 format.currency_symbol = String::from_utf8(text).ok();
             }
+            Ok(DECIMAL_SEPARATOR) => {
+                let text = unsafe { crate::string::bytes(value as Id) };
+                format.settings.decimal_separator =
+                    String::from_utf8(text).ok().filter(|s| !s.is_empty());
+            }
+            Ok(GROUPING_SEPARATOR) => {
+                let text = unsafe { crate::string::bytes(value as Id) };
+                format.settings.grouping_separator =
+                    String::from_utf8(text).ok().filter(|s| !s.is_empty());
+            }
+            Ok(USE_GROUPING_SEPARATOR) => {
+                format.settings.uses_grouping_separator = Some(
+                    unsafe { corefoundation::collections::number(value) }
+                        .is_some_and(|n| n.as_i64() != 0),
+                );
+            }
+            Ok(GROUPING_SIZE) => format.settings.grouping_size = digits(),
             Ok(MAX_FRACTION_DIGITS) => format.settings.maximum_fraction_digits = digits(),
             Ok(MIN_FRACTION_DIGITS) => format.settings.minimum_fraction_digits = digits(),
             _ => {}
@@ -1745,6 +1952,18 @@ pub mod cf {
                 .map_or(std::ptr::null(), |symbol| {
                     crate::string::from_str(symbol) as CFTypeRef
                 }),
+            Ok(DECIMAL_SEPARATOR) => {
+                crate::string::from_str(format.decimal_separator()) as CFTypeRef
+            }
+            Ok(GROUPING_SEPARATOR) => {
+                crate::string::from_str(format.grouping_separator()) as CFTypeRef
+            }
+            Ok(USE_GROUPING_SEPARATOR) => corefoundation::collections::boolean(
+                format
+                    .settings
+                    .uses_grouping_separator
+                    .unwrap_or(format.style == number_style::DECIMAL),
+            ),
             _ => std::ptr::null(),
         }
     }
@@ -1817,15 +2036,178 @@ pub mod cf {
         crate::string::from_str(&format.format_value(number, !is_float)) as CFTypeRef
     }
 
+    /// Zero the consumed length while keeping the starting location, which is
+    /// what a failed parse reports through `rangep`.
+    unsafe fn clear_range(rangep: *mut corefoundation::api::CFRange, location: CFIndex) {
+        if !rangep.is_null() {
+            // SAFETY: the caller supplies a live `CFRange` out-parameter.
+            unsafe {
+                (*rangep).location = location;
+                (*rangep).length = 0;
+            }
+        }
+    }
+
+    /// A string's UTF-16 code units, which is the unit `CFRange` counts.
+    unsafe fn string_units(string: CFTypeRef) -> Option<Vec<u16>> {
+        if string.is_null() {
+            return None;
+        }
+        // SAFETY: the caller passes a live string or null.
+        if let Some(text) = unsafe { corefoundation::string::as_string(string) } {
+            return Some(text.units());
+        }
+        // A guest `NSString` subclass, asked through its own interface.
+        let bytes = unsafe { crate::string::bytes(string as Id) };
+        Some(String::from_utf8_lossy(&bytes).encode_utf16().collect())
+    }
+
+    /// Parse `string` using `formatter`, updating `rangep` to the consumed
+    /// substring. `rangep` is an input/output parameter: NULL means the whole
+    /// string, and any other pointer restricts the parse to its range.
+    unsafe fn parse_number_from_string(
+        formatter: CFTypeRef,
+        string: CFTypeRef,
+        rangep: *mut corefoundation::api::CFRange,
+        integers_only: bool,
+    ) -> Option<Number> {
+        let input_location = match rangep.is_null() {
+            true => 0,
+            false => unsafe { (*rangep).location },
+        };
+        let Some(format) =
+            (unsafe { super::contents::<NumberFormat>(formatter, super::number_class()) })
+        else {
+            unsafe { clear_range(rangep, input_location) };
+            return None;
+        };
+        let Some(units) = (unsafe { string_units(string) }) else {
+            unsafe { clear_range(rangep, input_location) };
+            return None;
+        };
+        let (start, end) = if rangep.is_null() {
+            (0, units.len())
+        } else {
+            let range = unsafe { *rangep };
+            let Some(start) = usize::try_from(range.location).ok() else {
+                unsafe { clear_range(rangep, input_location) };
+                return None;
+            };
+            let Some(length) = usize::try_from(range.length).ok() else {
+                unsafe { clear_range(rangep, input_location) };
+                return None;
+            };
+            let Some(end) = start.checked_add(length) else {
+                unsafe { clear_range(rangep, input_location) };
+                return None;
+            };
+            if end > units.len() {
+                unsafe { clear_range(rangep, input_location) };
+                return None;
+            }
+            (start, end)
+        };
+        let text = String::from_utf16_lossy(&units[start..end]);
+        let Some((value, consumed)) = format.parse_number(&text, integers_only) else {
+            unsafe { clear_range(rangep, input_location) };
+            return None;
+        };
+        if !rangep.is_null() {
+            // SAFETY: as above - a live out-parameter.
+            unsafe {
+                (*rangep).location = input_location;
+                (*rangep).length = consumed as CFIndex;
+            }
+        }
+        Some(value)
+    }
+
+    /// `CFNumberRef CFNumberFormatterCreateNumberFromString(CFAllocatorRef,
+    /// CFNumberFormatterRef, CFStringRef, CFRange *, CFOptionFlags)`
+    ///
+    /// Parses a number in the formatter's style and separators, honouring
+    /// `kCFNumberFormatterParseIntegersOnly` (bit 0). The returned number is
+    /// owned by the caller.
+    pub(super) unsafe extern "C" fn CFNumberFormatterCreateNumberFromString(
+        _allocator: CFTypeRef,
+        formatter: CFTypeRef,
+        string: CFTypeRef,
+        rangep: *mut corefoundation::api::CFRange,
+        options: u64,
+    ) -> CFTypeRef {
+        let Some(value) =
+            (unsafe { parse_number_from_string(formatter, string, rangep, options & 1 != 0) })
+        else {
+            return std::ptr::null();
+        };
+        corefoundation::collections::new_number(value)
+    }
+
+    /// Write `value` into `out` according to `kind`, mirroring
+    /// `CFNumberGetValue`'s sign extension and losslessness answer.
+    fn write_number(value: Number, kind: CFIndex, out: *mut std::ffi::c_void) -> bool {
+        let (Some((width, is_float)), false) = (
+            corefoundation::collections::number_shape(kind),
+            out.is_null(),
+        ) else {
+            return false;
+        };
+        let (bytes, lossless) = match is_float {
+            true => match width {
+                4 => {
+                    let v = value.as_f64();
+                    let mut b = [0u8; 8];
+                    b[..4].copy_from_slice(&(v as f32).to_le_bytes());
+                    (b, (v as f32) as f64 == v)
+                }
+                _ => (value.as_f64().to_le_bytes(), true),
+            },
+            false => {
+                let v = value.as_i64();
+                let shift = 64 - width * 8;
+                let fits = width == 8 || ((v << shift) >> shift) == v;
+                (v.to_le_bytes(), fits && !value.is_float())
+            }
+        };
+        // SAFETY: the caller says `out` has room for a value of this width.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, width) };
+        lossless
+    }
+
+    /// `Boolean CFNumberFormatterGetValueFromString(CFNumberFormatterRef,
+    /// CFStringRef, CFRange *, CFNumberType, void *)`
+    pub(super) unsafe extern "C" fn CFNumberFormatterGetValueFromString(
+        formatter: CFTypeRef,
+        string: CFTypeRef,
+        rangep: *mut corefoundation::api::CFRange,
+        kind: CFIndex,
+        out: *mut std::ffi::c_void,
+    ) -> u8 {
+        if out.is_null() || corefoundation::collections::number_shape(kind).is_none() {
+            return 0;
+        }
+        let Some(value) = (unsafe { parse_number_from_string(formatter, string, rangep, false) })
+        else {
+            return 0;
+        };
+        write_number(value, kind, out) as u8
+    }
+
     /// `CFDateFormatterRef CFDateFormatterCreate(CFAllocatorRef, CFLocaleRef,
     /// CFDateFormatterStyle dateStyle, CFDateFormatterStyle timeStyle)`
     unsafe extern "C" fn CFDateFormatterCreate(
         _allocator: CFTypeRef,
         _locale: CFTypeRef,
-        date: i32,
-        time: i32,
+        date: CFIndex,
+        time: CFIndex,
     ) -> CFTypeRef {
-        super::make(super::date_class(), DateFormat::styled(date, time))
+        super::make(
+            super::date_class(),
+            DateFormat::styled(
+                i32::try_from(date).unwrap_or(date as i32),
+                i32::try_from(time).unwrap_or(time as i32),
+            ),
+        )
     }
 
     /// `CFStringRef CFDateFormatterGetFormat(CFDateFormatterRef)`
@@ -2320,6 +2702,9 @@ pub mod cf {
     /// `CFNumberFormatterKey`/`CFDateFormatterKey` names. Each is its own symbol
     /// without the leading `k`, which is how CoreFoundation spells them.
     const CURRENCY_SYMBOL: &str = "kCFNumberFormatterCurrencySymbol";
+    const DECIMAL_SEPARATOR: &str = "kCFNumberFormatterDecimalSeparator";
+    const GROUPING_SEPARATOR: &str = "kCFNumberFormatterGroupingSeparator";
+    const USE_GROUPING_SEPARATOR: &str = "kCFNumberFormatterUseGroupingSeparator";
     const GROUPING_SIZE: &str = "kCFNumberFormatterGroupingSize";
     // These two carry a `Key` suffix their symbols do not.
     const MAX_FRACTION_DIGITS: &str = "kCFNumberFormatterMaxFractionDigitsKey";
@@ -2348,6 +2733,12 @@ pub mod cf {
     /// key. The value is the key's own name, which is what CoreFoundation's is.
     pub const KEYS: &[(&str, &str)] = &[
         ("_kCFNumberFormatterCurrencySymbol", CURRENCY_SYMBOL),
+        ("_kCFNumberFormatterDecimalSeparator", DECIMAL_SEPARATOR),
+        ("_kCFNumberFormatterGroupingSeparator", GROUPING_SEPARATOR),
+        (
+            "_kCFNumberFormatterUseGroupingSeparator",
+            USE_GROUPING_SEPARATOR,
+        ),
         ("_kCFNumberFormatterGroupingSize", GROUPING_SIZE),
         ("_kCFNumberFormatterMaxFractionDigits", MAX_FRACTION_DIGITS),
         ("_kCFNumberFormatterMinFractionDigits", MIN_FRACTION_DIGITS),
@@ -2397,10 +2788,13 @@ pub mod cf {
     exports::exports! {
         functions {
             "CFNumberFormatterCreate" => CFNumberFormatterCreate,
+            "CFNumberFormatterGetTypeID" => CFNumberFormatterGetTypeID,
             "CFNumberFormatterSetProperty" => CFNumberFormatterSetProperty,
             "CFNumberFormatterCopyProperty" => CFNumberFormatterCopyProperty,
             "CFNumberFormatterCreateStringWithNumber" => CFNumberFormatterCreateStringWithNumber,
             "CFNumberFormatterCreateStringWithValue" => CFNumberFormatterCreateStringWithValue,
+            "CFNumberFormatterCreateNumberFromString" => CFNumberFormatterCreateNumberFromString,
+            "CFNumberFormatterGetValueFromString" => CFNumberFormatterGetValueFromString,
             "CFDateFormatterCreate" => CFDateFormatterCreate,
             "CFDateFormatterGetFormat" => CFDateFormatterGetFormat,
             "CFDateFormatterCreateStringWithDate" => CFDateFormatterCreateStringWithDate,
@@ -2425,6 +2819,404 @@ pub mod cf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use corefoundation::api::{CFRange, CFRelease};
+
+    fn number_formatter(style: i32) -> CFTypeRef {
+        make(
+            number_class(),
+            NumberFormat {
+                style,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Parse a complete string through the C entry point, returning the number
+    /// (or NULL) and the updated range.
+    fn parse_full(formatter: CFTypeRef, text: &str, options: u64) -> (CFTypeRef, CFRange) {
+        let string = crate::string::from_str(text) as CFTypeRef;
+        let length = unsafe { corefoundation::api::CFStringGetLength(string) };
+        let mut range = CFRange {
+            location: 0,
+            length,
+        };
+        let number = unsafe {
+            cf::CFNumberFormatterCreateNumberFromString(
+                std::ptr::null(),
+                formatter,
+                string,
+                &mut range,
+                options,
+            )
+        };
+        // SAFETY: a fresh string made above.
+        unsafe { CFRelease(string) };
+        (number, range)
+    }
+
+    fn number_value(number: CFTypeRef) -> Number {
+        // SAFETY: a number returned by the formatter, or null.
+        unsafe { corefoundation::collections::number(number) }.expect("a number")
+    }
+
+    #[test]
+    fn number_formatter_parses_integers_and_floats() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        let (integer, range) = parse_full(formatter, "1,234", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 5
+            }
+        );
+        assert!(matches!(number_value(integer), Number::Integer(1234)));
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(integer) };
+
+        let (negative, range) = parse_full(formatter, "-987", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 4
+            }
+        );
+        assert!(matches!(number_value(negative), Number::Integer(-987)));
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(negative) };
+
+        let (float, range) = parse_full(formatter, "1234.50", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 7
+            }
+        );
+        assert_eq!(number_value(float).as_f64(), 1234.5);
+        assert!(number_value(float).is_float());
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(float) };
+
+        let (leading_dot, range) = parse_full(formatter, ".5", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 2
+            }
+        );
+        assert_eq!(number_value(leading_dot).as_f64(), 0.5);
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(leading_dot) };
+
+        let (prefix, range) = parse_full(formatter, "12.5xyz", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 4
+            }
+        );
+        assert_eq!(number_value(prefix).as_f64(), 12.5);
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(prefix) };
+
+        // SAFETY: a fresh formatter.
+        unsafe { CFRelease(formatter) };
+    }
+
+    #[test]
+    fn number_formatter_parse_integers_only_stops_before_decimal() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        let (integer, range) = parse_full(formatter, "1234.50", 1);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 4
+            }
+        );
+        assert!(matches!(number_value(integer), Number::Integer(1234)));
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(integer) };
+
+        let (grouped, range) = parse_full(formatter, "1,234.50", 1);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 5
+            }
+        );
+        assert!(matches!(number_value(grouped), Number::Integer(1234)));
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(grouped) };
+
+        let (none, range) = parse_full(formatter, ".5", 1);
+        assert!(none.is_null());
+        assert_eq!(range.length, 0);
+
+        // SAFETY: a fresh formatter.
+        unsafe { CFRelease(formatter) };
+    }
+
+    #[test]
+    fn number_formatter_rangep_parses_substring_and_rejects_out_of_range() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        let string = crate::string::from_str("abc-42.5xyz") as CFTypeRef;
+        assert_eq!(
+            unsafe { corefoundation::api::CFStringGetLength(string) },
+            11
+        );
+
+        let mut range = CFRange {
+            location: 3,
+            length: 5,
+        };
+        let number = unsafe {
+            cf::CFNumberFormatterCreateNumberFromString(
+                std::ptr::null(),
+                formatter,
+                string,
+                &mut range,
+                0,
+            )
+        };
+        assert_eq!(
+            range,
+            CFRange {
+                location: 3,
+                length: 5
+            }
+        );
+        assert_eq!(number_value(number).as_f64(), -42.5);
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(number);
+        }
+
+        // A range extending past the string fails rather than reading beyond it.
+        let mut out = CFRange {
+            location: 8,
+            length: 10,
+        };
+        let number = unsafe {
+            cf::CFNumberFormatterCreateNumberFromString(
+                std::ptr::null(),
+                formatter,
+                string,
+                &mut out,
+                0,
+            )
+        };
+        assert!(number.is_null());
+        assert_eq!(out.length, 0);
+
+        let mut negative = CFRange {
+            location: -1,
+            length: 2,
+        };
+        assert!(
+            unsafe {
+                cf::CFNumberFormatterCreateNumberFromString(
+                    std::ptr::null(),
+                    formatter,
+                    string,
+                    &mut negative,
+                    0,
+                )
+            }
+            .is_null()
+        );
+
+        let mut zero = CFRange {
+            location: 0,
+            length: 0,
+        };
+        assert!(
+            unsafe {
+                cf::CFNumberFormatterCreateNumberFromString(
+                    std::ptr::null(),
+                    formatter,
+                    string,
+                    &mut zero,
+                    0,
+                )
+            }
+            .is_null()
+        );
+
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(string);
+            CFRelease(formatter);
+        }
+    }
+
+    #[test]
+    fn number_formatter_invalid_strings_return_null() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        for text in ["", "abc", "--1", ".", ","] {
+            let (number, range) = parse_full(formatter, text, 0);
+            assert!(number.is_null(), "{text:?}");
+            assert_eq!(range.length, 0, "{text:?}");
+        }
+        // SAFETY: a fresh formatter.
+        unsafe { CFRelease(formatter) };
+    }
+
+    #[test]
+    fn number_formatter_honours_separators_and_styles() {
+        let mut format = NumberFormat {
+            style: number_style::DECIMAL,
+            ..Default::default()
+        };
+        format.settings.decimal_separator = Some(",".to_string());
+        format.settings.grouping_separator = Some(".".to_string());
+        let formatter = make(number_class(), format);
+        let (number, range) = parse_full(formatter, "1.234,50", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 8
+            }
+        );
+        assert_eq!(number_value(number).as_f64(), 1234.5);
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(number);
+            CFRelease(formatter);
+        }
+
+        let percent = number_formatter(number_style::PERCENT);
+        let (number, range) = parse_full(percent, "50%", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 3
+            }
+        );
+        assert_eq!(number_value(number).as_f64(), 0.5);
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(number);
+            CFRelease(percent);
+        }
+
+        let currency = number_formatter(number_style::CURRENCY);
+        let (number, range) = parse_full(currency, "$1,234.50", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 9
+            }
+        );
+        assert_eq!(number_value(number).as_f64(), 1234.5);
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(number);
+            CFRelease(currency);
+        }
+
+        let scientific = number_formatter(number_style::SCIENTIFIC);
+        let (number, range) = parse_full(scientific, "1.5e2", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 5
+            }
+        );
+        assert_eq!(number_value(number).as_f64(), 150.0);
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(number);
+            CFRelease(scientific);
+        }
+    }
+
+    #[test]
+    fn number_formatter_get_value_from_string_writes_the_requested_type() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        let string = crate::string::from_str("..12.25..") as CFTypeRef;
+        let mut range = CFRange {
+            location: 2,
+            length: 5,
+        };
+        let mut real = 0.0f64;
+        let ok = unsafe {
+            cf::CFNumberFormatterGetValueFromString(
+                formatter,
+                string,
+                &mut range,
+                corefoundation::collections::number_type::FLOAT64,
+                &mut real as *mut f64 as *mut std::ffi::c_void,
+            )
+        };
+        assert_eq!(ok, 1);
+        assert_eq!(real, 12.25);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 2,
+                length: 5
+            }
+        );
+
+        let ints = crate::string::from_str(" 42") as CFTypeRef;
+        let mut range = CFRange {
+            location: 1,
+            length: 2,
+        };
+        let mut integer = 0i64;
+        let ok = unsafe {
+            cf::CFNumberFormatterGetValueFromString(
+                formatter,
+                ints,
+                &mut range,
+                corefoundation::collections::number_type::SINT64,
+                &mut integer as *mut i64 as *mut std::ffi::c_void,
+            )
+        };
+        assert_eq!(ok, 1);
+        assert_eq!(integer, 42);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 1,
+                length: 2
+            }
+        );
+
+        let mut range = CFRange {
+            location: 0,
+            length: 5,
+        };
+        assert_eq!(
+            unsafe {
+                cf::CFNumberFormatterGetValueFromString(
+                    formatter,
+                    ints,
+                    &mut range,
+                    corefoundation::collections::number_type::SINT64,
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(ints);
+            CFRelease(string);
+            CFRelease(formatter);
+        }
+    }
 
     #[test]
     fn a_decimal_style_groups_by_thousands() {
