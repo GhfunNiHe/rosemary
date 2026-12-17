@@ -51,6 +51,91 @@ impl Tokenizer {
     }
 }
 
+/// The language tag, as an ISO 639-1 code, whose script is most consistent
+/// with the text's. A script census is enough to choose between the languages
+/// Word asks about; a full linguistic model is not available here.
+fn best_language(
+    text: &string::CFString,
+    range_start: CFIndex,
+    range_length: CFIndex,
+) -> Option<&'static str> {
+    let start = usize::try_from(range_start).ok()?;
+    let end = start.checked_add(usize::try_from(range_length).ok()?)?;
+    let units = text.utf16();
+    let selected = units.get(start..end)?;
+    let letters: Vec<char> = String::from_utf16_lossy(selected)
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .collect();
+    if letters.is_empty() {
+        return None;
+    }
+    let mut latin = 0usize;
+    let mut greek = 0usize;
+    let mut cyrillic = 0usize;
+    let mut arabic = 0usize;
+    let mut hebrew = 0usize;
+    let mut devanagari = 0usize;
+    let mut japanese = 0usize;
+    let mut korean = 0usize;
+    let mut chinese = 0usize;
+    let mut thai = 0usize;
+    for c in &letters {
+        let n = *c as u32;
+        match n {
+            0x0041..=0x024F | 0x1E00..=0x1EFF => latin += 1,
+            0x0370..=0x03FF => greek += 1,
+            0x0400..=0x052F => cyrillic += 1,
+            0x0590..=0x05FF => hebrew += 1,
+            0x0600..=0x06FF | 0x0750..=0x077F => arabic += 1,
+            0x0900..=0x097F => devanagari += 1,
+            0x0E00..=0x0E7F => thai += 1,
+            0x3040..=0x30FF | 0x31F0..=0x31FF => japanese += 1,
+            0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => korean += 1,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => chinese += 1,
+            _ => {}
+        }
+    }
+    let mut best = ("", 0usize);
+    for (tag, count) in [
+        ("ja", japanese),
+        ("ko", korean),
+        ("zh", chinese),
+        ("ru", cyrillic),
+        ("el", greek),
+        ("he", hebrew),
+        ("ar", arabic),
+        ("hi", devanagari),
+        ("th", thai),
+    ] {
+        if count > best.1 {
+            best = (tag, count);
+        }
+    }
+    if best.1 == 0 && latin > 0 {
+        // With no linguistic dictionary here, all-Latin text gets English.
+        return Some("en");
+    }
+    (best.1 > 0).then_some(best.0)
+}
+
+/// `CFStringRef CFStringTokenizerCopyBestStringLanguage(CFStringRef, CFRange)`.
+/// Returns a language tag the caller must release, or null for an empty or
+/// out-of-range selection.
+pub unsafe extern "C" fn CFStringTokenizerCopyBestStringLanguage(
+    string: CFTypeRef,
+    location: CFIndex,
+    length: CFIndex,
+) -> CFTypeRef {
+    let Some(string) = (unsafe { string::as_string(string) }) else {
+        return std::ptr::null();
+    };
+    match best_language(string, location, length) {
+        Some(tag) => string::from_bytes(tag.as_bytes(), false),
+        None => std::ptr::null(),
+    }
+}
+
 fn class() -> &'static Class {
     static CLASS: OnceLock<&'static Class> = OnceLock::new();
     CLASS.get_or_init(|| boxed::register::<Tokenizer>(c"__CFStringTokenizer", None, true))
@@ -137,6 +222,7 @@ exports::exports! {
         "CFStringTokenizerGoToTokenAtIndex" => CFStringTokenizerGoToTokenAtIndex,
         "CFStringTokenizerAdvanceToNextToken" => CFStringTokenizerAdvanceToNextToken,
         "CFStringTokenizerGetCurrentTokenRange" => CFStringTokenizerGetCurrentTokenRange,
+        "CFStringTokenizerCopyBestStringLanguage" => CFStringTokenizerCopyBestStringLanguage,
     }
 }
 
@@ -173,6 +259,40 @@ mod tests {
             assert_eq!(CFStringTokenizerAdvanceToNextToken(tokens), TOKEN_NORMAL);
             assert_eq!(range(tokens), (6, 1));
             CFRelease(tokens);
+        }
+    }
+
+    fn tag(text: CFTypeRef, location: CFIndex, length: CFIndex) -> String {
+        let language = unsafe { CFStringTokenizerCopyBestStringLanguage(text, location, length) };
+        assert!(!language.is_null());
+        let tag = unsafe { string::as_string(language) }
+            .expect("language must be a CFString")
+            .utf8();
+        unsafe { CFRelease(language) };
+        String::from_utf8(tag).unwrap()
+    }
+
+    #[test]
+    fn best_language_reads_only_the_selected_range_and_reports_null_for_empty_text() {
+        crate::bootstrap();
+        let text = string::from_utf16(
+            &"xx \u{4f60}\u{597d}\u{4e16}\u{754c}"
+                .encode_utf16()
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(tag(text, 2, 4), "zh");
+        let english = string::from_bytes(b"hello world", false);
+        assert_eq!(tag(english, 0, 5), "en");
+        let language = unsafe { CFStringTokenizerCopyBestStringLanguage(english, 0, 0) };
+        assert!(language.is_null());
+        let language = unsafe { CFStringTokenizerCopyBestStringLanguage(text, 2, 4) };
+        assert!(!language.is_null());
+        unsafe { CFRelease(language) };
+        let language = unsafe { CFStringTokenizerCopyBestStringLanguage(english, 0, 100) };
+        assert!(language.is_null());
+        unsafe {
+            CFRelease(text);
+            CFRelease(english);
         }
     }
 

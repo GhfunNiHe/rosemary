@@ -585,7 +585,9 @@ unsafe extern "C" fn decide_policy(gtk: Ptr, decision: Ptr, kind: c_int, data: P
     let api = engine.api;
     match kind {
         gtk::POLICY_DECISION_NAVIGATION_ACTION | gtk::POLICY_DECISION_NEW_WINDOW_ACTION => {
-            const SELECTOR: &str = "webView:decidePolicyForNavigationAction:decisionHandler:";
+            const SELECTOR: &str =
+                "webView:decidePolicyForNavigationAction:preferences:decisionHandler:";
+            const LEGACY: &str = "webView:decidePolicyForNavigationAction:decisionHandler:";
             // SAFETY: a navigation decision, with its action.
             let (action, url) = unsafe {
                 let action =
@@ -596,7 +598,10 @@ unsafe extern "C" fn decide_policy(gtk: Ptr, decision: Ptr, kind: c_int, data: P
             if engine::tracing() {
                 eprintln!("rosemary: webkit: navigation to {url}");
             }
-            if !engine::responds(view.navigation, SELECTOR) {
+            // Word only implements the newer form, which hands it the
+            // `WKWebpagePreferences` it may edit before allowing the load.
+            let uses_preferences = engine::responds(view.navigation, SELECTOR);
+            if !uses_preferences && !engine::responds(view.navigation, LEGACY) {
                 return 0;
             }
             // SAFETY: the action belongs to the decision, live for this call.
@@ -611,8 +616,14 @@ unsafe extern "C" fn decide_policy(gtk: Ptr, decision: Ptr, kind: c_int, data: P
             let handler = decision_handler(engine, decision, url);
             // SAFETY: the delegate answers the selector, whose prototype this is.
             unsafe {
-                send!(view.navigation, "webView:decidePolicyForNavigationAction:decisionHandler:",
-                    view.object => Id, object => Id, handler => Id; ())
+                if uses_preferences {
+                    let preferences = configuration::webpage_preferences_of(view.configuration);
+                    send!(view.navigation, "webView:decidePolicyForNavigationAction:preferences:decisionHandler:",
+                        view.object => Id, object => Id, preferences => Id, handler => Id; ())
+                } else {
+                    send!(view.navigation, "webView:decidePolicyForNavigationAction:decisionHandler:",
+                        view.object => Id, object => Id, handler => Id; ())
+                }
             };
             1
         }

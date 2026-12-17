@@ -82,7 +82,7 @@ fn thread_bits(thread: libc::pthread_t) -> u64 {
 mod thread_ids {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-    const CAPACITY: usize = 1024;
+    pub(super) const CAPACITY: usize = 1024;
     static THREADS: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
     static IDS: [AtomicU32; CAPACITY] = [const { AtomicU32::new(0) }; CAPACITY];
     static QOS: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY];
@@ -152,6 +152,15 @@ mod thread_ids {
             }
         }
         None
+    }
+
+    pub(super) fn thread_at(index: usize) -> u64 {
+        THREADS[index].load(Ordering::Acquire)
+    }
+
+    pub(super) fn id_at(index: usize) -> Option<u32> {
+        let id = IDS[index].load(Ordering::Acquire);
+        (id != 0 && THREADS[index].load(Ordering::Acquire) != 0).then_some(id)
     }
 }
 
@@ -816,8 +825,13 @@ pub unsafe extern "C" fn threadid_np(thread: u64, out: u64) -> i32 {
 /// The vendored `libc++abi`
 /// keys `__cxa_guard_acquire`'s recursion check on it, which is why a program
 /// with a static initializer in a C++ image needs this on Linux at all - so
-/// [`id`] is the answer, unique while the thread runs.
+/// [`id`] is the answer, unique while the thread runs. Mach ports and the tokens
+/// standing in for them on other hosts are both `u32`, so the same type serves
+/// [`from_mach_thread_np`] as its inverse.
 ///
+/// # Safety
+///
+/// `thread` is a `pthread_t` this process issued, or zero for the calling thread.
 pub unsafe extern "C" fn mach_thread_np(thread: u64) -> u32 {
     #[cfg(target_os = "macos")]
     {
@@ -836,6 +850,64 @@ pub unsafe extern "C" fn mach_thread_np(thread: u64) -> u32 {
             }
         }
         id()
+    }
+}
+
+/// `pthread_t pthread_from_mach_thread_np(mach_port_t)`, Darwin's inverse.
+///
+/// The Mach exception-server handoffs `mbuinstrument` uses carry a thread port
+/// rather than a `pthread_t`; converting it back is the first thing the
+/// instrumenting thread does. The port names this crate hands out are the ones
+/// [`mach_thread_np`] returns, so the lookup goes through the same thread-name
+/// space that [`__pthread_kill`] uses. A borrowed builtin name has no extra
+/// reference to release here, exactly as on Darwin.
+///
+/// Zero - the null `pthread_t` - for a port that does not name a live thread in
+/// this task, which is what Darwin returns for a name it does not recognise.
+///
+/// # Safety
+///
+/// `port` is a borrowed Mach thread name this process previously obtained.
+pub unsafe extern "C" fn from_mach_thread_np(port: u32) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin answers this from the kernel's own name for the thread.
+        let thread = unsafe { libc::pthread_from_mach_thread_np(port as libc::mach_port_t) };
+        if thread.is_null() {
+            return 0;
+        }
+        handle::for_host(thread_bits(thread))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // The calling thread's own token is never in the registry until it has
+        // published itself, and it is always the id of the caller. Its guest
+        // handle is the one this thread already holds.
+        if port == id() {
+            return handle::current();
+        }
+        // Every other thread's port is a name in the Mach space; the name may
+        // stand for a registered thread or a host tid reported by the process
+        // server, and `thread_of` knows both.
+        let Some((pid, tid)) = crate::mach::space::thread_of(port) else {
+            return 0;
+        };
+        if pid != crate::process::host_self() || !starnix::process::has_thread(tid) {
+            return 0;
+        }
+        let host = if thread_ids::get(tid as u64) == Some(port) {
+            tid as u64
+        } else {
+            let mut found = None;
+            for index in 0..thread_ids::CAPACITY {
+                if thread_ids::id_at(index) == Some(port) {
+                    found = Some(thread_ids::thread_at(index));
+                    break;
+                }
+            }
+            found.unwrap_or(tid as u64)
+        };
+        handle::for_host(host)
     }
 }
 
@@ -1389,6 +1461,7 @@ exports::exports! {
         #[cfg(not(target_os = "macos"))]
         "pthread_cpu_number_np" => cpu_number_np,
         "pthread_mach_thread_np" => mach_thread_np,
+        "pthread_from_mach_thread_np" => from_mach_thread_np,
         "pthread_yield_np" => yield_np,
         "pthread_set_qos_class_self_np" => set_qos_class_self_np,
         "pthread_get_qos_class_np" => get_qos_class_np,
@@ -2005,6 +2078,70 @@ mod tests {
             GO.store(true, Ordering::Release);
             assert_eq!(join(thread, 0), 0);
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn mach_thread_np_round_trips_through_from_mach_thread_np() {
+        use std::sync::atomic::AtomicBool;
+
+        static GO: AtomicBool = AtomicBool::new(false);
+        extern "C" fn wait(_: u64) -> u64 {
+            while !GO.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            0
+        }
+
+        GO.store(false, Ordering::Release);
+        let mut worker = 0u64;
+        unsafe {
+            assert_eq!(
+                create(&mut worker as *mut _ as u64, 0, wait as *const () as u64, 0,),
+                0
+            );
+
+            let own_port = mach_thread_np(0);
+            assert_ne!(own_port, 0);
+            let own = handle::pthread_self();
+            assert_eq!(
+                handle::pthread_equal(from_mach_thread_np(own_port), own),
+                1,
+                "the calling thread's port must name its own pthread_t"
+            );
+
+            let worker_port = mach_thread_np(worker);
+            assert_ne!(worker_port, 0);
+            assert_eq!(
+                handle::pthread_equal(from_mach_thread_np(worker_port), worker),
+                1,
+                "a created thread's port must name the pthread_t create issued"
+            );
+
+            GO.store(true, Ordering::Release);
+            assert_eq!(join(worker, 0), 0);
+        }
+    }
+
+    #[test]
+    fn from_mach_thread_np_is_exported() {
+        let ours = from_mach_thread_np as *const () as usize as u64;
+        assert_eq!(
+            crate::symbol("pthread_from_mach_thread_np"),
+            Some(ours),
+            "the guest import must bind to this implementation"
+        );
+    }
+
+    #[test]
+    fn from_mach_thread_np_rejects_an_unknown_port() {
+        // A port name the space has never handed out names no thread.
+        let bogus = crate::mach::space::MACH_PORT_NULL.wrapping_sub(1);
+        assert_eq!(unsafe { from_mach_thread_np(bogus) }, 0);
+        assert_eq!(
+            unsafe { from_mach_thread_np(crate::mach::space::MACH_PORT_NULL) },
+            0
+        );
     }
 
     fn this_thread() -> u64 {

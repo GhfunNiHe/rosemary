@@ -397,7 +397,7 @@ pub unsafe extern "C" fn block_notify(handle: u64, queue: u64, notification: u64
             }
             super::queue::async_owned(queue, copied);
         });
-    if let Err(_) = spawned {
+    if spawned.is_err() {
         // SAFETY: no waiter took the reference; drop it and the block copy.
         unsafe {
             Arc::decrement_strong_count(state_addr as *const BlockState);

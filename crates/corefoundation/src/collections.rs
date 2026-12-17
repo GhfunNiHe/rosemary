@@ -270,6 +270,165 @@ impl SetContents {
     }
 }
 
+/// A bag entry: one held reference and how many times the caller added it.
+struct BagEntry {
+    value: CFTypeRef,
+    count: usize,
+}
+
+impl BagEntry {
+    fn values(&mut self) -> Vec<CFTypeRef> {
+        let values = vec![self.value; self.count];
+        self.count = 0;
+        values
+    }
+}
+
+/// A multiset: the same value may be present many times, each occurrence
+/// retaining it. Resolution of which values are equal uses the callbacks.
+pub struct BagContents {
+    entries: Vec<BagEntry>,
+    index: HashIndex,
+    pub policy: Policy,
+}
+
+impl Drop for BagContents {
+    fn drop(&mut self) {
+        let policy = self.policy;
+        for value in self.take_all() {
+            policy.release(value);
+        }
+    }
+}
+
+impl BagContents {
+    pub fn new(policy: Policy) -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashIndex::default(),
+            policy,
+        }
+    }
+
+    /// The number of *distinct* values, not the sum of their counts.
+    pub fn distinct_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The total number of occurrences.
+    pub fn len(&self) -> usize {
+        self.entries.iter().map(|entry| entry.count).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn count_of(&self, value: CFTypeRef) -> usize {
+        let hash = HashIndex::mix(self.policy.hash(value));
+        self.find(value, hash)
+            .map_or(0, |at| self.entries[at].count)
+    }
+
+    fn find(&self, value: CFTypeRef, hash: u64) -> Option<usize> {
+        let policy = self.policy;
+        self.index
+            .find(hash, |at| policy.equal(self.entries[at].value, value))
+    }
+
+    /// The member equal to `value`, or null.
+    pub fn member(&self, value: CFTypeRef) -> CFTypeRef {
+        let hash = HashIndex::mix(self.policy.hash(value));
+        self.find(value, hash)
+            .map_or(std::ptr::null(), |at| self.entries[at].value)
+    }
+
+    pub fn contains(&self, value: CFTypeRef) -> bool {
+        !self.member(value).is_null()
+    }
+
+    /// Add `value`, retaining it once for this occurrence.
+    pub fn insert(&mut self, value: CFTypeRef) {
+        let hash = HashIndex::mix(self.policy.hash(value));
+        if let Some(at) = self.find(value, hash) {
+            self.entries[at].count += 1;
+        } else {
+            let value = self.policy.retain(value);
+            self.entries.push(BagEntry { value, count: 1 });
+            self.index.push(hash);
+        }
+        // The equal callback may have observed a value whose -hash changed while
+        // the bag held it. The index is keyed by the hash computed at insertion;
+        // that is the hash the first equal member answered, so lookups are
+        // consistent even if the object later mutates.
+    }
+
+    /// Remove one occurrence of `value`. Returns the reference the bag held.
+    pub fn remove(&mut self, value: CFTypeRef) -> Option<CFTypeRef> {
+        let hash = HashIndex::mix(self.policy.hash(value));
+        let at = self.find(value, hash)?;
+        if self.entries[at].count > 1 {
+            self.entries[at].count -= 1;
+        } else {
+            self.index.swap_remove(at);
+            return Some(self.entries.swap_remove(at).value);
+        }
+        Some(self.entries[at].value)
+    }
+
+    /// Remove every occurrence of `value`. Returns the references the bag held
+    /// so the caller can release them.
+    pub fn remove_all_of(&mut self, value: CFTypeRef) -> Vec<CFTypeRef> {
+        let hash = HashIndex::mix(self.policy.hash(value));
+        let Some(at) = self.find(value, hash) else {
+            return Vec::new();
+        };
+        self.index.swap_remove(at);
+        self.entries.swap_remove(at).values()
+    }
+
+    /// Take every occurrence of every value. The caller owns the references.
+    pub fn take_all(&mut self) -> Vec<CFTypeRef> {
+        self.index.clear();
+        self.entries
+            .drain(..)
+            .flat_map(|mut entry| entry.values())
+            .collect()
+    }
+
+    /// Each value, once per occurrence, in insertion order.
+    pub fn values(&self) -> Vec<CFTypeRef> {
+        self.entries
+            .iter()
+            .flat_map(|entry| std::iter::repeat_n(entry.value, entry.count))
+            .collect()
+    }
+}
+
+pub fn bag_class() -> &'static Class {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    let p = *CLASS.get_or_init(|| {
+        objc::class::ptr(register::<BagContents>(
+            c"__NSCFBag",
+            crate::base::mutable_pair(c"NSBag", c"NSMutableBag"),
+        )) as usize
+    });
+    // SAFETY: a leaked `Class` this crate registered.
+    unsafe { &*(p as *const Class) }
+}
+
+/// Build an empty bag with `policy`.
+pub fn new_bag(policy: Policy) -> CFTypeRef {
+    make(bag_class(), BagContents::new(policy))
+}
+
+/// # Safety
+///
+/// As [`contents`].
+pub unsafe fn bag<'a>(object: CFTypeRef) -> Option<&'a mut BagContents> {
+    unsafe { contents(object, bag_class()) }
+}
+
 pub fn set_class() -> &'static Class {
     static CLASS: OnceLock<usize> = OnceLock::new();
     let p = *CLASS.get_or_init(|| {

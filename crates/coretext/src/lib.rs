@@ -18,9 +18,11 @@ use chrome::fonts::{self, FaceInfo, LoadedFace};
 
 mod collection;
 mod face;
+mod text;
 
 pub use collection::*;
 pub use face::*;
+pub use text::*;
 
 const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
     // The attributed-string keys are shared with AppKit's where both
@@ -99,6 +101,19 @@ const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
         "CTTypesetterOptionForcedEmbeddingLevel",
     ),
     ("_kCTVerticalFormsAttributeName", "CTVerticalForms"),
+    (
+        "_kCTFontCharacterSetAttribute",
+        "NSCTFontCharacterSetAttribute",
+    ),
+    (
+        "_kCTFontDisplayNameAttribute",
+        "NSCTFontDisplayNameAttribute",
+    ),
+    ("_kCTFontEnabledAttribute", "NSCTFontEnabledAttribute"),
+    (
+        "_kCTFontMacintoshEncodingsAttribute",
+        "NSCTFontMacintoshEncodingsAttribute",
+    ),
 ];
 
 /// Where a resolved font's face lives. Private to this runtime, so a guest
@@ -1366,6 +1381,214 @@ pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorFromData(data: CFTypeR
     face_attributes(first, 0.0)
 }
 
+/// `CFStringRef CTFontCopyDisplayName(CTFontRef)`: the full name, which is what
+/// the user interface shows for a font.
+pub unsafe extern "C" fn CTFontCopyDisplayName(font: CFTypeRef) -> CFTypeRef {
+    unsafe { CTFontCopyName(font, key("CTFontFullNameKey")) }
+}
+
+/// `CFArrayRef CTFontCopySupportedLanguages(CTFontRef)`: BCP-47 language tags
+/// for the scripts the face has glyphs for.
+pub unsafe extern "C" fn CTFontCopySupportedLanguages(font: CFTypeRef) -> CFTypeRef {
+    let tags: Vec<&str> = match loaded(font) {
+        Some(face) => languages(&face),
+        None => Vec::new(),
+    };
+    let names: Vec<CFTypeRef> = tags.iter().map(|tag| string(tag)).collect();
+    let array = collections::new_array(&names, type_policy(), false);
+    names.into_iter().for_each(release);
+    array
+}
+
+/// `CTFontRef CTFontCreateWithFontDescriptorAndOptions(CTFontDescriptorRef,
+/// CGFloat, const CGAffineTransform *, CTFontDescriptorOptions)`: the options
+/// only pick how a descriptor is matched, which this runtime does not vary, so
+/// they are ignored.
+pub unsafe extern "C" fn CTFontCreateWithFontDescriptorAndOptions(
+    descriptor: CFTypeRef,
+    size: f64,
+    matrix: *const c_void,
+    _options: u32,
+) -> CFTypeRef {
+    unsafe { CTFontCreateWithFontDescriptor(descriptor, size, matrix) }
+}
+
+/// `CFDictionaryRef CTFontDescriptorCopyAttributes(CTFontDescriptorRef)`.
+pub unsafe extern "C" fn CTFontDescriptorCopyAttributes(descriptor: CFTypeRef) -> CFTypeRef {
+    if descriptor.is_null() {
+        return std::ptr::null();
+    }
+    // A descriptor here is its attributes dictionary.
+    if unsafe { collections::dictionary(descriptor) }.is_none() {
+        return std::ptr::null();
+    }
+    unsafe { corefoundation::api::CFRetain(descriptor) }
+}
+
+/// `CFTypeRef CTFontDescriptorCopyLocalizedAttribute(CTFontDescriptorRef,
+/// CFStringRef, CFStringRef *actualLanguage)`.
+pub unsafe extern "C" fn CTFontDescriptorCopyLocalizedAttribute(
+    descriptor: CFTypeRef,
+    attribute: CFTypeRef,
+    actual_language: *mut CFTypeRef,
+) -> CFTypeRef {
+    let value = unsafe { CTFontDescriptorCopyAttribute(descriptor, attribute) };
+    if !actual_language.is_null() {
+        let language = match value.is_null() {
+            true => std::ptr::null(),
+            false => string("en"),
+        };
+        // SAFETY: the caller's optional out-parameter.
+        unsafe { *actual_language = language };
+    }
+    value
+}
+
+/// `CTFontDescriptorRef CTFontDescriptorCreateCopyWithVariation(
+/// CTFontDescriptorRef, CFNumberRef variationIdentifier, CGFloat
+/// variationValue)`: the descriptor with one variation axis set, other axes
+/// kept.
+pub unsafe extern "C" fn CTFontDescriptorCreateCopyWithVariation(
+    descriptor: CFTypeRef,
+    variation_identifier: CFTypeRef,
+    variation_value: f64,
+) -> CFTypeRef {
+    if descriptor.is_null() {
+        return std::ptr::null();
+    }
+    let Some(axis) = (unsafe { collections::number(variation_identifier) }) else {
+        // Without an axis there is nothing to vary.
+        return unsafe { corefoundation::api::CFRetain(descriptor) };
+    };
+    let axis = axis.as_f64() as i64;
+    let existing = get(descriptor, "NSCTFontVariationAttribute");
+    let mut entries: Vec<(CFTypeRef, CFTypeRef)> =
+        match unsafe { collections::dictionary(existing) } {
+            Some(dictionary) => dictionary.entries().to_vec(),
+            None => Vec::new(),
+        };
+    entries.retain(|(tag, _)| {
+        // SAFETY: the tag keys are numbers this runtime allocated.
+        unsafe { collections::number(*tag) }.is_none_or(|number| number.as_f64() as i64 != axis)
+    });
+    let tag = collections::new_number(Number::Integer(axis));
+    let value = collections::new_number(Number::Float(variation_value));
+    entries.push((tag, value));
+    let variation = new_dictionary(&entries);
+    release(tag);
+    release(value);
+    let overrides = new_dictionary(&[(key("NSCTFontVariationAttribute"), variation)]);
+    release(variation);
+    let copy = merged_attributes(descriptor, overrides);
+    release(overrides);
+    copy
+}
+
+/// `CGGlyph CTFontGetGlyphWithName(CTFontRef, CFStringRef)`: the glyph the
+/// face's `post` or `CFF` names, or zero.
+pub unsafe extern "C" fn CTFontGetGlyphWithName(font: CFTypeRef, name: CFTypeRef) -> u16 {
+    let Some(face) = loaded(font) else {
+        return 0;
+    };
+    // SAFETY: a name string, or something `bytes` answers empty for.
+    let bytes = unsafe { foundation::string::bytes(name as _) };
+    let Ok(name) = std::str::from_utf8(&bytes) else {
+        return 0;
+    };
+    face.face()
+        .glyph_index_by_name(name)
+        .map_or(0, |glyph| glyph.0)
+}
+
+/// `CTStringEncoding CTFontGetStringEncoding(CTFontRef)`: the Unicode encoding
+/// for a face with a Unicode character map, and MacRoman otherwise.
+pub unsafe extern "C" fn CTFontGetStringEncoding(font: CFTypeRef) -> u32 {
+    const MAC_ROMAN: u32 = 0;
+    const UNICODE: u32 = 0x0000_0100;
+    let unicode = loaded(font).is_some_and(|face| {
+        let Some(cmap) = face.face().tables().cmap else {
+            return false;
+        };
+        let mut found = false;
+        for subtable in cmap.subtables {
+            if subtable.is_unicode() {
+                found = true;
+                break;
+            }
+        }
+        found
+    });
+    match unicode {
+        true => UNICODE,
+        false => MAC_ROMAN,
+    }
+}
+
+/// `void CTFontGetVerticalTranslationsForGlyphs(CTFontRef, const CGGlyph *,
+/// CGSize *, CFIndex)`.
+///
+/// FIXME (ACCURACY): a face with no vertical metrics translates by zero, which
+/// is what every face here answers.
+pub unsafe extern "C" fn CTFontGetVerticalTranslationsForGlyphs(
+    _font: CFTypeRef,
+    _glyphs: *const u16,
+    translations: *mut NSSize,
+    count: isize,
+) {
+    let Ok(count) = usize::try_from(count) else {
+        return;
+    };
+    if translations.is_null() {
+        return;
+    }
+    for at in 0..count {
+        // SAFETY: the caller supplies `count` writable sizes.
+        unsafe { translations.add(at).write(NSSize::default()) }
+    }
+}
+
+/// `CFArrayRef CTFontManagerCopyAvailablePostScriptNames()`.
+pub unsafe extern "C" fn CTFontManagerCopyAvailablePostScriptNames() -> CFTypeRef {
+    let mut names: Vec<String> = fonts::all_faces()
+        .into_iter()
+        .map(|face| face.postscript)
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    let strings: Vec<CFTypeRef> = names.iter().map(|name| string(name)).collect();
+    let array = collections::new_array(&strings, type_policy(), false);
+    strings.into_iter().for_each(release);
+    array
+}
+
+/// `bool CTFontManagerRegisterGraphicsFont(CGFontRef, CFErrorRef *)`.
+///
+/// FIXME (ACCURACY): a graphics font here is only its attributes, with no file
+/// to register, so registration always reports failure.
+pub unsafe extern "C" fn CTFontManagerRegisterGraphicsFont(
+    _font: CFTypeRef,
+    error: *mut CFTypeRef,
+) -> bool {
+    if !error.is_null() {
+        // SAFETY: the caller's optional out-parameter.
+        unsafe { *error = std::ptr::null() };
+    }
+    false
+}
+
+/// `bool CTFontManagerUnregisterGraphicsFont(CGFontRef, CFErrorRef *)`.
+pub unsafe extern "C" fn CTFontManagerUnregisterGraphicsFont(
+    _font: CFTypeRef,
+    error: *mut CFTypeRef,
+) -> bool {
+    if !error.is_null() {
+        // SAFETY: the caller's optional out-parameter.
+        unsafe { *error = std::ptr::null() };
+    }
+    false
+}
+
 exports::exports! {
     functions {
         "CTFontCreateUIFontForLanguage" => CTFontCreateUIFontForLanguage,
@@ -1419,6 +1642,35 @@ exports::exports! {
         "CTFontCreateForString" => CTFontCreateForString,
         "CTFontCollectionCreateFromAvailableFonts" => CTFontCollectionCreateFromAvailableFonts,
         "CTFontCollectionCreateMatchingFontDescriptors" => CTFontCollectionCreateMatchingFontDescriptors,
+        "CTFontCopyDisplayName" => CTFontCopyDisplayName,
+        "CTFontCopySupportedLanguages" => CTFontCopySupportedLanguages,
+        "CTFontCreateWithFontDescriptorAndOptions" => CTFontCreateWithFontDescriptorAndOptions,
+        "CTFontDescriptorCopyAttributes" => CTFontDescriptorCopyAttributes,
+        "CTFontDescriptorCopyLocalizedAttribute" => CTFontDescriptorCopyLocalizedAttribute,
+        "CTFontDescriptorCreateCopyWithVariation" => CTFontDescriptorCreateCopyWithVariation,
+        "CTFontGetGlyphWithName" => CTFontGetGlyphWithName,
+        "CTFontGetStringEncoding" => CTFontGetStringEncoding,
+        "CTFontGetVerticalTranslationsForGlyphs" => CTFontGetVerticalTranslationsForGlyphs,
+        "CTFontManagerCopyAvailablePostScriptNames" => CTFontManagerCopyAvailablePostScriptNames,
+        "CTFontManagerRegisterGraphicsFont" => CTFontManagerRegisterGraphicsFont,
+        "CTFontManagerUnregisterGraphicsFont" => CTFontManagerUnregisterGraphicsFont,
+        "CTFramesetterCreateWithAttributedString" => CTFramesetterCreateWithAttributedString,
+        "CTFramesetterCreateFrame" => CTFramesetterCreateFrame,
+        "CTFramesetterSuggestFrameSizeWithConstraints" => CTFramesetterSuggestFrameSizeWithConstraints,
+        "CTFrameGetLines" => CTFrameGetLines,
+        "CTFrameDraw" => CTFrameDraw,
+        "CTLineCreateTruncatedLine" => CTLineCreateTruncatedLine,
+        "CTLineGetBoundsWithOptions" => CTLineGetBoundsWithOptions,
+        "CTLineGetGlyphRuns" => CTLineGetGlyphRuns,
+        "CTRunGetGlyphCount" => CTRunGetGlyphCount,
+        "CTRunGetAttributes" => CTRunGetAttributes,
+        "CTRunGetStatus" => CTRunGetStatus,
+        "CTRunGetStringRange" => CTRunGetStringRange,
+        "CTRunGetAdvances" => CTRunGetAdvances,
+        "CTRunGetGlyphs" => CTRunGetGlyphs,
+        "CTRunGetPositions" => CTRunGetPositions,
+        "CTRunGetStringIndices" => CTRunGetStringIndices,
+        "CTRunGetStringIndicesPtr" => CTRunGetStringIndicesPtr,
     }
 }
 
@@ -1589,6 +1841,255 @@ mod tests {
             assert!((total - sum).abs() < 1e-9, "total {total} vs sum {sum}");
             assert!(total > 0.0);
             release(font);
+        }
+    }
+
+    /// Read a `CFStringRef` this runtime made back as text.
+    fn cf_string(value: CFTypeRef) -> String {
+        // SAFETY: a string this runtime allocated.
+        let bytes = unsafe { foundation::string::bytes(value as _) };
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn display_name_is_the_full_name() {
+        let Some(font) = default_font(12.0) else {
+            return;
+        };
+        // SAFETY: a live font.
+        unsafe {
+            let display = CTFontCopyDisplayName(font);
+            let full = CTFontCopyFullName(font);
+            match (display.is_null(), full.is_null()) {
+                (true, true) => {}
+                (false, false) => assert_eq!(cf_string(display), cf_string(full)),
+                _ => panic!("display and full name disagree on being present"),
+            }
+            for object in [display, full, font] {
+                release(object);
+            }
+        }
+    }
+
+    #[test]
+    fn supported_languages_include_english() {
+        let Some(font) = default_font(12.0) else {
+            return;
+        };
+        // SAFETY: a live font, and an array this call returns.
+        unsafe {
+            let languages = CTFontCopySupportedLanguages(font);
+            let array = collections::array(languages).expect("an array of language tags");
+            let tags: Vec<String> = array.values.iter().map(|value| cf_string(*value)).collect();
+            assert!(tags.iter().any(|tag| tag == "en"), "tags {tags:?}");
+            release(languages);
+            release(font);
+        }
+    }
+
+    #[test]
+    fn glyph_lookup_by_name_round_trips() {
+        let Some(font) = default_font(12.0) else {
+            return;
+        };
+        let Some(face) = loaded(font) else {
+            release(font);
+            return;
+        };
+        let Some(glyph) = face.face().glyph_index('A') else {
+            release(font);
+            return;
+        };
+        let Some(name) = face.face().glyph_name(glyph) else {
+            release(font);
+            return;
+        };
+        let name = string(name);
+        // SAFETY: a live font and a name string.
+        unsafe {
+            assert_eq!(CTFontGetGlyphWithName(font, name), glyph.0);
+            release(name);
+            release(font);
+        }
+    }
+
+    #[test]
+    fn string_encoding_is_unicode_for_a_unicode_face() {
+        let Some(font) = default_font(12.0) else {
+            return;
+        };
+        // SAFETY: a live font.
+        unsafe {
+            assert_eq!(CTFontGetStringEncoding(font), 0x0000_0100);
+            release(font);
+        }
+    }
+
+    #[test]
+    fn descriptor_copy_attributes_keeps_the_name() {
+        foundation::bootstrap();
+        let name = string("Fira Mono");
+        // SAFETY: live CoreFoundation objects.
+        unsafe {
+            let descriptor = CTFontDescriptorCreateWithNameAndSize(name, 12.0);
+            let copy = CTFontDescriptorCopyAttributes(descriptor);
+            let kept = CTFontDescriptorCopyAttribute(copy, key("CTFontNameAttribute"));
+            assert!(!copy.is_null());
+            assert_eq!(cf_string(kept), "Fira Mono");
+            for object in [kept, copy, descriptor, name] {
+                release(object);
+            }
+        }
+    }
+
+    #[test]
+    fn localized_attribute_reports_english() {
+        foundation::bootstrap();
+        let name = string("Fira Mono");
+        // SAFETY: live CoreFoundation objects.
+        unsafe {
+            let descriptor = CTFontDescriptorCreateWithNameAndSize(name, 12.0);
+            let mut language = std::ptr::null();
+            let value = CTFontDescriptorCopyLocalizedAttribute(
+                descriptor,
+                key("CTFontNameAttribute"),
+                &mut language,
+            );
+            assert!(!value.is_null());
+            assert_eq!(cf_string(language), "en");
+            for object in [value, language, descriptor, name] {
+                release(object);
+            }
+        }
+    }
+
+    #[test]
+    fn descriptor_copy_with_variation_sets_an_axis() {
+        foundation::bootstrap();
+        let name = string("Fira Mono");
+        let axis =
+            collections::new_number(Number::Integer(i64::from(u32::from_be_bytes(*b"wght"))));
+        // SAFETY: live CoreFoundation objects.
+        unsafe {
+            let descriptor = CTFontDescriptorCreateWithNameAndSize(name, 12.0);
+            let copy = CTFontDescriptorCreateCopyWithVariation(descriptor, axis, 1.5);
+            let variation = get(copy, "NSCTFontVariationAttribute");
+            let dictionary = collections::dictionary(variation).expect("a variation dictionary");
+            let found = dictionary.entries().iter().any(|(tag, value)| {
+                collections::number(*tag)
+                    .is_some_and(|n| n.as_f64() as u32 == u32::from_be_bytes(*b"wght"))
+                    && collections::number(*value).is_some_and(|n| (n.as_f64() - 1.5).abs() < 1e-9)
+            });
+            assert!(found, "the axis is in the variation dictionary");
+            for object in [copy, descriptor, axis, name] {
+                release(object);
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_translations_are_zero() {
+        let Some(font) = default_font(12.0) else {
+            return;
+        };
+        let glyphs = [0u16, 1];
+        let mut translations = [NSSize {
+            width: 1.0,
+            height: 1.0,
+        }; 2];
+        // SAFETY: two glyphs and two writable sizes.
+        unsafe {
+            CTFontGetVerticalTranslationsForGlyphs(
+                font,
+                glyphs.as_ptr(),
+                translations.as_mut_ptr(),
+                glyphs.len() as isize,
+            );
+            release(font);
+        }
+        assert!(
+            translations
+                .iter()
+                .all(|t| t.width == 0.0 && t.height == 0.0)
+        );
+    }
+
+    #[test]
+    fn available_postscript_names_are_listed() {
+        foundation::bootstrap();
+        if fonts::all_faces().is_empty() {
+            return;
+        }
+        // SAFETY: the manager returns an array of strings.
+        unsafe {
+            let names = CTFontManagerCopyAvailablePostScriptNames();
+            let array = collections::array(names).expect("an array of PostScript names");
+            assert!(!array.values.is_empty());
+            release(names);
+        }
+    }
+
+    #[test]
+    fn descriptor_and_options_create_keeps_the_size() {
+        foundation::bootstrap();
+        let name = string("Fira Mono");
+        // SAFETY: live CoreFoundation objects.
+        unsafe {
+            let descriptor = CTFontDescriptorCreateWithNameAndSize(name, 20.0);
+            let font =
+                CTFontCreateWithFontDescriptorAndOptions(descriptor, 0.0, std::ptr::null(), 0);
+            assert_eq!(CTFontGetSize(font), 20.0);
+            for object in [font, descriptor, name] {
+                release(object);
+            }
+        }
+    }
+
+    #[test]
+    fn text_layout_symbols_refuse_cleanly() {
+        // SAFETY: these accept null and answer with empty values.
+        unsafe {
+            assert!(CTFramesetterCreateWithAttributedString(std::ptr::null()).is_null());
+            assert!(
+                CTFramesetterCreateFrame(
+                    std::ptr::null(),
+                    CFRange {
+                        location: 0,
+                        length: 0
+                    },
+                    std::ptr::null(),
+                    std::ptr::null()
+                )
+                .is_null()
+            );
+            assert!(CTFrameGetLines(std::ptr::null()).is_null());
+            assert!(CTLineGetGlyphRuns(std::ptr::null()).is_null());
+            assert!(
+                CTLineCreateTruncatedLine(std::ptr::null(), 0.0, 0, std::ptr::null()).is_null()
+            );
+            assert_eq!(CTRunGetGlyphCount(std::ptr::null()), 0);
+            assert_eq!(CTRunGetStringRange(std::ptr::null()).length, 0);
+            assert!(CTRunGetAttributes(std::ptr::null()).is_null());
+            assert!(CTRunGetStringIndicesPtr(std::ptr::null()).is_null());
+            let bounds = CTLineGetBoundsWithOptions(std::ptr::null(), 0);
+            assert_eq!(bounds.size.width, 0.0);
+            let mut fit = CFRange {
+                location: 5,
+                length: 5,
+            };
+            let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                std::ptr::null(),
+                CFRange {
+                    location: 0,
+                    length: 0,
+                },
+                std::ptr::null(),
+                NSSize::default(),
+                &mut fit,
+            );
+            assert_eq!(suggested.width, 0.0);
+            assert_eq!(fit.location, 0);
+            CTFrameDraw(std::ptr::null(), std::ptr::null());
         }
     }
 }

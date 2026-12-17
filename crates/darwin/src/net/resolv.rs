@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn every_resolv_symbol_is_registered() {
         for name in names() {
-            assert!(symbol(&name).is_some(), "{name} has no implementation");
+            assert!(symbol(name).is_some(), "{name} has no implementation");
             assert_eq!(crate::library_of(name), Some(library::RESOLV));
         }
     }
