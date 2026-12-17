@@ -35,17 +35,20 @@ pub mod memory {
     }
 }
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::io;
-use std::os::fd::RawFd;
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::os::{
+    fd::RawFd,
+    unix::{ffi::OsStrExt, fs::MetadataExt},
+};
+use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{kinfo, sysctl};
 use crate::process::{
-    Audit, Descriptor, Footprint, Identity, Process, Region, State, Thread, Usage,
+    Audit, Descriptor, FileId, Footprint, Identity, InUse, Process, Region, State, Thread, Usage,
 };
 use crate::socket::Peer;
 use crate::system::{CpuTicks, Memory, Swap, page_size};
@@ -81,15 +84,6 @@ fn kinfo_procs(flavor: libc::c_int, pid: i32) -> Option<Vec<libc::kinfo_proc>> {
 
 fn kinfo_proc(pid: i32) -> Option<libc::kinfo_proc> {
     kinfo_procs(libc::KERN_PROC_PID, pid)?.into_iter().next()
-}
-
-fn text(chars: &[c_char]) -> String {
-    let bytes: Vec<u8> = chars
-        .iter()
-        .map(|&c| c as u8)
-        .take_while(|&b| b != 0)
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn state(stat: c_char) -> State {
@@ -212,14 +206,35 @@ pub fn threads(pid: i32) -> Option<Vec<Thread>> {
     Some(
         procs
             .iter()
-            .map(|proc| Thread {
-                tid: proc.ki_tid,
+            .map(|proc| {
+                // SAFETY: i8 and u8 have the same alignment (one byte) and are POD types.
+                let ki_tdname = CStr::from_bytes_until_nul(unsafe {
+                    slice::from_raw_parts(proc.ki_tdname.as_ptr().cast(), proc.ki_tdname.len())
+                })
+                .unwrap_or(c"")
+                .to_bytes();
+                let ki_moretdname = CStr::from_bytes_until_nul(unsafe {
+                    slice::from_raw_parts(
+                        proc.ki_moretdname.as_ptr().cast(),
+                        proc.ki_moretdname.len(),
+                    )
+                })
+                .unwrap_or(c"")
+                .to_bytes();
                 // A long name spills from `ki_tdname` into `ki_moretdname`.
-                name: text(&proc.ki_tdname) + &text(&proc.ki_moretdname),
-                user_ns: timeval_ns(proc.ki_rusage.ru_utime),
-                system_ns: timeval_ns(proc.ki_rusage.ru_stime),
-                state: state(proc.ki_stat),
-                nice: proc.ki_nice as i32,
+                let mut name_buf = Vec::with_capacity(ki_tdname.len() + ki_moretdname.len());
+                name_buf.extend(ki_tdname);
+                name_buf.extend(ki_moretdname);
+                let name = String::from_utf8_lossy_owned(name_buf);
+
+                Thread {
+                    tid: proc.ki_tid,
+                    name,
+                    user_ns: timeval_ns(proc.ki_rusage.ru_utime),
+                    system_ns: timeval_ns(proc.ki_rusage.ru_stime),
+                    state: state(proc.ki_stat),
+                    nice: proc.ki_nice as i32,
+                }
             })
             .collect(),
     )
@@ -240,6 +255,17 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
 pub fn descriptors() -> io::Result<Vec<Descriptor>> {
     let bytes = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, crate::process::me()))?;
     kinfo::descriptors(&bytes)
+}
+
+/// The files `KERN_PROC_VMMAP` shows mapped.
+fn mapped_files(bytes: &[u8]) -> Vec<FileId> {
+    vmentries(bytes)
+        .filter_map(|ent| {
+            (ent.kve_type == libc::KVME_TYPE_VNODE
+                && ent.kve_status & libc::KF_ATTR_VALID as u16 != 0)
+                .then_some((ent.kve_vn_fsid, ent.kve_vn_fileid))
+        })
+        .collect()
 }
 
 /// `KERN_PROC_VMMAP`'s packed records.
@@ -430,8 +456,27 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
     })
 }
 
-pub fn in_use(_pid: i32) -> Option<crate::process::InUse> {
-    None
+pub fn in_use(pid: i32) -> Option<InUse> {
+    let kinfo::VNodes {
+        mut directories,
+        mut open,
+    } = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, pid))
+        .ok()
+        .and_then(|b| kinfo::vnodes(&b).ok())?;
+    let mut mapped = sysctl::bytes(&proc_mib(libc::KERN_PROC_VMMAP, pid))
+        .as_deref()
+        .map(mapped_files)
+        .unwrap_or_default();
+
+    for v in [&mut directories, &mut open, &mut mapped] {
+        v.sort_unstable();
+        v.dedup();
+    }
+    Some(InUse {
+        directories,
+        open,
+        mapped,
+    })
 }
 
 pub fn fd_path(fd: RawFd) -> Option<PathBuf> {
@@ -443,8 +488,14 @@ pub fn fd_path(fd: RawFd) -> Option<PathBuf> {
     if unsafe { libc::fcntl(fd, libc::F_KINFO, &raw mut info) } != 0 {
         return None;
     }
-    let path = text(&info.kf_path);
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    // SAFETY: `c_char` and `u8` have the same alignment (one byte) and are
+    // valid for the duration of this borrow.
+    let kf_path =
+        unsafe { slice::from_raw_parts(info.kf_path.as_ptr().cast(), info.kf_path.len()) };
+    let path = Path::new(OsStr::from_bytes(
+        CStr::from_bytes_until_nul(kf_path).ok()?.to_bytes(),
+    ));
+    (!path.is_empty()).then(|| path.to_path_buf())
 }
 
 pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
@@ -593,6 +644,11 @@ pub fn xattr_is_missing(error: &io::Error) -> bool {
 
 pub fn enter_total_store_order() -> bool {
     false
+}
+
+/// Pages are the granule here.
+pub fn protection_granule() -> Option<u64> {
+    None
 }
 
 #[cfg(test)]
