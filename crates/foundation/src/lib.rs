@@ -14,6 +14,7 @@ pub mod bundle;
 pub mod calculate;
 mod cf_attributed_string;
 pub mod characterset;
+mod condition;
 mod constant;
 pub mod cookies;
 pub mod decimal;
@@ -48,6 +49,7 @@ pub use corefoundation::plist;
 pub mod pool;
 pub mod processinfo;
 pub mod proxy;
+mod regex;
 pub mod runtime;
 mod signature;
 pub mod string;
@@ -57,6 +59,7 @@ pub mod thread;
 pub mod timer;
 mod timezone;
 pub mod unarchiver;
+mod undo;
 pub mod url;
 mod urlcomponents;
 pub mod urlsession;
@@ -105,6 +108,9 @@ pub fn bootstrap() {
         timer::install();
         timezone::install();
         thread::install();
+        condition::install();
+        undo::install();
+        regex::install();
         operation::install();
         url::install();
         urlcomponents::install();
@@ -320,8 +326,12 @@ pub const CLASSES: &[&str] = &[
     "NSTimeZone",
     "NSFormatter",
     "NSThread",
+    "NSCondition",
     "NSLock",
     "NSRecursiveLock",
+    "NSUndoManager",
+    "NSRegularExpression",
+    "NSTextCheckingResult",
     "NSOperation",
     "NSBlockOperation",
     "NSOperationQueue",
@@ -533,6 +543,35 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "NSUserActivityTypeBrowsingWeb",
     ),
     ("_NSUserNotificationDefaultSoundName", "DefaultSoundName"),
+    ("_NSUndoManagerCheckpointNotification", undo::CHECKPOINT),
+    (
+        "_NSUndoManagerWillCloseUndoGroupNotification",
+        undo::WILL_CLOSE_GROUP,
+    ),
+    (
+        "_NSUndoManagerDidCloseUndoGroupNotification",
+        undo::DID_CLOSE_GROUP,
+    ),
+    (
+        "_NSUndoManagerDidOpenUndoGroupNotification",
+        undo::DID_OPEN_GROUP,
+    ),
+    (
+        "_NSUndoManagerWillUndoChangeNotification",
+        undo::WILL_UNDO_CHANGE,
+    ),
+    (
+        "_NSUndoManagerDidUndoChangeNotification",
+        undo::DID_UNDO_CHANGE,
+    ),
+    (
+        "_NSUndoManagerWillRedoChangeNotification",
+        undo::WILL_REDO_CHANGE,
+    ),
+    (
+        "_NSUndoManagerDidRedoChangeNotification",
+        undo::DID_REDO_CHANGE,
+    ),
 ];
 
 pub const NOTIFICATION_NAMES: &[&str] = &[

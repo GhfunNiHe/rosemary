@@ -14,9 +14,57 @@ pub struct Color {
     green: CGFloat,
     blue: CGFloat,
     alpha: CGFloat,
+    /// A heap copy of the block passed to `+colorWithName:dynamicProvider:`,
+    /// or nil for a plain component colour.
+    provider: Id,
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Color>();
+
+/// Whether `color` is an instance of this crate's `NSColor`.
+unsafe fn is_color(color: Id) -> bool {
+    if color.is_null() {
+        return false;
+    }
+    unsafe { objc::object::class_of(color) }.is_some_and(|c| {
+        objc::class::lookup(c"NSColor").is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
+    })
+}
+
+/// The components of `color`, evaluating any dynamic provider against
+/// `appearance` (or the current drawing appearance when none is given).
+///
+/// `depth` bounds nested dynamic providers so a block that answers with
+/// another dynamic colour - or loops back to this one - cannot exhaust the
+/// stack.
+unsafe fn resolved_components(
+    color: Id,
+    appearance: Option<Id>,
+    depth: u8,
+) -> (f64, f64, f64, f64) {
+    if !unsafe { is_color(color) } {
+        return (0.0, 0.0, 0.0, 1.0);
+    }
+    // SAFETY: the check above says it is one of this crate's colours.
+    let c = unsafe { &*(color as *const Color) };
+    if !c.provider.is_null() && depth < 8 {
+        let appearance = match appearance {
+            Some(appearance) if !appearance.is_null() => appearance,
+            _ => crate::appearance::current_appearance(),
+        };
+        // SAFETY: `provider` is a copied `NSColor *(^)(NSAppearance *)`.
+        if let Some(invoke) = unsafe { objc::block::invoke(c.provider) } {
+            // SAFETY: a block literal of `NSColor *(^)(NSAppearance *)`; the
+            // block itself is the hidden first argument.
+            let f: unsafe extern "C" fn(Id, Id) -> Id = unsafe { std::mem::transmute(invoke) };
+            let resolved = unsafe { f(c.provider, appearance) };
+            if !resolved.is_null() && resolved != color {
+                return unsafe { resolved_components(resolved, Some(appearance), depth + 1) };
+            }
+        }
+    }
+    (c.red, c.green, c.blue, c.alpha)
+}
 
 /// The components of `color`, or opaque black for anything that is not one.
 ///
@@ -24,15 +72,23 @@ pub const INSTANCE_SIZE: usize = size_of::<Color>();
 ///
 /// `color` must be null or an object this runtime allocated.
 pub unsafe fn components(color: Id) -> (f64, f64, f64, f64) {
-    let is_color = unsafe { objc::object::class_of(color) }.is_some_and(|c| {
-        objc::class::lookup(c"NSColor").is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
-    });
-    if !is_color {
-        return (0.0, 0.0, 0.0, 1.0);
-    }
-    // SAFETY: the check above says it is one of this crate's colours.
-    let c = unsafe { &*(color as *const Color) };
-    (c.red, c.green, c.blue, c.alpha)
+    unsafe { resolved_components(color, None, 0) }
+}
+
+/// The components of `color`, evaluating any dynamic provider against
+/// `appearance` (or the current drawing appearance when nil).
+///
+/// # Safety
+///
+/// `color` must be null or an object this runtime allocated, and `appearance`
+/// must be null or an `NSAppearance`.
+pub unsafe fn components_for_appearance(color: Id, appearance: Id) -> (f64, f64, f64, f64) {
+    let appearance = if appearance.is_null() {
+        crate::appearance::current_appearance()
+    } else {
+        appearance
+    };
+    unsafe { resolved_components(color, Some(appearance), 0) }
 }
 
 /// A colour object holding these components, owned by nobody: the caller gets it
@@ -52,6 +108,7 @@ fn allocate(red: f64, green: f64, blue: f64, alpha: f64) -> Id {
         (*color).green = green;
         (*color).blue = blue;
         (*color).alpha = alpha;
+        (*color).provider = std::ptr::null_mut();
     }
     color as Id
 }
@@ -292,6 +349,66 @@ unsafe extern "C" fn color_named(class: Id, sel: Sel, name: Id) -> Id {
     unsafe { color_named_bundle(class, sel, name, std::ptr::null_mut()) }
 }
 
+/// `+[NSColor colorWithName:dynamicProvider:]`
+///
+/// A colour that keeps a heap copy of `provider` and evaluates it whenever its
+/// components are read, passing the current drawing appearance. A nil provider
+/// answers nil; a nil name is accepted because the colour resolves from the
+/// provider rather than from any catalog entry.
+unsafe extern "C" fn color_with_name_dynamic_provider(
+    _class: Id,
+    _sel: Sel,
+    _name: Id,
+    provider: Id,
+) -> Id {
+    if provider.is_null() {
+        return std::ptr::null_mut();
+    }
+    let color = allocate(0.0, 0.0, 0.0, 1.0);
+    // SAFETY: freshly allocated; the block is copied to the heap so it
+    // outlives a stack literal the caller may pass and is released in dealloc.
+    unsafe {
+        (*(color as *mut Color)).provider = objc::block::copy(provider);
+    }
+    objc::arc::autorelease(color)
+}
+
+unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
+    // SAFETY: a colour of this crate's.
+    let color = unsafe { &mut *(receiver as *mut Color) };
+    if !color.provider.is_null() {
+        let provider = std::mem::replace(&mut color.provider, std::ptr::null_mut());
+        objc::block::release(provider);
+    }
+    objc::arc::finalize(receiver);
+}
+
+/// `-[NSColor resolvedColorWithAppearance:]`
+///
+/// Resolves a dynamic colour's provider against `appearance` (or the current
+/// drawing appearance when nil) and answers an ordinary component colour. A
+/// static colour is returned as itself.
+unsafe extern "C" fn resolved_color_with_appearance(receiver: Id, _sel: Sel, appearance: Id) -> Id {
+    if !unsafe { is_color(receiver) } {
+        return receiver;
+    }
+    // SAFETY: a colour of this crate's.
+    if unsafe { (*(receiver as *const Color)).provider }.is_null() {
+        return receiver;
+    }
+    // SAFETY: the receiver is a dynamic colour of this crate's.
+    let (red, green, blue, alpha) = unsafe { components_for_appearance(receiver, appearance) };
+    make(red, green, blue, alpha)
+}
+
+/// `-[NSColor colorWithSystemEffect:]`
+///
+/// The receiver: control states here draw the plain colour rather than shading
+/// it, so the effect is accepted without changing the components.
+unsafe extern "C" fn color_with_system_effect(receiver: Id, _sel: Sel, _effect: isize) -> Id {
+    receiver
+}
+
 /// `+currentControlTint`: `NSBlueControlTint`, the default appearance's, which
 /// the selection and accent colours above are.
 unsafe extern "C" fn current_control_tint(_class: Id, _sel: Sel) -> usize {
@@ -372,14 +489,14 @@ unsafe extern "C" fn color_with_white(_class: Id, _sel: Sel, white: CGFloat, alp
 }
 
 unsafe extern "C" fn component(receiver: Id, sel: Sel) -> CGFloat {
-    // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
+    // SAFETY: a colour of this crate's, or anything else reads as opaque black.
+    let (red, green, blue, alpha) = unsafe { components(receiver) };
     // SAFETY: a registered selector is a NUL-terminated interned name.
     match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
-        b"redComponent" => c.red,
-        b"greenComponent" => c.green,
-        b"blueComponent" => c.blue,
-        _ => c.alpha,
+        b"redComponent" => red,
+        b"greenComponent" => green,
+        b"blueComponent" => blue,
+        _ => alpha,
     }
 }
 
@@ -486,10 +603,12 @@ unsafe extern "C" fn get_component_array(receiver: Id, _sel: Sel, out: *mut CGFl
     if out.is_null() {
         return;
     }
-    // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
+    // SAFETY: a colour of this crate's, or anything else reads as opaque black.
+    let (red, green, blue, alpha) = unsafe { components(receiver) };
     // SAFETY: the caller states there is room for every component.
-    unsafe { std::ptr::copy_nonoverlapping([c.red, c.green, c.blue, c.alpha].as_ptr(), out, 4) };
+    unsafe {
+        std::ptr::copy_nonoverlapping([red, green, blue, alpha].as_ptr(), out, 4);
+    }
 }
 
 /// `-whiteComponent`, the brightness of a grey colour.
@@ -499,8 +618,8 @@ unsafe extern "C" fn get_component_array(receiver: Id, _sel: Sel, out: *mut CGFl
 /// any weighting gives the same number back.
 unsafe extern "C" fn white_component(receiver: Id, _sel: Sel) -> CGFloat {
     // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
-    0.299 * c.red + 0.587 * c.green + 0.114 * c.blue
+    let (red, green, blue, _) = unsafe { components(receiver) };
+    0.299 * red + 0.587 * green + 0.114 * blue
 }
 
 /// `-getWhite:alpha:`
@@ -508,16 +627,17 @@ unsafe extern "C" fn white_component(receiver: Id, _sel: Sel) -> CGFloat {
 /// # Safety
 ///
 /// Each out-parameter is null or writable for one `CGFloat`.
-unsafe extern "C" fn get_white(receiver: Id, sel: Sel, white: *mut CGFloat, alpha: *mut CGFloat) {
+unsafe extern "C" fn get_white(receiver: Id, _sel: Sel, white: *mut CGFloat, alpha: *mut CGFloat) {
     // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
+    let (red, green, blue, a) = unsafe { components(receiver) };
+    let w = 0.299 * red + 0.587 * green + 0.114 * blue;
     // SAFETY: the caller states each is null or writable.
     unsafe {
         if !white.is_null() {
-            *white = white_component(receiver, sel);
+            *white = w;
         }
         if !alpha.is_null() {
-            *alpha = c.alpha;
+            *alpha = a;
         }
     }
 }
@@ -531,16 +651,11 @@ unsafe extern "C" fn get_components(
     alpha: *mut CGFloat,
 ) {
     // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
+    let (r, g, b, a) = unsafe { components(receiver) };
     // SAFETY: four out-parameters, each null or writable, as the method's
     // contract says.
     unsafe {
-        for (slot, value) in [
-            (red, c.red),
-            (green, c.green),
-            (blue, c.blue),
-            (alpha, c.alpha),
-        ] {
+        for (slot, value) in [(red, r), (green, g), (blue, b), (alpha, a)] {
             if !slot.is_null() {
                 *slot = value;
             }
@@ -639,6 +754,7 @@ pub(crate) fn install() {
         "currentControlTint" => current_control_tint, c"Q16@0:8";
         "colorNamed:" => color_named, c"@24@0:8@16";
         "colorNamed:bundle:" => color_named_bundle, c"@32@0:8@16@24";
+        "colorWithName:dynamicProvider:" => color_with_name_dynamic_provider, c"@32@0:8@16@?24";
         "controlAlternatingRowBackgroundColors" => alternating_row_colors, c"@16@0:8";
         "alternatingContentBackgroundColors" => alternating_row_colors, c"@16@0:8";
         "colorWithCalibratedRed:green:blue:alpha:" => color_with_rgba, c"@48@0:8d16d24d32d40";
@@ -653,6 +769,8 @@ pub(crate) fn install() {
     methods!(class, {
         "highlightWithLevel:" => highlight_with_level, c"@24@0:8d16";
         "colorWithAlphaComponent:" => color_with_alpha_component, c"@24@0:8d16";
+        "colorWithSystemEffect:" => color_with_system_effect, c"@24@0:8q16";
+        "resolvedColorWithAppearance:" => resolved_color_with_appearance, c"@24@0:8@16";
         "setFill" => set_fill, c"v16@0:8";
         "setStroke" => set_stroke, c"v16@0:8";
         "set" => set_both, c"v16@0:8";
@@ -676,6 +794,7 @@ pub(crate) fn install() {
         "colorNameComponent" => name_component, c"@16@0:8";
         "localizedCatalogNameComponent" => name_component, c"@16@0:8";
         "localizedColorNameComponent" => name_component, c"@16@0:8";
+        "dealloc" => dealloc, c"v16@0:8";
     });
 }
 
@@ -803,6 +922,252 @@ mod tests {
         assert_eq!(
             unsafe { components(std::ptr::null_mut()) },
             (0.0, 0.0, 0.0, 1.0)
+        );
+    }
+
+    #[repr(C)]
+    struct GlobalBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: *const c_void,
+        descriptor: *const [u64; 2],
+    }
+
+    /// `Block_descriptor_1`: reserved, then the block's size.
+    static GLOBAL_BLOCK_DESCRIPTOR: [u64; 2] = [0, size_of::<GlobalBlock>() as u64];
+
+    impl GlobalBlock {
+        fn new(imp: *const c_void) -> Box<Self> {
+            let isa = objc::class::lookup(c"__NSGlobalBlock__")
+                .map(|class| objc::class::ptr(class) as *const c_void)
+                .expect("registered by `objc::block`");
+            Box::new(Self {
+                isa,
+                // BLOCK_IS_GLOBAL.
+                flags: 1 << 28,
+                reserved: 0,
+                invoke: imp,
+                descriptor: &GLOBAL_BLOCK_DESCRIPTOR,
+            })
+        }
+
+        fn id(&self) -> Id {
+            self as *const Self as Id
+        }
+    }
+
+    /// The dynamic provider the tests use: dark answers black, anything else
+    /// white, and a null appearance returns nil.
+    unsafe extern "C" fn provider_selecting_by_appearance(_block: Id, appearance: Id) -> Id {
+        if appearance.is_null() {
+            return std::ptr::null_mut();
+        }
+        let name = unsafe { crate::appearance::name(appearance, objc::sel::get("name")) };
+        let name = unsafe { foundation::string::bytes(name) };
+        if String::from_utf8_lossy(&name).contains("Dark") {
+            named_color("blackColor").expect("a named colour")
+        } else {
+            named_color("whiteColor").expect("a named colour")
+        }
+    }
+
+    fn color_class() -> Id {
+        objc::class::ptr(objc::class::lookup(c"NSColor").expect("NSColor")) as Id
+    }
+
+    /// `+[NSColor colorWithName:dynamicProvider:]` resolves its block against
+    /// the current appearance on every component query, including switching
+    /// appearance after the colour was made.
+    #[test]
+    fn dynamic_provider_resolves_against_the_current_appearance() {
+        crate::bootstrap();
+        crate::appearance::use_aqua_on_this_thread();
+        let block = GlobalBlock::new(provider_selecting_by_appearance as *const c_void);
+        let name = foundation::string::from_str("RosemaryDynamicColor");
+        let f: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let pool = objc::arc::pool_push();
+        let color = unsafe {
+            f(
+                color_class(),
+                objc::sel::get("colorWithName:dynamicProvider:"),
+                name,
+                block.id(),
+            )
+        };
+        assert!(!color.is_null());
+        // SAFETY: a colour this crate just made.
+        assert_eq!(unsafe { components(color) }, (1.0, 1.0, 1.0, 1.0));
+
+        crate::appearance::use_dark_aqua_on_this_thread();
+        // SAFETY: the same colour object, now in Dark Aqua.
+        assert_eq!(unsafe { components(color) }, (0.0, 0.0, 0.0, 1.0));
+
+        // Every query path resolves the provider, not just `components`.
+        let red: unsafe extern "C" fn(Id, Sel) -> f64 =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        assert_eq!(unsafe { red(color, objc::sel::get("redComponent")) }, 0.0);
+        let get: unsafe extern "C" fn(Id, Sel, *mut f64, *mut f64, *mut f64, *mut f64) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let (mut r, mut g, mut b, mut a) = (9.0, 9.0, 9.0, 9.0);
+        unsafe {
+            get(
+                color,
+                objc::sel::get("getRed:green:blue:alpha:"),
+                &mut r,
+                &mut g,
+                &mut b,
+                &mut a,
+            );
+        }
+        assert_eq!((r, g, b, a), (0.0, 0.0, 0.0, 1.0));
+        let cg: unsafe extern "C" fn(Id, Sel) -> *const c_void =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let cg = unsafe { cg(color, objc::sel::get("CGColor")) };
+        assert!(!cg.is_null());
+        // SAFETY: a CGColor this runtime just made, with four components.
+        let comps = unsafe { crate::cgcontext::CGColorGetComponents(cg as _) };
+        assert!(!comps.is_null());
+        // SAFETY: as above.
+        let [cr, cg_, cb, ca] = unsafe { *(comps as *const [f64; 4]) };
+        assert_eq!((cr, cg_, cb, ca), (0.0, 0.0, 0.0, 1.0));
+
+        // Explicit resolution against Aqua while Dark Aqua is current.
+        let resolved: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let resolved = unsafe {
+            resolved(
+                color,
+                objc::sel::get("resolvedColorWithAppearance:"),
+                crate::appearance::aqua(),
+            )
+        };
+        assert!(!resolved.is_null());
+        // SAFETY: a colour this crate just made.
+        assert_eq!(unsafe { components(resolved) }, (1.0, 1.0, 1.0, 1.0));
+
+        // Control-state effects leave the colour itself usable.
+        let effect: unsafe extern "C" fn(Id, Sel, isize) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        assert_eq!(
+            unsafe { effect(color, objc::sel::get("colorWithSystemEffect:"), 3) },
+            color
+        );
+
+        crate::appearance::use_aqua_on_this_thread();
+        objc::arc::pool_pop(pool);
+    }
+
+    /// A nil provider makes no colour; a nil name is accepted when a provider
+    /// can resolve the colour.
+    #[test]
+    fn dynamic_provider_handles_nil_provider_and_nil_name() {
+        crate::bootstrap();
+        crate::appearance::use_aqua_on_this_thread();
+        let block = GlobalBlock::new(provider_selecting_by_appearance as *const c_void);
+        let name = foundation::string::from_str("RosemaryDynamicNilTest");
+        let f: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let sel = objc::sel::get("colorWithName:dynamicProvider:");
+
+        let nil_provider = unsafe { f(color_class(), sel, name, std::ptr::null_mut()) };
+        assert!(nil_provider.is_null());
+
+        let pool = objc::arc::pool_push();
+        let color = unsafe { f(color_class(), sel, std::ptr::null_mut(), block.id()) };
+        assert!(!color.is_null());
+        // SAFETY: a colour this crate just made.
+        assert_eq!(unsafe { components(color) }, (1.0, 1.0, 1.0, 1.0));
+        objc::arc::pool_pop(pool);
+    }
+
+    static BLOCK_COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static BLOCK_DISPOSALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[repr(C)]
+    struct TestDescriptor {
+        reserved: usize,
+        size: usize,
+        copy: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+        dispose: Option<unsafe extern "C" fn(*mut c_void)>,
+    }
+
+    // SAFETY: immutable descriptor holding function pointers.
+    unsafe impl Sync for TestDescriptor {}
+
+    #[repr(C)]
+    struct StackBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: *const c_void,
+        descriptor: *const TestDescriptor,
+        captured: *mut c_void,
+    }
+
+    unsafe extern "C" fn test_block_copy(_destination: *mut c_void, _source: *const c_void) {
+        BLOCK_COPIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn test_block_dispose(_block: *mut c_void) {
+        BLOCK_DISPOSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    static TEST_DESCRIPTOR: TestDescriptor = TestDescriptor {
+        reserved: 0,
+        size: size_of::<StackBlock>(),
+        copy: Some(test_block_copy),
+        dispose: Some(test_block_dispose),
+    };
+
+    /// The colour copies a stack block to the heap when it is made, and
+    /// dealloc releases that copy so the block's dispose helper runs.
+    #[test]
+    fn dynamic_colour_copies_and_releases_its_provider_block() {
+        crate::bootstrap();
+        crate::appearance::use_aqua_on_this_thread();
+        BLOCK_COPIES.store(0, std::sync::atomic::Ordering::SeqCst);
+        BLOCK_DISPOSALS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let stack_isa = objc::class::lookup(c"__NSStackBlock__")
+            .map(|class| objc::class::ptr(class) as *const c_void)
+            .expect("registered by `objc::block`");
+        let stack = StackBlock {
+            isa: stack_isa,
+            // HAS_COPY_DISPOSE; a stack block has neither NEEDS_FREE nor
+            // IS_GLOBAL.
+            flags: 1 << 25,
+            reserved: 0,
+            invoke: provider_selecting_by_appearance as *const c_void,
+            descriptor: &TEST_DESCRIPTOR,
+            captured: std::ptr::null_mut(),
+        };
+        let f: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let pool = objc::arc::pool_push();
+        let color = unsafe {
+            f(
+                color_class(),
+                objc::sel::get("colorWithName:dynamicProvider:"),
+                std::ptr::null_mut(),
+                &stack as *const StackBlock as Id,
+            )
+        };
+        assert!(!color.is_null());
+        assert_eq!(
+            BLOCK_COPIES.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the stack block was copied to the heap"
+        );
+        // SAFETY: a colour this crate just made.
+        assert_eq!(unsafe { components(color) }, (1.0, 1.0, 1.0, 1.0));
+        // Popping the pool releases the colour, whose dealloc releases the
+        // provider copy and runs its dispose helper.
+        objc::arc::pool_pop(pool);
+        assert_eq!(
+            BLOCK_DISPOSALS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "dealloc released the provider copy"
         );
     }
 }

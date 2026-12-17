@@ -130,6 +130,18 @@ unsafe extern "C" fn current(_class: Id, _sel: Sel) -> Id {
     })
 }
 
+/// What the current thread draws in: the appearance dynamic colours resolve
+/// against when no explicit appearance is given.
+pub(crate) fn current_appearance() -> Id {
+    // SAFETY: the class side ignores its receiver.
+    unsafe {
+        current(
+            std::ptr::null_mut(),
+            objc::sel::get("currentDrawingAppearance"),
+        )
+    }
+}
+
 unsafe extern "C" fn set_current(_class: Id, _sel: Sel, appearance: Id) {
     let appearance = objc::arc::retain(appearance);
     let old = CURRENT.with(|current| current.replace(appearance as usize));
@@ -161,13 +173,16 @@ pub(crate) fn use_aqua_on_this_thread() {
     unsafe { set_current(std::ptr::null_mut(), sel, aqua()) };
 }
 
+/// Draw this thread in Dark Aqua, for tests that switch appearances.
+#[cfg(test)]
+pub(crate) fn use_dark_aqua_on_this_thread() {
+    let sel = objc::sel::get("setCurrentAppearance:");
+    // SAFETY: the class side ignores its receiver.
+    unsafe { set_current(std::ptr::null_mut(), sel, named(DARK_AQUA)) };
+}
+
 pub fn is_dark() -> bool {
-    let appearance = unsafe {
-        current(
-            std::ptr::null_mut(),
-            objc::sel::get("currentDrawingAppearance"),
-        )
-    };
+    let appearance = current_appearance();
     let name = unsafe { name(appearance, objc::sel::get("name")) };
     let name = unsafe { foundation::string::bytes(name) };
     dark(&String::from_utf8_lossy(&name))

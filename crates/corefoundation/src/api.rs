@@ -4629,10 +4629,81 @@ pub unsafe extern "C" fn CFNullGetTypeID() -> CFTypeID {
     objc::class::lookup(c"NSNull").map_or(0, crate::base::type_id_of)
 }
 
-/// `CFTypeID CFBagGetTypeID(void)`. No bag is ever made here, so the answer
-/// only has to be an ID no object reports: not zero, and not a class address.
+/// `CFTypeID CFBagGetTypeID(void)`: the registered `__NSCFBag` class.
 pub unsafe extern "C" fn CFBagGetTypeID() -> CFTypeID {
-    1
+    crate::base::type_id_of(collections::bag_class())
+}
+
+/// `CFBagCallBacks` has the same five fields as `CFDictionaryKeyCallBacks`:
+/// version, retain, release, copyDescription, equal and hash.
+pub use crate::callbacks::KeyCallBacks as CFBagCallBacks;
+
+/// `kCFTypeBagCallBacks`: retain CF objects and compare with CFEqual/CFHash.
+pub static TYPE_BAG_CALLBACKS: CFBagCallBacks = CFBagCallBacks {
+    version: 0,
+    retain: Some(crate::callbacks::retain),
+    release: Some(crate::callbacks::release),
+    copy_description: None,
+    equal: Some(crate::callbacks::equal),
+    hash: Some(crate::callbacks::hash),
+};
+
+/// `CFMutableBagRef CFBagCreateMutable(CFAllocatorRef, CFIndex, const CFBagCallBacks *)`
+pub unsafe extern "C" fn CFBagCreateMutable(
+    _allocator: CFAllocatorRef,
+    _capacity: CFIndex,
+    callbacks: *const CFBagCallBacks,
+) -> CFTypeRef {
+    // SAFETY: null, or a live callbacks structure supplied by the caller.
+    collections::new_bag(unsafe { crate::callbacks::Policy::from_key(callbacks) })
+}
+
+/// Add one occurrence of `value` to `bag`.
+pub unsafe extern "C" fn CFBagAddValue(bag: CFTypeRef, value: CFTypeRef) {
+    if let Some(bag) = unsafe { collections::bag(bag) } {
+        bag.insert(value);
+    }
+}
+
+/// `Boolean CFBagContainsValue(CFBagRef, const void *value)`
+pub unsafe extern "C" fn CFBagContainsValue(bag: CFTypeRef, value: CFTypeRef) -> Boolean {
+    unsafe { collections::bag(bag) }.is_some_and(|bag| bag.contains(value)) as Boolean
+}
+
+/// Remove one occurrence of `value` from `bag`.
+pub unsafe extern "C" fn CFBagRemoveValue(bag: CFTypeRef, value: CFTypeRef) {
+    let Some(bag) = (unsafe { collections::bag(bag) }) else {
+        return;
+    };
+    if let Some(removed) = bag.remove(value) {
+        bag.policy.release(removed);
+    }
+}
+
+/// Remove every occurrence of every value.
+pub unsafe extern "C" fn CFBagRemoveAllValues(bag: CFTypeRef) {
+    let Some(bag) = (unsafe { collections::bag(bag) }) else {
+        return;
+    };
+    let policy = bag.policy;
+    for removed in bag.take_all() {
+        policy.release(removed);
+    }
+}
+
+/// The total number of occurrences, not the number of distinct values.
+pub unsafe extern "C" fn CFBagGetCount(bag: CFTypeRef) -> CFIndex {
+    unsafe { collections::bag(bag) }.map_or(0, |bag| bag.len() as CFIndex)
+}
+
+/// How many times `value` is present in `bag`.
+pub unsafe extern "C" fn CFBagGetCountOfValue(bag: CFTypeRef, value: CFTypeRef) -> CFIndex {
+    unsafe { collections::bag(bag) }.map_or(0, |bag| bag.count_of(value) as CFIndex)
+}
+
+/// The member equal to `value`, or null.
+pub unsafe extern "C" fn CFBagGetValue(bag: CFTypeRef, value: CFTypeRef) -> CFTypeRef {
+    unsafe { collections::bag(bag) }.map_or(std::ptr::null(), |bag| bag.member(value))
 }
 
 /// `CFStringRef CFCopyTypeIDDescription(CFTypeID)`: the type's name, spelled
@@ -5178,5 +5249,58 @@ mod no_copy_tests {
             *SEEN.lock().unwrap(),
             [(chars.as_ptr() as usize, info as usize)]
         );
+    }
+}
+
+#[cfg(test)]
+mod bag_tests {
+    use super::*;
+    use std::ptr::null;
+
+    #[test]
+    fn a_bag_counts_equal_values_and_removes_one_at_a_time() {
+        crate::bootstrap();
+        unsafe {
+            let bag = CFBagCreateMutable(null(), 0, null());
+            assert!(CFGetTypeID(bag) != 0);
+            let one = 1usize as CFTypeRef;
+            let two = 2usize as CFTypeRef;
+            CFBagAddValue(bag, one);
+            CFBagAddValue(bag, one);
+            CFBagAddValue(bag, one);
+            CFBagAddValue(bag, two);
+            assert_eq!(CFBagGetCount(bag), 4);
+            assert_eq!(CFBagGetCountOfValue(bag, one), 3);
+            assert_eq!(CFBagContainsValue(bag, one), 1);
+            assert_eq!(CFBagGetValue(bag, one), one);
+            CFBagRemoveValue(bag, one);
+            assert_eq!(CFBagGetCountOfValue(bag, one), 2);
+            CFBagRemoveValue(bag, one);
+            CFBagRemoveValue(bag, one);
+            assert_eq!(CFBagGetCountOfValue(bag, one), 0);
+            assert_eq!(CFBagContainsValue(bag, one), 0);
+            CFBagAddValue(bag, one);
+            CFBagAddValue(bag, one);
+            CFBagRemoveAllValues(bag);
+            assert_eq!(CFBagGetCount(bag), 0);
+            CFRelease(bag);
+        }
+    }
+
+    #[test]
+    fn a_bag_with_null_callbacks_compares_by_pointer() {
+        crate::bootstrap();
+        unsafe {
+            let bag = CFBagCreateMutable(null(), 0, null());
+            let one = 1usize as CFTypeRef;
+            let other = 2usize as CFTypeRef;
+            CFBagAddValue(bag, one);
+            CFBagAddValue(bag, one);
+            CFBagAddValue(bag, other);
+            assert_eq!(CFBagGetCountOfValue(bag, one), 2);
+            assert_eq!(CFBagGetCountOfValue(bag, other), 1);
+            assert_eq!(CFBagGetCount(bag), 3);
+            CFRelease(bag);
+        }
     }
 }

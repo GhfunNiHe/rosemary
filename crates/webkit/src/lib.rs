@@ -63,6 +63,7 @@ const CLASSES: &[&std::ffi::CStr] = &[
     c"WKPreferences",
     c"WKUserContentController",
     c"WKWebsiteDataStore",
+    c"WKWebpagePreferences",
     c"WKHTTPCookieStore",
     c"WKUserScript",
     c"WKWebView",
@@ -210,6 +211,46 @@ mod tests {
             .expect("cookie data type");
         // SAFETY: data symbols publish the address of a process-lifetime cell.
         assert_ne!(unsafe { *(*cookie_cell as *const u64) }, 0);
+    }
+
+    #[test]
+    fn webpage_preferences_default_and_mutable() {
+        bootstrap();
+        let class = objc::class::lookup(c"WKWebpagePreferences").expect("registered");
+        // SAFETY: each message is sent with its method's prototype.
+        unsafe {
+            let preferences = send!(objc::class::ptr(class) as Id, "new"; Id);
+            assert_eq!(send!(preferences, "allowsContentJavaScript"; u8), 1);
+            send!(preferences, "setAllowsContentJavaScript:", 0u8 => u8; ());
+            assert_eq!(send!(preferences, "allowsContentJavaScript"; u8), 0);
+        }
+        let symbols = data_symbols();
+        assert!(
+            symbols
+                .iter()
+                .any(|(name, _)| name == "_OBJC_CLASS_$_WKWebpagePreferences")
+        );
+        assert!(
+            symbols
+                .iter()
+                .any(|(name, _)| name == "_OBJC_METACLASS_$_WKWebpagePreferences")
+        );
+    }
+
+    #[test]
+    fn configuration_hands_out_default_webpage_preferences() {
+        bootstrap();
+        let class = objc::class::lookup(c"WKWebViewConfiguration").expect("registered");
+        // SAFETY: each message is sent with its method's prototype.
+        unsafe {
+            let configuration = send!(objc::class::ptr(class) as Id, "new"; Id);
+            let preferences = send!(configuration, "defaultWebpagePreferences"; Id);
+            assert!(!preferences.is_null());
+            assert_eq!(
+                preferences,
+                send!(configuration, "defaultWebpagePreferences"; Id)
+            );
+        }
     }
 
     #[test]

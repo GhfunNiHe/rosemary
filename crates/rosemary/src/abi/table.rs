@@ -380,6 +380,12 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         &["CAFrameRateRangeMake"],
         vec![structure(&[F32; 3]), S(F32), S(F32), S(F32)],
     );
+    add(
+        &["CTFramesetterSuggestFrameSizeWithConstraints"],
+        vec![point(), S(P), S(I64), S(I64), S(P), point(), S(P)],
+    );
+    add(&["CTLineGetBoundsWithOptions"], vec![rect(), S(P), S(U64)]);
+    add(&["CTRunGetStringRange"], vec![range(), S(P)]);
     rows
 }
 
@@ -698,6 +704,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // process-wide constant. A guest branching on `CFGetTypeID(x) ==
     // CFStringGetTypeID()` works only while both come from the host's own.
     sig!("CFBagGetTypeID", U64),
+    sig!("CFBagCreateMutable", P, P, I64, P),
+    sig!("CFBagAddValue", V, P, P),
+    sig!("CFBagContainsValue", BOOL, P, P),
+    sig!("CFBagRemoveValue", V, P, P),
+    sig!("CFBagRemoveAllValues", V, P),
+    sig!("CFBagGetCount", I64, P),
+    sig!("CFBagGetCountOfValue", I64, P, P),
+    sig!("CFBagGetValue", P, P, P),
     sig!("CFBooleanGetTypeID", U64),
     sig!("CFDateGetTypeID", U64),
     sig!("CFNullGetTypeID", U64),
@@ -804,6 +818,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFStringTokenizerSetString", V, P, P, I64, I64),
     sig!("CFStringTokenizerGoToTokenAtIndex", U64, P, I64),
     sig!("CFStringTokenizerAdvanceToNextToken", U64, P),
+    sig!("CFStringTokenizerCopyBestStringLanguage", P, P, I64, I64),
+    sig!("pthread_from_mach_thread_np", P, U32),
     sig!("CFNetworkCopySystemProxySettings", P),
     //
     // The callback is argument two and the host calls it on whatever thread
@@ -5221,6 +5237,44 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("PMPaperGetPPDPaperName", I32, P, P),
     sig!("PMRelease", I32, P),
     sig!("PMSessionDefaultPageFormat", I32, P, P),
+    // CoreText
+    sig!("CTFontCopyDisplayName", P, P),
+    sig!("CTFontCopySupportedLanguages", P, P),
+    sig!("CTFontCreateWithFontDescriptorAndOptions", P, P, F64, P, U32),
+    sig!("CTFontDescriptorCopyAttributes", P, P),
+    sig!("CTFontDescriptorCopyLocalizedAttribute", P, P, P, P),
+    sig!("CTFontDescriptorCreateCopyWithVariation", P, P, P, F64),
+    sig!("CTFontGetGlyphWithName", U16, P, P),
+    sig!("CTFontGetStringEncoding", U32, P),
+    sig!("CTFontGetVerticalTranslationsForGlyphs", V, P, P, P, I64),
+    sig!("CTFontManagerCopyAvailablePostScriptNames", P),
+    sig!("CTFontManagerRegisterGraphicsFont", BOOL, P, P),
+    sig!("CTFontManagerUnregisterGraphicsFont", BOOL, P, P),
+    sig!("CTFrameDraw", V, P, P),
+    sig!("CTFrameGetLines", P, P),
+    sig!("CTFramesetterCreateFrame", P, P, I64, I64, P, P),
+    sig!("CTFramesetterCreateWithAttributedString", P, P),
+    sig!("CTLineCreateTruncatedLine", P, P, F64, U32, P),
+    sig!("CTLineGetGlyphRuns", P, P),
+    sig!("CTRunGetAdvances", V, P, I64, I64, P),
+    sig!("CTRunGetAttributes", P, P),
+    sig!("CTRunGetGlyphCount", I64, P),
+    sig!("CTRunGetGlyphs", V, P, I64, I64, P),
+    sig!("CTRunGetPositions", V, P, I64, I64, P),
+    sig!("CTRunGetStatus", U32, P),
+    sig!("CTRunGetStringIndices", V, P, I64, I64, P),
+    sig!("CTRunGetStringIndicesPtr", P, P),
+    // CFNetwork / CFHTTP
+    sig!("CFHTTPMessageCreateEmpty", P, P, U8),
+    sig!("CFHTTPMessageGetTypeID", U64),
+    sig!("CFHTTPMessageCopyHeaderFieldValue", P, P, P),
+    sig!("CFHTTPMessageCopyRequestMethod", P, P),
+    sig!("CFHTTPMessageCopyRequestURL", P, P),
+    sig!("CFHTTPMessageAppendBytes", U8, P, P, I64),
+    sig!("CFHTTPMessageSetBody", V, P, P),
+    sig!("CFHTTPMessageCopyBody", P, P),
+    sig!("CFHTTPMessageCopySerializedMessage", P, P),
+    sig!("CFHTTPAuthenticationGetTypeID", U64),
 ];
 
 /// The commonest refusal by far, and the least interesting: a symbol that is a

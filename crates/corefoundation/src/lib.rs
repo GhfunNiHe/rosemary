@@ -47,6 +47,7 @@ pub fn bootstrap() {
         string::constant_class();
         collections::array_class();
         collections::set_class();
+        collections::bag_class();
         collections::dictionary_class();
         collections::number_class();
         collections::boolean_class();
@@ -92,6 +93,14 @@ exports::exports! {
         "CFStringHasSuffix" => api::CFStringHasSuffix,
         "CFNullGetTypeID" => api::CFNullGetTypeID,
         "CFBagGetTypeID" => api::CFBagGetTypeID,
+        "CFBagCreateMutable" => api::CFBagCreateMutable,
+        "CFBagAddValue" => api::CFBagAddValue,
+        "CFBagContainsValue" => api::CFBagContainsValue,
+        "CFBagRemoveValue" => api::CFBagRemoveValue,
+        "CFBagRemoveAllValues" => api::CFBagRemoveAllValues,
+        "CFBagGetCount" => api::CFBagGetCount,
+        "CFBagGetCountOfValue" => api::CFBagGetCountOfValue,
+        "CFBagGetValue" => api::CFBagGetValue,
         "CFCopyTypeIDDescription" => api::CFCopyTypeIDDescription,
         "CFStringCompareWithOptions" => api::CFStringCompareWithOptions,
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
@@ -359,6 +368,11 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         (
             "_kCFTypeSetCallBacks".to_string(),
             &callbacks::TYPE_KEY_CALLBACKS as *const _ as usize as u64,
+        ),
+        // CFBagCallBacks has the same layout as CFDictionaryKeyCallBacks.
+        (
+            "_kCFTypeBagCallBacks".to_string(),
+            &api::TYPE_BAG_CALLBACKS as *const _ as usize as u64,
         ),
         (
             "_kCFCopyStringSetCallBacks".to_string(),

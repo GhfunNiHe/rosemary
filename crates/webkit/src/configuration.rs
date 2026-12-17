@@ -14,6 +14,9 @@ pub struct Configuration {
     process_pool: usize,
     data_store: usize,
     preferences: usize,
+    /// The `WKWebpagePreferences` handed to a navigation delegate, made on
+    /// first use when the guest set none.
+    webpage_preferences: usize,
     pub application_name: Option<String>,
 }
 
@@ -162,6 +165,22 @@ pub struct Preferences {
     pub tab_focuses_links: bool,
 }
 
+/// The per-navigation preferences WebKit passes a navigation delegate before it
+/// decides a policy. The only setting Word inspects is whether the page may run
+/// JavaScript, which WebKit enables by default.
+#[derive(Clone)]
+pub struct WebpagePreferences {
+    pub allows_content_javascript: bool,
+}
+
+impl Default for WebpagePreferences {
+    fn default() -> Self {
+        Self {
+            allows_content_javascript: true,
+        }
+    }
+}
+
 fn configuration_class() -> &'static Class {
     boxed::register::<Configuration>(c"WKWebViewConfiguration", None)
 }
@@ -176,6 +195,10 @@ fn script_class() -> &'static Class {
 
 fn preferences_class() -> &'static Class {
     boxed::register::<Preferences>(c"WKPreferences", None)
+}
+
+fn webpage_preferences_class() -> &'static Class {
+    boxed::register::<WebpagePreferences>(c"WKWebpagePreferences", None)
 }
 
 /// # Safety
@@ -204,6 +227,13 @@ unsafe fn script<'a>(object: Id) -> Option<&'a mut Script> {
 /// As [`configuration`].
 pub unsafe fn preferences<'a>(object: Id) -> Option<&'a mut Preferences> {
     unsafe { boxed::contents(object, preferences_class()) }
+}
+
+/// # Safety
+///
+/// As [`configuration`].
+pub unsafe fn webpage_preferences<'a>(object: Id) -> Option<&'a mut WebpagePreferences> {
+    unsafe { boxed::contents(object, webpage_preferences_class()) }
 }
 
 /// A new, owned instance of a class registered here.
@@ -286,6 +316,13 @@ object_property!(preferences_object, set_preferences, preferences, || {
     new_object(preferences_class())
 });
 
+object_property!(
+    default_webpage_preferences,
+    set_default_webpage_preferences,
+    webpage_preferences,
+    || new_object(webpage_preferences_class())
+);
+
 unsafe extern "C" fn set_application_name(receiver: Id, _sel: Sel, value: Id) {
     // SAFETY: a configuration.
     if let Some(c) = unsafe { configuration(receiver) } {
@@ -317,6 +354,18 @@ pub unsafe fn controller_of(configuration: Id) -> Id {
 /// `configuration` must be a configuration.
 pub unsafe fn preferences_of(configuration: Id) -> Id {
     unsafe { preferences_object(configuration, objc::sel::get("preferences")) }
+}
+
+/// The configuration's default `WKWebpagePreferences`, as handed to a navigation
+/// delegate's policy decision.
+///
+/// # Safety
+///
+/// `configuration` must be a configuration.
+pub unsafe fn webpage_preferences_of(configuration: Id) -> Id {
+    unsafe {
+        default_webpage_preferences(configuration, objc::sel::get("defaultWebpagePreferences"))
+    }
 }
 
 /// The name the guest asked to have appended to the user agent.
@@ -629,6 +678,24 @@ unsafe extern "C" fn set_tab_focuses_links(receiver: Id, _sel: Sel, value: u8) {
     }
 }
 
+unsafe extern "C" fn init_webpage_preferences(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an allocated instance of the class this is installed on.
+    unsafe { boxed::fill(receiver, WebpagePreferences::default()) };
+    receiver
+}
+
+unsafe extern "C" fn allows_content_javascript(receiver: Id, _sel: Sel) -> u8 {
+    // SAFETY: a webpage preferences object.
+    unsafe { webpage_preferences(receiver) }.map_or(1, |p| u8::from(p.allows_content_javascript))
+}
+
+unsafe extern "C" fn set_allows_content_javascript(receiver: Id, _sel: Sel, value: u8) {
+    // SAFETY: a webpage preferences object.
+    if let Some(preferences) = unsafe { webpage_preferences(receiver) } {
+        preferences.allows_content_javascript = value != 0;
+    }
+}
+
 unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> u8 {
     1
 }
@@ -651,6 +718,8 @@ pub fn install() {
         "setPreferences:" => set_preferences, c"v24@0:8@16";
         "applicationNameForUserAgent" => application_name, c"@16@0:8";
         "setApplicationNameForUserAgent:" => set_application_name, c"v24@0:8@16";
+        "defaultWebpagePreferences" => default_webpage_preferences, c"@16@0:8";
+        "setDefaultWebpagePreferences:" => set_default_webpage_preferences, c"v24@0:8@16";
     });
 
     let controller = controller_class();
@@ -681,6 +750,13 @@ pub fn install() {
         "setJavaScriptCanOpenWindowsAutomatically:" => ignore_flag, c"v20@0:8c16";
         "tabFocusesLinks" => tab_focuses_links, c"c16@0:8";
         "setTabFocusesLinks:" => set_tab_focuses_links, c"v20@0:8c16";
+    });
+
+    let webpage_preferences = webpage_preferences_class();
+    crate::methods!(webpage_preferences, {
+        "init" => init_webpage_preferences, c"@16@0:8";
+        "allowsContentJavaScript" => allows_content_javascript, c"c16@0:8";
+        "setAllowsContentJavaScript:" => set_allows_content_javascript, c"v20@0:8c16";
     });
 
     corefoundation::base::abstract_class(c"WKProcessPool", None);

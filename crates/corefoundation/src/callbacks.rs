@@ -24,20 +24,20 @@ pub struct KeyCallBacks {
     pub hash: Option<unsafe extern "C" fn(CFTypeRef) -> usize>,
 }
 
-unsafe extern "C" fn retain(_allocator: *const c_void, value: CFTypeRef) -> CFTypeRef {
+pub unsafe extern "C" fn retain(_allocator: *const c_void, value: CFTypeRef) -> CFTypeRef {
     // SAFETY: `kCFType*CallBacks` says the values are CoreFoundation objects.
     unsafe { crate::api::CFRetain(value) }
 }
 
-unsafe extern "C" fn release(_allocator: *const c_void, value: CFTypeRef) {
+pub unsafe extern "C" fn release(_allocator: *const c_void, value: CFTypeRef) {
     unsafe { crate::api::CFRelease(value) }
 }
 
-unsafe extern "C" fn equal(a: CFTypeRef, b: CFTypeRef) -> u8 {
+pub unsafe extern "C" fn equal(a: CFTypeRef, b: CFTypeRef) -> u8 {
     unsafe { crate::api::CFEqual(a, b) }
 }
 
-unsafe extern "C" fn hash(value: CFTypeRef) -> usize {
+pub unsafe extern "C" fn hash(value: CFTypeRef) -> usize {
     unsafe { crate::api::CFHash(value) }
 }
 
