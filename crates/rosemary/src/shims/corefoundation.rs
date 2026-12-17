@@ -5,6 +5,29 @@ use microlift::arch::x86_64::context::RegisterContext;
 use crate::abi::{Callbacks, GuestMemory, Result};
 use crate::shims::bind;
 
+fn current_token_range(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    _mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let address = super::host::builtin_or_host(symbol)?;
+    let get_range: unsafe extern "C" fn(*const c_void) -> corefoundation::api::CFRange =
+        unsafe { core::mem::transmute(address) };
+    let range = unsafe { get_range(ctx.rdi as *const c_void) };
+    ctx.rax = range.location as u64;
+    ctx.rdx = range.length as u64;
+    Ok(())
+}
+
+pub(super) fn plain_shim_for(name: &str) -> Option<super::Shim> {
+    match name {
+        "CFStringTokenizerGetCurrentTokenRange" => {
+            Some(bind!("CFStringTokenizerGetCurrentTokenRange" => current_token_range))
+        }
+        _ => None,
+    }
+}
+
 /// `CFRunLoopSourceContext`: ten words, with `perform` last.
 const SOURCE_CONTEXT_WORDS: usize = 10;
 /// Where `perform` sits in it.

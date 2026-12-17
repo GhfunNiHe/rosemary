@@ -76,9 +76,9 @@ static FRAMEWORKS: &[Framework] = &[
         leaf: "CoreFoundation",
         version: 'A',
         umbrellas: &[],
-        provide: Some(corefoundation::provide),
+        provide: Some(corefoundation_exports::provide),
         data: Some(corefoundation_data),
-        symbol: Some(corefoundation::symbol),
+        symbol: Some(corefoundation_exports::symbol),
         links: Links {
             reexports: &[],
             dependencies: &[LIBOBJC, LIBSYSTEM],
@@ -1008,6 +1008,20 @@ fn cm_time_constants() -> Vec<(String, u64)> {
         .clone()
 }
 
+mod corefoundation_exports {
+    use crate::shims::nslog::native;
+
+    exports::exports! {
+        functions {
+            "CFStringCreateWithFormat" => native::cfstring_create_with_format(),
+            "CFStringCreateWithFormatAndArguments" => native::cfstring_create_with_format_and_arguments(),
+            "CFStringAppendFormat" => native::cfstring_append_format(),
+            "CFStringAppendFormatAndArguments" => native::cfstring_append_format_and_arguments(),
+        }
+        groups { corefoundation }
+    }
+}
+
 fn corefoundation_data() -> Vec<(String, u64)> {
     let mut out = corefoundation::data_symbols();
     out.extend(corefoundation::base::string_globals(
@@ -1048,14 +1062,6 @@ fn shimmed() -> Vec<(&'static str, *const ())> {
         (
             "NSRunAlertPanel",
             crate::shims::nslog::native::run_alert_panel() as *const (),
-        ),
-        (
-            "CFStringCreateWithFormat",
-            crate::shims::nslog::native::cfstring_create_with_format() as *const (),
-        ),
-        (
-            "CFStringCreateWithFormatAndArguments",
-            crate::shims::nslog::native::cfstring_create_with_format_and_arguments() as *const (),
         ),
     ]
 }

@@ -334,6 +334,7 @@ pub fn install() {
         return;
     }
     darwin::signal::set_fault_filter(guarded_write_filter);
+    darwin::tls::set_thread_prepare_hook(install_alternate_stack);
     // The main thread runs the guest too, and still has the 8 KiB stack the
     // Rust runtime gave it.
     install_alternate_stack();
@@ -1527,6 +1528,36 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_workers_have_room_to_report_a_fault() {
+        extern "C" fn inspect_stack(raw: *mut libc::c_void) {
+            let sender = unsafe { Box::from_raw(raw.cast::<std::sync::mpsc::Sender<usize>>()) };
+            let mut stack: libc::stack_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::sigaltstack(std::ptr::null(), &mut stack) };
+            let size = if rc == 0 && stack.ss_flags & libc::SS_DISABLE == 0 {
+                stack.ss_size
+            } else {
+                0
+            };
+            sender.send(size).unwrap();
+        }
+
+        darwin::tls::set_thread_prepare_hook(install_alternate_stack);
+        let (sender, received) = std::sync::mpsc::channel::<usize>();
+        let context = Box::into_raw(Box::new(sender));
+        unsafe {
+            darwin::dispatch::queue::async_f(
+                darwin::dispatch::queue::get_global_queue(0, 0),
+                context as usize as u64,
+                inspect_stack as *const () as usize as u64,
+            );
+        }
+        let size = received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(size >= 512 * 1024, "alternate signal stack is {size} bytes");
+    }
 
     #[test]
     fn hex_has_no_leading_zeros_and_a_zero_is_a_zero() {

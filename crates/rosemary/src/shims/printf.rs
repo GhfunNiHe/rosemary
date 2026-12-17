@@ -517,6 +517,28 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
                 let body = digits_with_precision(v, base, upper, spec.prec);
                 pad_number(&mut out, &body, false, &spec, prefix, spec.prec);
             }
+            b'C' if args.object.is_some() => {
+                let unit = take_int(args, numbered, position)? as u16;
+                let body = String::from_utf16_lossy(&[unit]);
+                out.extend_from_slice(body.as_bytes());
+            }
+            b'S' if args.object.is_some() => {
+                let ptr = take_int(args, numbered, position)?;
+                if ptr == 0 {
+                    out.extend_from_slice(b"(null)");
+                    continue;
+                }
+                let units = read_utf16_string(args, ptr, spec.prec)?;
+                let body = String::from_utf16_lossy(&units);
+                let padding = spec.width.saturating_sub(units.len());
+                if !spec.minus {
+                    out.extend(core::iter::repeat_n(b' ', padding));
+                }
+                out.extend_from_slice(body.as_bytes());
+                if spec.minus {
+                    out.extend(core::iter::repeat_n(b' ', padding));
+                }
+            }
             // `%lc` and `%C` are a `wint_t` - a whole `wchar_t` rather than a
             // byte - and come out as UTF-8 because that is what this renderer's
             // output is.
@@ -607,6 +629,25 @@ fn read_wide_string(args: &VarArgs<'_>, ptr: u64) -> Result<Vec<char>> {
         out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
     }
     Ok(out)
+}
+
+fn read_utf16_string(args: &VarArgs<'_>, ptr: u64, precision: Option<usize>) -> Result<Vec<u16>> {
+    let mut units = Vec::new();
+    for index in 0..precision.unwrap_or(MAX_WIDE).min(MAX_WIDE) {
+        let mut bytes = [0; size_of::<u16>()];
+        args.mem
+            .read(
+                ptr.wrapping_add(index as u64 * size_of::<u16>() as u64),
+                &mut bytes,
+            )
+            .map_err(|_| bad_pointer(args.symbol, ptr))?;
+        let unit = u16::from_le_bytes(bytes);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    Ok(units)
 }
 
 /// How many `wchar_t` a wide string or format is followed for.
@@ -1151,4 +1192,35 @@ pub(crate) fn format_from(
     let fmt = mem.read_cstr(fmt_ptr, symbol)?;
     let mut args = VarArgs::new(symbol, ctx, mem, fixed_int);
     render(&fmt, &mut args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use machish::memory::{AddressSpace, BufferSpace, Placement};
+
+    #[test]
+    fn cocoa_unicode_width_counts_utf16_units() {
+        const BASE: u64 = 0x3_0000_0000;
+        let mut memory = BufferSpace::new(BASE);
+        memory.reserve(32, 16, Placement::Fixed(BASE)).unwrap();
+        let units = [0x4e2d_u16, 0xd83c, 0xdfa9, 0];
+        let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+        AddressSpace::write(&mut memory, BASE, &bytes).unwrap();
+        let describe = |_| Vec::new();
+        for (format, argument, expected) in [
+            ("[%5S]", BASE, "[  中🎩]"),
+            ("[%-4.1S]", BASE, "[中   ]"),
+            ("[%4S]", BASE + 2, "[  🎩]"),
+            ("[%8.1S]", 0, "[(null)]"),
+            ("[%4C]", 0x4e2d, "[中]"),
+        ] {
+            let mut context = RegisterContext::new();
+            context.rdi = argument;
+            let mut arguments =
+                VarArgs::with_objects("CFStringCreateWithFormat", &context, &memory, 0, &describe);
+            let rendered = render(format.as_bytes(), &mut arguments).unwrap();
+            assert_eq!(rendered, expected.as_bytes(), "{format}");
+        }
+    }
 }

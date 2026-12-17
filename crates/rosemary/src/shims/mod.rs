@@ -167,6 +167,7 @@ pub(crate) use bind;
 /// an entry rather than a [`Shim`].
 fn platform_shim_for(name: &str) -> Option<Shim> {
     component::shim_for(name)
+        .or_else(|| corefoundation::plain_shim_for(name))
         .or_else(|| coregraphics::shim_for(name))
         .or_else(|| appkit::shim_for(name))
         .or_else(|| coremedia::shim_for(name))
@@ -197,13 +198,20 @@ fn macos_callback_shim_for(name: &str) -> Option<CallbackShim> {
     iokit::shim_for(name).or_else(|| coremedia::callback_shim_for(name))
 }
 
-/// The two variadics whose format string is an `NSString`, and so are Foundation's.
 fn foundation_variadic(name: &str) -> Option<Shim> {
     match name {
         "NSLog" => Some(bind!("NSLog" => nslog::nslog)),
-        // The other `NSString`-format variadic, and the one a Cocoa game reports a
-        // fatal error through. See [`nslog::run_alert_panel`].
         "NSRunAlertPanel" => Some(bind!("NSRunAlertPanel" => nslog::run_alert_panel)),
+        "CFStringCreateWithFormat" => {
+            Some(bind!("CFStringCreateWithFormat" => nslog::cfstring_format))
+        }
+        "CFStringCreateWithFormatAndArguments" => {
+            Some(bind!("CFStringCreateWithFormatAndArguments" => nslog::cfstring_format))
+        }
+        "CFStringAppendFormat" => Some(bind!("CFStringAppendFormat" => nslog::cfstring_format)),
+        "CFStringAppendFormatAndArguments" => {
+            Some(bind!("CFStringAppendFormatAndArguments" => nslog::cfstring_format))
+        }
         _ => None,
     }
 }
