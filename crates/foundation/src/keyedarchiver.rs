@@ -8,6 +8,8 @@
 //! fails with an error naming its class rather than dropping it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 
 use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
@@ -16,7 +18,7 @@ use corefoundation::plist::Value;
 use objc::object::Id;
 use objc::sel::Sel;
 
-use crate::define::class_methods;
+use crate::define::{class_methods, methods};
 use crate::unarchiver::{Archive, Uid};
 
 /// `NSKeyedArchiver`'s archive format version.
@@ -66,6 +68,261 @@ fn class_named(name: &std::ffi::CStr) -> Option<&'static objc::class::Class> {
     objc::class::lookup(name)
 }
 
+/// Maps a runtime class name to the name written into an archive.
+type ClassNameMap = HashMap<String, String>;
+/// Maps an archived class name to a runtime class pointer.
+type ArchiveClassMap = HashMap<String, usize>;
+
+fn archiver_global_names() -> &'static Mutex<ClassNameMap> {
+    static NAMES: OnceLock<Mutex<ClassNameMap>> = OnceLock::new();
+    NAMES.get_or_init(Default::default)
+}
+
+fn archiver_instance_names() -> &'static Mutex<HashMap<usize, ClassNameMap>> {
+    static NAMES: OnceLock<Mutex<HashMap<usize, ClassNameMap>>> = OnceLock::new();
+    NAMES.get_or_init(Default::default)
+}
+
+fn unarchiver_global_classes() -> &'static Mutex<ArchiveClassMap> {
+    static CLASSES: OnceLock<Mutex<ArchiveClassMap>> = OnceLock::new();
+    CLASSES.get_or_init(Default::default)
+}
+
+fn unarchiver_instance_classes() -> &'static Mutex<HashMap<usize, ArchiveClassMap>> {
+    static CLASSES: OnceLock<Mutex<HashMap<usize, ArchiveClassMap>>> = OnceLock::new();
+    CLASSES.get_or_init(Default::default)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The merged class-name mapping an archiver uses: instance mappings win over
+/// the class-level ones, as Apple's do.
+fn archiver_names(instance: Option<Id>) -> ClassNameMap {
+    let mut names = lock(archiver_global_names()).clone();
+    if let Some(receiver) = instance {
+        if let Some(local) = lock(archiver_instance_names()).get(&(receiver as usize)) {
+            names.extend(
+                local
+                    .iter()
+                    .map(|(class, name)| (class.clone(), name.clone())),
+            );
+        }
+    }
+    names
+}
+
+/// The merged archived-name-to-class mapping an unarchiver uses.
+fn unarchiver_classes(instance: Option<Id>) -> ArchiveClassMap {
+    let mut classes = lock(unarchiver_global_classes()).clone();
+    if let Some(receiver) = instance {
+        if let Some(local) = lock(unarchiver_instance_classes()).get(&(receiver as usize)) {
+            classes.extend(local.iter().map(|(name, class)| (name.clone(), *class)));
+        }
+    }
+    classes
+}
+
+/// An `NSString` argument as a Rust string, or `None` for `nil`.
+///
+/// # Safety
+///
+/// `value` is `nil` or an `NSString`.
+unsafe fn string_argument(value: Id) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's guarantee.
+    let bytes = unsafe { crate::string::bytes(value) };
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The runtime class a `Class` argument names, or `None` for `nil`.
+///
+/// # Safety
+///
+/// `class` is `nil` or a class pointer.
+unsafe fn class_argument(class: Id) -> Option<&'static objc::class::Class> {
+    // SAFETY: the caller's guarantee.
+    unsafe { objc::class::from_ptr(class as *const objc::class::Class) }
+}
+
+fn class_ptr_id(ptr: usize) -> Id {
+    ptr as *const c_void as Id
+}
+
+/// `+[NSKeyedArchiver setClassName:forClass:]`.
+unsafe extern "C" fn set_class_name_global(_receiver: Id, _sel: Sel, class_name: Id, class: Id) {
+    // SAFETY: the guest passed a class or nil.
+    let Some(runtime_class) = (unsafe { class_argument(class) }) else {
+        return;
+    };
+    let runtime_name = runtime_class.name_str().to_owned();
+    let mut names = lock(archiver_global_names());
+    // SAFETY: the guest passed an NSString or nil.
+    match unsafe { string_argument(class_name) } {
+        Some(name) => {
+            names.insert(runtime_name, name);
+        }
+        None => {
+            names.remove(&runtime_name);
+        }
+    }
+}
+
+/// `-[NSKeyedArchiver setClassName:forClass:]`.
+unsafe extern "C" fn set_class_name_instance(receiver: Id, _sel: Sel, class_name: Id, class: Id) {
+    // SAFETY: the guest passed a class or nil.
+    let Some(runtime_class) = (unsafe { class_argument(class) }) else {
+        return;
+    };
+    let runtime_name = runtime_class.name_str().to_owned();
+    // SAFETY: the guest passed an NSString or nil.
+    let mapped = unsafe { string_argument(class_name) };
+    let key = receiver as usize;
+    let mut all = lock(archiver_instance_names());
+    match mapped {
+        Some(name) => {
+            all.entry(key).or_default().insert(runtime_name, name);
+        }
+        None => {
+            let empty = match all.get_mut(&key) {
+                Some(local) => {
+                    local.remove(&runtime_name);
+                    local.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                all.remove(&key);
+            }
+        }
+    }
+}
+
+/// `+[NSKeyedArchiver classNameForClass:]`.
+unsafe extern "C" fn class_name_for_class_global(_receiver: Id, _sel: Sel, class: Id) -> Id {
+    // SAFETY: the guest passed a class or nil.
+    let Some(runtime_class) = (unsafe { class_argument(class) }) else {
+        return std::ptr::null_mut();
+    };
+    let name = lock(archiver_global_names())
+        .get(runtime_class.name_str())
+        .cloned();
+    match name {
+        Some(name) => objc::arc::autorelease(crate::string::from_str(&name)),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// `-[NSKeyedArchiver classNameForClass:]`, falling back to the class-level map.
+unsafe extern "C" fn class_name_for_class_instance(receiver: Id, _sel: Sel, class: Id) -> Id {
+    // SAFETY: the guest passed a class or nil.
+    let Some(runtime_class) = (unsafe { class_argument(class) }) else {
+        return std::ptr::null_mut();
+    };
+    let runtime_name = runtime_class.name_str();
+    let local = lock(archiver_instance_names())
+        .get(&(receiver as usize))
+        .and_then(|names| names.get(runtime_name).cloned());
+    let name = local.or_else(|| lock(archiver_global_names()).get(runtime_name).cloned());
+    match name {
+        Some(name) => objc::arc::autorelease(crate::string::from_str(&name)),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// `+[NSKeyedUnarchiver setClass:forClassName:]`.
+unsafe extern "C" fn set_class_global(_receiver: Id, _sel: Sel, class: Id, class_name: Id) {
+    // SAFETY: the guest passed an NSString or nil.
+    let Some(name) = (unsafe { string_argument(class_name) }) else {
+        return;
+    };
+    let target = if class.is_null() {
+        None
+    } else {
+        // SAFETY: the guest passed a class or nil.
+        unsafe { class_argument(class) }.map(|class| objc::class::ptr(class) as usize)
+    };
+    let mut classes = lock(unarchiver_global_classes());
+    match target {
+        Some(ptr) => {
+            classes.insert(name, ptr);
+        }
+        None => {
+            classes.remove(&name);
+        }
+    }
+}
+
+/// `-[NSKeyedUnarchiver setClass:forClassName:]`.
+unsafe extern "C" fn set_class_instance(receiver: Id, _sel: Sel, class: Id, class_name: Id) {
+    // SAFETY: the guest passed an NSString or nil.
+    let Some(name) = (unsafe { string_argument(class_name) }) else {
+        return;
+    };
+    let target = if class.is_null() {
+        None
+    } else {
+        // SAFETY: the guest passed a class or nil.
+        unsafe { class_argument(class) }.map(|class| objc::class::ptr(class) as usize)
+    };
+    let key = receiver as usize;
+    let mut all = lock(unarchiver_instance_classes());
+    match target {
+        Some(ptr) => {
+            all.entry(key).or_default().insert(name, ptr);
+        }
+        None => {
+            let empty = match all.get_mut(&key) {
+                Some(local) => {
+                    local.remove(&name);
+                    local.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                all.remove(&key);
+            }
+        }
+    }
+}
+
+/// `+[NSKeyedUnarchiver classForClassName:]`.
+unsafe extern "C" fn class_for_class_name_global(_receiver: Id, _sel: Sel, class_name: Id) -> Id {
+    // SAFETY: the guest passed an NSString or nil.
+    let Some(name) = (unsafe { string_argument(class_name) }) else {
+        return std::ptr::null_mut();
+    };
+    lock(unarchiver_global_classes())
+        .get(&name)
+        .map_or(std::ptr::null_mut(), |&ptr| class_ptr_id(ptr))
+}
+
+/// `-[NSKeyedUnarchiver classForClassName:]`, falling back to the class-level map.
+unsafe extern "C" fn class_for_class_name_instance(receiver: Id, _sel: Sel, class_name: Id) -> Id {
+    // SAFETY: the guest passed an NSString or nil.
+    let Some(name) = (unsafe { string_argument(class_name) }) else {
+        return std::ptr::null_mut();
+    };
+    let local = lock(unarchiver_instance_classes())
+        .get(&(receiver as usize))
+        .and_then(|classes| classes.get(&name).copied());
+    let ptr = local.or_else(|| lock(unarchiver_global_classes()).get(&name).copied());
+    ptr.map_or(std::ptr::null_mut(), class_ptr_id)
+}
+
+unsafe extern "C" fn archiver_dealloc(receiver: Id, _sel: Sel) {
+    lock(archiver_instance_names()).remove(&(receiver as usize));
+    objc::arc::finalize(receiver);
+}
+
+unsafe extern "C" fn unarchiver_dealloc(receiver: Id, _sel: Sel) {
+    lock(unarchiver_instance_classes()).remove(&(receiver as usize));
+    objc::arc::finalize(receiver);
+}
+
 /// Whether `object` is an instance of the class named `name`.
 fn is_a(object: CFTypeRef, name: &std::ffi::CStr) -> bool {
     // SAFETY: `object` is a live object.
@@ -81,20 +338,23 @@ fn class_name_of(object: CFTypeRef) -> String {
 }
 
 /// The `$objects` table being built for one archive.
-struct Encoder {
+struct Encoder<'a> {
     objects: Vec<Value>,
     /// Objects already written, by identity, as Foundation shares them.
     written: HashMap<usize, u64>,
-    /// Class records already written, by class name.
-    classes: HashMap<&'static str, u64>,
+    /// Class records already written, by archive class name.
+    classes: HashMap<String, u64>,
+    /// The class-name mappings in effect for this archive.
+    names: &'a ClassNameMap,
 }
 
-impl Encoder {
-    fn new() -> Encoder {
+impl<'a> Encoder<'a> {
+    fn new(names: &'a ClassNameMap) -> Encoder<'a> {
         Encoder {
             objects: vec![Value::String(NULL_MARKER.to_owned())],
             written: HashMap::new(),
             classes: HashMap::new(),
+            names,
         }
     }
 
@@ -105,20 +365,24 @@ impl Encoder {
 
     /// The record of a class and its ancestors, written once.
     fn class(&mut self, chain: &'static [&'static str]) -> Value {
-        let name = chain[0];
-        let uid = match self.classes.get(name) {
+        let mapped: Vec<String> = chain
+            .iter()
+            .map(|name| {
+                self.names
+                    .get(*name)
+                    .cloned()
+                    .unwrap_or_else(|| (*name).to_owned())
+            })
+            .collect();
+        let name = mapped[0].clone();
+        let uid = match self.classes.get(&name) {
             Some(&uid) => uid,
             None => {
                 let mut record = BTreeMap::new();
-                record.insert("$classname".to_owned(), Value::String(name.to_owned()));
+                record.insert("$classname".to_owned(), Value::String(name.clone()));
                 record.insert(
                     "$classes".to_owned(),
-                    Value::Array(
-                        chain
-                            .iter()
-                            .map(|c| Value::String((*c).to_owned()))
-                            .collect(),
-                    ),
+                    Value::Array(mapped.into_iter().map(Value::String).collect()),
                 );
                 let uid = self.push(Value::Dictionary(record));
                 self.classes.insert(name, uid);
@@ -268,9 +532,16 @@ impl Encoder {
     }
 }
 
-/// The keyed archive of `root`.
+/// The keyed archive of `root`, using the archiver's class-level mappings.
 pub fn archive(root: Id) -> Result<Vec<u8>, String> {
-    let mut encoder = Encoder::new();
+    let names = archiver_names(None);
+    archive_with_names(root, &names)
+}
+
+/// The keyed archive of `root` under `names`, a runtime-class-name to archive-
+/// class-name map.
+fn archive_with_names(root: Id, names: &ClassNameMap) -> Result<Vec<u8>, String> {
+    let mut encoder = Encoder::new(names);
     let uid = encoder.encode(root as CFTypeRef, 0)?;
     let mut top = BTreeMap::new();
     top.insert("root".to_owned(), Value::Uid(uid));
@@ -292,6 +563,8 @@ struct Decoder<'a> {
     archive: &'a Archive,
     /// Classes the caller allowed, beside the safe property-list ones.
     allowed: &'a [String],
+    /// Archived class names mapped to the classes they stand for.
+    classes: &'a ArchiveClassMap,
     decoded: HashMap<usize, CFTypeRef>,
 }
 
@@ -304,6 +577,16 @@ impl Drop for Decoder<'_> {
 }
 
 impl Decoder<'_> {
+    /// The runtime class name an archived class name maps to, or the archived
+    /// name itself when no mapping applies.
+    fn resolved_name(&self, archived: &str) -> String {
+        self.classes
+            .get(archived)
+            .and_then(|&ptr| unsafe { objc::class::from_ptr(ptr as *const objc::class::Class) })
+            .map(|class| class.name_str().to_owned())
+            .unwrap_or_else(|| archived.to_owned())
+    }
+
     fn allows(&self, name: &str) -> bool {
         self.allowed.iter().any(|allowed| allowed == name) || SAFE_PLIST_CLASSES.contains(&name)
     }
@@ -333,10 +616,11 @@ impl Decoder<'_> {
             return corefoundation::propertylist::object_from_value(value)
                 .ok_or_else(|| format!("object {} is not a value an archive holds", uid.0));
         }
-        let name = archive
+        let archived_name = archive
             .class_name(uid)
             .ok_or_else(|| format!("object {} names no class", uid.0))?
             .to_owned();
+        let name = self.resolved_name(&archived_name);
         if !self.allows(&name) {
             return Err(format!(
                 "the archive holds an {name}, which was not an allowed class"
@@ -418,14 +702,17 @@ impl Decoder<'_> {
     /// Whether the root object is of one of the classes the caller allowed.
     fn root_allowed(&self, uid: Uid) -> bool {
         let archive = self.archive;
-        let classes: Vec<&str> = match archive.value(uid) {
-            Some(Value::String(_)) => vec!["NSString"],
-            Some(Value::Integer(_) | Value::Real(_) | Value::Bool(_)) => vec!["NSNumber"],
-            Some(Value::Data(_)) => vec!["NSData"],
+        let classes: Vec<String> = match archive.value(uid) {
+            Some(Value::String(_)) => vec!["NSString".to_owned()],
+            Some(Value::Integer(_) | Value::Real(_) | Value::Bool(_)) => {
+                vec!["NSNumber".to_owned()]
+            }
+            Some(Value::Data(_)) => vec!["NSData".to_owned()],
             _ => archive
                 .classes(uid)
                 .iter()
                 .filter_map(Value::as_str)
+                .map(|name| self.resolved_name(name))
                 .collect(),
         };
         classes
@@ -437,11 +724,21 @@ impl Decoder<'_> {
 /// The root object of the keyed archive `bytes`, autoreleased, if it and every
 /// object it holds is of a class in `allowed` or a safe property-list class.
 pub fn unarchive(bytes: &[u8], allowed: &[String]) -> Result<Id, String> {
+    let classes = unarchiver_classes(None);
+    unarchive_with_classes(bytes, allowed, &classes)
+}
+
+fn unarchive_with_classes(
+    bytes: &[u8],
+    allowed: &[String],
+    classes: &ArchiveClassMap,
+) -> Result<Id, String> {
     let archive = Archive::parse(bytes).map_err(|why| why.0)?;
     let root = archive.root().ok_or("the archive has no root object")?;
     let mut decoder = Decoder {
         archive: &archive,
         allowed,
+        classes,
         decoded: HashMap::new(),
     };
     if !root.is_null() && !decoder.root_allowed(root) {
@@ -548,12 +845,26 @@ pub(crate) fn install() {
         corefoundation::base::register(c"NSKeyedArchiver", None, size_of::<usize>(), false);
     class_methods!(archiver, {
         "archivedDataWithRootObject:requiringSecureCoding:error:" => archived_data, c"@36@0:8@16c24^@28";
+        "setClassName:forClass:" => set_class_name_global, c"v32@0:8@16#24";
+        "classNameForClass:" => class_name_for_class_global, c"@24@0:8#16";
+    });
+    methods!(archiver, {
+        "setClassName:forClass:" => set_class_name_instance, c"v32@0:8@16#24";
+        "classNameForClass:" => class_name_for_class_instance, c"@24@0:8#16";
+        "dealloc" => archiver_dealloc, c"v16@0:8";
     });
     let unarchiver =
         corefoundation::base::register(c"NSKeyedUnarchiver", None, size_of::<usize>(), false);
     class_methods!(unarchiver, {
         "unarchivedObjectOfClass:fromData:error:" => unarchived_object_of_class, c"@40@0:8#16@24^@32";
         "unarchivedObjectOfClasses:fromData:error:" => unarchived_object_of_classes, c"@40@0:8@16@24^@32";
+        "setClass:forClassName:" => set_class_global, c"v32@0:8#16@24";
+        "classForClassName:" => class_for_class_name_global, c"#24@0:8@16";
+    });
+    methods!(unarchiver, {
+        "setClass:forClassName:" => set_class_instance, c"v32@0:8#16@24";
+        "classForClassName:" => class_for_class_name_instance, c"#24@0:8@16";
+        "dealloc" => unarchiver_dealloc, c"v16@0:8";
     });
 }
 
@@ -688,5 +999,339 @@ mod tests {
         let object = send_id(objc::class::ptr(class) as Id, "UUID");
         let refused = archive(object).expect_err("no NSCoding");
         assert!(refused.contains("NSCoding"), "{refused}");
+    }
+
+    fn class(named: &std::ffi::CStr) -> &'static objc::class::Class {
+        objc::class::lookup(named).expect("a registered class")
+    }
+
+    fn class_id(class: &'static objc::class::Class) -> Id {
+        objc::class::ptr(class) as Id
+    }
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct ArchiverMappingsGuard;
+
+    impl Drop for ArchiverMappingsGuard {
+        fn drop(&mut self) {
+            lock(archiver_global_names()).clear();
+            lock(archiver_instance_names()).clear();
+        }
+    }
+
+    struct UnarchiverMappingsGuard;
+
+    impl Drop for UnarchiverMappingsGuard {
+        fn drop(&mut self) {
+            lock(unarchiver_global_classes()).clear();
+            lock(unarchiver_instance_classes()).clear();
+        }
+    }
+
+    /// `void (id, SEL, id, id)` for the setters' `(id, Class)` pairs.
+    unsafe fn send_void_id_id(receiver: Id, selector: &str, first: Id, second: Id) {
+        // SAFETY: every selector sent here is `void (id, SEL, id, id)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id, Id) = std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get(selector), first, second);
+        }
+    }
+
+    fn string_value(id: Id) -> Option<String> {
+        if id.is_null() {
+            return None;
+        }
+        // SAFETY: a live NSString this runtime made.
+        let bytes = unsafe { crate::string::bytes(id) };
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn archiver_set_class_name(
+        receiver: Id,
+        selector: &str,
+        runtime_class: &'static objc::class::Class,
+        name: Option<&str>,
+    ) {
+        let class_name = name
+            .map(crate::string::from_str)
+            .unwrap_or(std::ptr::null_mut());
+        // SAFETY: the receiver is an archiver or its class, and `class_name` is
+        // an NSString or nil.
+        unsafe { send_void_id_id(receiver, selector, class_name, class_id(runtime_class)) };
+        if !class_name.is_null() {
+            objc::arc::release(class_name);
+        }
+    }
+
+    fn unarchiver_set_class(
+        receiver: Id,
+        selector: &str,
+        runtime_class: Option<&'static objc::class::Class>,
+        name: Option<&str>,
+    ) {
+        let class_name = name
+            .map(crate::string::from_str)
+            .unwrap_or(std::ptr::null_mut());
+        let target = runtime_class.map_or(std::ptr::null_mut(), class_id);
+        // SAFETY: the receiver is an unarchiver or its class, and `class_name`
+        // is an NSString or nil.
+        unsafe { send_void_id_id(receiver, selector, target, class_name) };
+        if !class_name.is_null() {
+            objc::arc::release(class_name);
+        }
+    }
+
+    fn unarchiver_class_for_name(receiver: Id, name: Option<&str>) -> Id {
+        let Some(name) = name else {
+            return send_id_id(receiver, "classForClassName:", std::ptr::null_mut());
+        };
+        let class_name = crate::string::from_str(name);
+        let target = send_id_id(receiver, "classForClassName:", class_name);
+        objc::arc::release(class_name);
+        target
+    }
+
+    #[test]
+    fn class_level_archiver_name_mappings_and_nil_removal() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let _guard = ArchiverMappingsGuard;
+        let archiver = class_id(class(c"NSKeyedArchiver"));
+        let date = class(c"NSDate");
+
+        let initial = send_id_id(archiver, "classNameForClass:", class_id(date));
+        assert!(initial.is_null());
+
+        archiver_set_class_name(
+            archiver,
+            "setClassName:forClass:",
+            date,
+            Some("RosemaryDate"),
+        );
+        let mapped = send_id_id(archiver, "classNameForClass:", class_id(date));
+        assert_eq!(string_value(mapped).as_deref(), Some("RosemaryDate"));
+
+        archiver_set_class_name(archiver, "setClassName:forClass:", date, None);
+        let removed = send_id_id(archiver, "classNameForClass:", class_id(date));
+        assert!(removed.is_null());
+
+        // A nil class is a safe no-op and a nil query answers nil.
+        let name = crate::string::from_str("IgnoredDate");
+        // SAFETY: setter with nil class.
+        unsafe {
+            send_void_id_id(
+                archiver,
+                "setClassName:forClass:",
+                name,
+                std::ptr::null_mut(),
+            )
+        };
+        objc::arc::release(name);
+        assert!(send_id_id(archiver, "classNameForClass:", std::ptr::null_mut()).is_null());
+    }
+
+    #[test]
+    fn instance_archiver_name_mappings_fall_back_to_class_level() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let _guard = ArchiverMappingsGuard;
+        let archiver_class = class(c"NSKeyedArchiver");
+        let archiver = class_id(archiver_class);
+        let date = class(c"NSDate");
+
+        let instance = send_id(objc::object::create_instance(archiver_class, 0), "init");
+        archiver_set_class_name(archiver, "setClassName:forClass:", date, Some("GlobalDate"));
+        let inherited = send_id_id(instance, "classNameForClass:", class_id(date));
+        assert_eq!(string_value(inherited).as_deref(), Some("GlobalDate"));
+
+        archiver_set_class_name(instance, "setClassName:forClass:", date, Some("LocalDate"));
+        let local = send_id_id(instance, "classNameForClass:", class_id(date));
+        assert_eq!(string_value(local).as_deref(), Some("LocalDate"));
+        let global = send_id_id(archiver, "classNameForClass:", class_id(date));
+        assert_eq!(string_value(global).as_deref(), Some("GlobalDate"));
+
+        archiver_set_class_name(instance, "setClassName:forClass:", date, None);
+        let fallback = send_id_id(instance, "classNameForClass:", class_id(date));
+        assert_eq!(string_value(fallback).as_deref(), Some("GlobalDate"));
+
+        archiver_set_class_name(archiver, "setClassName:forClass:", date, None);
+        assert!(send_id_id(instance, "classNameForClass:", class_id(date)).is_null());
+
+        // The instance's mappings go with the instance.
+        archiver_set_class_name(instance, "setClassName:forClass:", date, Some("LocalDate"));
+        assert!(lock(archiver_instance_names()).contains_key(&(instance as usize)));
+        objc::arc::release(instance);
+        assert!(!lock(archiver_instance_names()).contains_key(&(instance as usize)));
+    }
+
+    #[test]
+    fn class_level_unarchiver_class_mappings_and_nil_removal() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let _guard = UnarchiverMappingsGuard;
+        let unarchiver = class_id(class(c"NSKeyedUnarchiver"));
+        let date = class(c"NSDate");
+        let null = class(c"NSNull");
+
+        assert!(unarchiver_class_for_name(unarchiver, Some("RosemaryDate")).is_null());
+
+        unarchiver_set_class(
+            unarchiver,
+            "setClass:forClassName:",
+            Some(date),
+            Some("RosemaryDate"),
+        );
+        assert_eq!(
+            unarchiver_class_for_name(unarchiver, Some("RosemaryDate")),
+            class_id(date)
+        );
+
+        // Replacing and then removing with a nil class.
+        unarchiver_set_class(
+            unarchiver,
+            "setClass:forClassName:",
+            Some(null),
+            Some("RosemaryDate"),
+        );
+        assert_eq!(
+            unarchiver_class_for_name(unarchiver, Some("RosemaryDate")),
+            class_id(null)
+        );
+        unarchiver_set_class(
+            unarchiver,
+            "setClass:forClassName:",
+            None,
+            Some("RosemaryDate"),
+        );
+        assert!(unarchiver_class_for_name(unarchiver, Some("RosemaryDate")).is_null());
+
+        // A nil archived name is a safe no-op and a nil query answers nil.
+        unarchiver_set_class(unarchiver, "setClass:forClassName:", Some(date), None);
+        assert!(unarchiver_class_for_name(unarchiver, None).is_null());
+    }
+
+    #[test]
+    fn instance_unarchiver_class_mappings_fall_back_to_class_level() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let _guard = UnarchiverMappingsGuard;
+        let unarchiver_class = class(c"NSKeyedUnarchiver");
+        let unarchiver = class_id(unarchiver_class);
+        let date = class(c"NSDate");
+        let null = class(c"NSNull");
+
+        let instance = send_id(objc::object::create_instance(unarchiver_class, 0), "init");
+        unarchiver_set_class(
+            unarchiver,
+            "setClass:forClassName:",
+            Some(date),
+            Some("RosemaryDate"),
+        );
+        assert_eq!(
+            unarchiver_class_for_name(instance, Some("RosemaryDate")),
+            class_id(date)
+        );
+
+        unarchiver_set_class(
+            instance,
+            "setClass:forClassName:",
+            Some(null),
+            Some("RosemaryDate"),
+        );
+        assert_eq!(
+            unarchiver_class_for_name(instance, Some("RosemaryDate")),
+            class_id(null)
+        );
+        assert_eq!(
+            unarchiver_class_for_name(unarchiver, Some("RosemaryDate")),
+            class_id(date)
+        );
+
+        unarchiver_set_class(
+            instance,
+            "setClass:forClassName:",
+            None,
+            Some("RosemaryDate"),
+        );
+        assert_eq!(
+            unarchiver_class_for_name(instance, Some("RosemaryDate")),
+            class_id(date)
+        );
+
+        unarchiver_set_class(
+            instance,
+            "setClass:forClassName:",
+            Some(null),
+            Some("RosemaryDate"),
+        );
+        assert!(lock(unarchiver_instance_classes()).contains_key(&(instance as usize)));
+        objc::arc::release(instance);
+        assert!(!lock(unarchiver_instance_classes()).contains_key(&(instance as usize)));
+    }
+
+    #[test]
+    fn archiver_and_unarchiver_mappings_round_trip() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let _archiver_guard = ArchiverMappingsGuard;
+        let _unarchiver_guard = UnarchiverMappingsGuard;
+        let archiver = class_id(class(c"NSKeyedArchiver"));
+        let unarchiver = class_id(class(c"NSKeyedUnarchiver"));
+        let date = class(c"NSDate");
+
+        archiver_set_class_name(
+            archiver,
+            "setClassName:forClass:",
+            date,
+            Some("RosemaryDate"),
+        );
+
+        let date_object = corefoundation::propertylist::object_from_value(&Value::Date(1234.5))
+            .expect("an NSDate") as Id;
+        let bytes = archive(date_object).expect("an archive");
+        let parsed = Archive::parse(&bytes).expect("a keyed archive");
+        let root = parsed.root().expect("a root");
+        assert_eq!(parsed.class_name(root), Some("RosemaryDate"));
+        assert!(parsed.is_kind_of(root, "RosemaryDate"));
+        assert!(parsed.is_kind_of(root, "NSObject"));
+
+        let refused = unarchive(&bytes, &allowed(&["NSDate"])).expect_err("not yet mapped");
+        assert!(refused.contains("RosemaryDate"), "{refused}");
+
+        unarchiver_set_class(
+            unarchiver,
+            "setClass:forClassName:",
+            Some(date),
+            Some("RosemaryDate"),
+        );
+        let back = unarchive(&bytes, &allowed(&["NSDate"])).expect("the date");
+        assert_eq!(value_of(back), Value::Date(1234.5));
+
+        // Instance mappings also feed the same resolution path.
+        unarchiver_set_class(
+            unarchiver,
+            "setClass:forClassName:",
+            None,
+            Some("RosemaryDate"),
+        );
+        let unarchiver_class = class(c"NSKeyedUnarchiver");
+        let instance = send_id(objc::object::create_instance(unarchiver_class, 0), "init");
+        unarchiver_set_class(
+            instance,
+            "setClass:forClassName:",
+            Some(date),
+            Some("RosemaryDate"),
+        );
+        let classes = unarchiver_classes(Some(instance));
+        let mapped = unarchive_with_classes(&bytes, &allowed(&["NSDate"]), &classes)
+            .expect("the date through an instance mapping");
+        assert_eq!(value_of(mapped), Value::Date(1234.5));
+        objc::arc::release(instance);
+
+        objc::arc::release(date_object);
     }
 }
