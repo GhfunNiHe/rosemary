@@ -312,6 +312,27 @@ fn conforms_in(info: Option<&Value>, identifier: &str, other: &str) -> bool {
     false
 }
 
+/// The `UTType` for `identifier`, or nil for one that is neither declared nor
+/// dynamic, as `+typeWithIdentifier:` answers.
+pub fn with_identifier(identifier: &str) -> Id {
+    lookup(identifier)
+}
+
+/// The filename extensions of `identifier` and of the declared types that
+/// conform to it, or `None` for a type with no extension of its own, whose
+/// files cannot be told by name.
+pub fn filename_extensions(identifier: &str) -> Option<Vec<String>> {
+    let own = crate::uti::tag_for(identifier, crate::uti::FILENAME_EXTENSION)?;
+    let mut extensions = vec![own];
+    for row in corefoundation::uti::TYPES {
+        let extension = row.2.to_string();
+        if conforms(row.0, identifier) && !extensions.contains(&extension) {
+            extensions.push(extension);
+        }
+    }
+    Some(extensions)
+}
+
 unsafe extern "C" fn type_with_identifier(_class: Id, _sel: Sel, identifier: Id) -> Id {
     // SAFETY: an `NSString` or nil.
     unsafe { text(identifier) }.map_or(std::ptr::null_mut(), |id| lookup(&id))
@@ -677,5 +698,18 @@ mod tests {
             "org.example.document",
             "org.example.unknown"
         ));
+    }
+
+    #[test]
+    fn extensions_cover_a_type_and_its_subtypes() {
+        assert_eq!(
+            filename_extensions("public.plain-text"),
+            Some(vec!["txt".to_string()])
+        );
+        assert_eq!(
+            filename_extensions("dyn.rosemary.public.filename-extension.fbx"),
+            Some(vec!["fbx".to_string()])
+        );
+        assert_eq!(filename_extensions("public.image"), None);
     }
 }

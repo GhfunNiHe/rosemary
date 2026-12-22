@@ -13,6 +13,39 @@ use microlift::core::sidestack::SideStackConfig;
 use microlift::core::split::SplitConfig;
 use static_init::dynamic;
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(crate) mod crypto;
+#[cfg(all(test, target_arch = "aarch64", target_endian = "little"))]
+mod tests_aarch64;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod tso;
+
+/// Lift executable x86 code with the same memory model for the JIT, AOT and liftdump.
+pub fn lift_region(
+    bytes: &[u8],
+    ip: u64,
+    config: microlift::core::LifterConfig,
+) -> microlift::Result<microlift::core::LiftedCode> {
+    use microlift::arch::x86_64::X86_64;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if opt_level().host_specific() {
+        // Defer Microlift's fence pass so we can distinguish inserted
+        // barriers from the guest's explicit memory-ordering instructions.
+        let tso = config.total_store_order;
+        let mut config = config;
+        config.total_store_order = false;
+        let mut code = microlift::core::lift_to_code::<X86_64>(bytes, ip, config)?;
+        crypto::specialize(&mut code);
+        if tso {
+            for func in std::iter::once(&mut code.func).chain(&mut code.parts) {
+                tso::order_guest_memory(func, bytes, code.source_map);
+            }
+        }
+        return Ok(code);
+    }
+    microlift::core::lift_to_code::<X86_64>(bytes, ip, config)
+}
+
 /// The environment variables this module reads.
 pub const OPT_ENV: &str = "ROSEMARY_JIT_OPT";
 pub const VERIFY_ENV: &str = "ROSEMARY_JIT_VERIFY";
@@ -40,6 +73,8 @@ pub const LINK_PUBLISH_ENV: &str = "ROSEMARY_LINK_PUBLISH";
 pub const HOST_FRAMES_ENV: &str = "ROSEMARY_HOST_FRAMES";
 /// Turns [`side_stack`] **on**. Off by default while it is being measured.
 pub const SIDE_STACK_ENV: &str = "ROSEMARY_SIDE_STACK";
+/// Turns [`fault_states`] off.
+pub const NO_FAULT_STATES_ENV: &str = "ROSEMARY_NO_FAULT_STATES";
 /// `0` turns [`direct_entries`] off.
 pub const DIRECT_ENTRIES_ENV: &str = "ROSEMARY_DIRECT_ENTRIES";
 /// How many instructions an entry's function may share with the region's others.
@@ -550,6 +585,14 @@ pub fn side_stack() -> Option<SideStackConfig> {
         && switch(SIDE_STACK_ENV, false))
     .then(|| SideStackConfig::new(SIDE_STACK_PAIRS).counting_returns(crate::stats::enabled()));
     *CONFIG
+}
+
+/// Record where the guest's registers are at every instruction that can fault, so a fault
+/// in translated code can reach the guest's own handler. See [`crate::recover`].
+pub fn fault_states() -> bool {
+    #[dynamic]
+    static ON: bool = !switch(NO_FAULT_STATES_ENV, false);
+    *ON
 }
 
 /// Compile a region as one function per entry, so a link to an address runs only the

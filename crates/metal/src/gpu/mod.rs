@@ -159,6 +159,9 @@ pub struct Gpu {
     /// Whether 32-bit-per-channel color formats support multisampled images:
     /// Metal's `supports32BitMSAA`.
     pub(crate) supports_32bit_msaa: bool,
+    /// Whether the device reports what each memory heap has left
+    /// (`VK_EXT_memory_budget`).
+    memory_budget: bool,
     pub(crate) max_viewports: u32,
     /// One layout per distinct set of Metal binding indices, so pipelines
     /// sharing a resource shape share a layout.
@@ -849,6 +852,10 @@ impl Gpu {
         if host_import {
             enabled.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        let memory_budget = has(ash::ext::memory_budget::NAME);
+        if memory_budget {
+            enabled.push(ash::ext::memory_budget::NAME.as_ptr());
+        }
         // Dynamic rendering and extended dynamic state are core in Vulkan 1.3,
         // but RADV gates its PS epilog cache on the EXT feature bit, which is
         // not promoted even though the commands are. A 1.3 device drawing with
@@ -1036,6 +1043,7 @@ impl Gpu {
             limits: properties.limits,
             unified_memory,
             supports_32bit_msaa,
+            memory_budget,
             layouts: Mutex::new(HashMap::new()),
             render_passes: Mutex::new(Default::default()),
             pipeline_cache,

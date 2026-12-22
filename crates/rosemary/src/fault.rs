@@ -1,3 +1,4 @@
+use microlift::core::fault::{FaultStates, HostState, Recovered};
 use microlift::core::srcloc::{GuestCodeMap, GuestCodeRange};
 use static_init::dynamic;
 
@@ -22,6 +23,10 @@ struct Placed {
     lifted_for: u64,
     /// Host offset -> guest instruction, from microlift's own source locations.
     map: Vec<GuestCodeRange>,
+    /// Where the guest's registers are at each instruction that can fault.
+    ///
+    /// Outside [`map_budget`]: a guest that handles its own faults depends on it.
+    faults: FaultStates,
 }
 
 impl Placed {
@@ -101,6 +106,7 @@ pub fn placed(
             true => ranges.to_vec(),
             false => Vec::new(),
         },
+        faults: map.faults().clone(),
     };
     let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
     placed.insert(code, entry);
@@ -156,6 +162,57 @@ fn covering(placed: &BTreeMap<u64, Placed>, pc: u64) -> Option<&Placed> {
         .map_or(u64::MAX, |(&next, _)| next)
         .min(entry.code.saturating_add(MAX_BLOB));
     (pc < end).then_some(entry)
+}
+
+/// How often [`recover_guest`] asks for [`PLACED`] before giving up on a thread
+/// that holds it. Bounded because the caller is a signal handler.
+const RECOVERY_TRIES: u32 = 100_000;
+
+/// Write into `ctx` the guest registers of the translated code a host fault at
+/// `pc` interrupted, as they were before the faulting guest instruction began.
+/// `None` when `pc` is no instruction a table describes. Async-signal-safe: the
+/// faulting thread never holds [`PLACED`] while it runs translated code.
+///
+/// # Safety
+///
+/// `ctx` is the context the faulting translation was entered with.
+pub(crate) unsafe fn recover_guest(
+    pc: u64,
+    host: &impl HostState,
+    ctx: *mut microlift::arch::x86_64::context::RegisterContext,
+) -> Option<u32> {
+    use microlift::arch::x86_64::context::RegisterContext;
+
+    let mut tries = 0;
+    let placed = loop {
+        if let Ok(placed) = PLACED.try_lock() {
+            break placed;
+        }
+        tries += 1;
+        if tries == RECOVERY_TRIES {
+            return None;
+        }
+        std::thread::yield_now();
+    };
+    let entry = covering(&placed, pc)?;
+    let offset = u32::try_from(pc.checked_sub(entry.map_base)?).ok()?;
+    let base = ctx.cast::<u8>();
+    let mut unknown = 0;
+    let guest_va = entry.faults.recover(offset, host, |field, value| {
+        let (start, len) = (field.offset as usize, usize::from(field.bytes));
+        match value {
+            Recovered::Value(value) if start + len <= size_of::<RegisterContext>() => {
+                let bytes = value.to_le_bytes();
+                // SAFETY: inside the context, which the caller says is live.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(start), len) };
+            }
+            Recovered::Context => {}
+            _ => unknown += 1,
+        }
+    })?;
+    // SAFETY: as above.
+    unsafe { (*ctx).rip = guest_va };
+    Some(unknown)
 }
 
 /// Which guest code a host `pc` is, if it is any.
@@ -333,7 +390,7 @@ pub fn install() {
     if INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
-    darwin::signal::set_fault_filter(guarded_write_filter);
+    darwin::signal::set_fault_filter(fault_filter);
     darwin::tls::set_thread_prepare_hook(install_alternate_stack);
     // The main thread runs the guest too, and still has the 8 KiB stack the
     // Rust runtime gave it.
@@ -427,30 +484,116 @@ fn keep_the_fault_signals() {
 /// wild pointer that has already made that stack unusable. A guest thread must
 /// call this before it enters the guest.
 pub fn install_alternate_stack() {
-    /// Room for the report's frames with a wide margin. Leaked deliberately:
-    /// this stack has to outlive everything, including a fault during exit.
-    const BYTES: usize = 512 * 1024;
-
-    // SAFETY: reading the disposition this thread already has.
-    let existing = unsafe {
-        let mut current: libc::stack_t = std::mem::zeroed();
-        libc::sigaltstack(std::ptr::null(), &mut current);
-        current
-    };
-    if existing.ss_size >= BYTES && existing.ss_flags & libc::SS_DISABLE == 0 {
+    let existing = current_alternate_stack();
+    if existing.ss_size >= ALTERNATE_STACK_BYTES && existing.ss_flags & libc::SS_DISABLE == 0 {
         return;
     }
 
-    let stack = Box::leak(vec![0u8; BYTES].into_boxed_slice());
-    // SAFETY: `stack` is a live, leaked, writable allocation of `BYTES` bytes,
+    // Reused if the guest displaced this thread's own stack, rather than
+    // mapping a second one.
+    // SAFETY: reading this thread's slot of a key this module created.
+    let owned = unsafe { libc::pthread_getspecific(*ALTERNATE_STACK) };
+    let stack = match owned.is_null() {
+        // Anonymous memory, so a thread that never takes a signal never
+        // touches more than the mapping.
+        // SAFETY: a fresh anonymous mapping, checked against `MAP_FAILED`.
+        true => match unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ALTERNATE_STACK_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        } {
+            libc::MAP_FAILED => {
+                // No error channel, and the thread can run without one.
+                eprintln!(
+                    "rosemary: no alternate signal stack for this thread: {}",
+                    std::io::Error::last_os_error()
+                );
+                return;
+            }
+            mapped => mapped,
+        },
+        false => owned,
+    };
+
+    let wanted = libc::stack_t {
+        ss_sp: stack,
+        ss_size: ALTERNATE_STACK_BYTES,
+        ss_flags: 0,
+    };
+    // SAFETY: `stack` is a live writable mapping of `ALTERNATE_STACK_BYTES`,
     // which is what `sigaltstack` is being told.
-    unsafe {
-        let mut wanted: libc::stack_t = std::mem::zeroed();
-        wanted.ss_sp = stack.as_mut_ptr().cast();
-        wanted.ss_size = BYTES;
-        wanted.ss_flags = 0;
-        libc::sigaltstack(&wanted, std::ptr::null_mut());
+    if unsafe { libc::sigaltstack(&wanted, std::ptr::null_mut()) } != 0 {
+        if owned.is_null() {
+            // SAFETY: mapped above and never handed to the kernel.
+            unsafe { libc::munmap(stack, ALTERNATE_STACK_BYTES) };
+        }
+        return;
     }
+    // SAFETY: setting this thread's slot; `release_alternate_stack` takes the
+    // mapping when the thread ends.
+    unsafe { libc::pthread_setspecific(*ALTERNATE_STACK, stack) };
+}
+
+/// Room for the report's frames with a wide margin.
+const ALTERNATE_STACK_BYTES: usize = 512 * 1024;
+
+/// The key a thread's own alternate stack hangs off.
+///
+/// A raw key rather than `thread_local!`, for the reason [`crate::thread`]'s is
+/// one: macOS destroys the main thread's `thread_local!`s inside `exit`, and the
+/// main thread's stack has to outlive everything, including a fault during exit.
+/// libpthread runs a key's destructor only when a thread ends.
+#[dynamic]
+static ALTERNATE_STACK: libc::pthread_key_t = {
+    let mut key: libc::pthread_key_t = 0;
+    // SAFETY: `key` is a live local of the right type, and the destructor has the
+    // signature libpthread calls it with.
+    let rc = unsafe { libc::pthread_key_create(&mut key, Some(release_alternate_stack)) };
+    assert_eq!(
+        rc, 0,
+        "pthread_key_create failed for the alternate signal stack"
+    );
+    key
+};
+
+fn current_alternate_stack() -> libc::stack_t {
+    // SAFETY: reading the disposition this thread already has.
+    unsafe {
+        let mut current: libc::stack_t = std::mem::zeroed();
+        libc::sigaltstack(std::ptr::null(), &mut current);
+        current
+    }
+}
+
+/// Unmap a finished thread's alternate stack, once the kernel can no longer
+/// deliver a signal onto it.
+unsafe extern "C" fn release_alternate_stack(stack: *mut libc::c_void) {
+    let current = current_alternate_stack();
+    if current.ss_sp == stack && current.ss_flags & libc::SS_DISABLE == 0 {
+        // A handler that ended its thread is still running on this stack.
+        if current.ss_flags & libc::SS_ONSTACK != 0 {
+            return;
+        }
+        // The size is kept because macOS checks it against `MINSIGSTKSZ` even
+        // when disabling.
+        let disabled = libc::stack_t {
+            ss_flags: libc::SS_DISABLE,
+            ..current
+        };
+        // SAFETY: disabling this thread's alternate stack. A fault in a later
+        // destructor is reported on the thread's own stack instead.
+        if unsafe { libc::sigaltstack(&disabled, std::ptr::null_mut()) } != 0 {
+            return;
+        }
+    }
+    // SAFETY: the mapping `install_alternate_stack` made for this thread, which
+    // the kernel no longer has as anyone's alternate stack.
+    unsafe { libc::munmap(stack, ALTERNATE_STACK_BYTES) };
 }
 
 /// The disposition [`install`] displaced, taken apart into fields a handler may read
@@ -607,10 +750,14 @@ fn is_guarded_write(signal: i32, info: *mut libc::siginfo_t) -> bool {
     true
 }
 
-/// The same question for [`darwin::signal`]'s handler, which displaces this one
-/// when the guest installs a fault handler of its own.
-pub(crate) fn guarded_write_filter(signal: i32, info: *mut libc::siginfo_t) -> bool {
-    is_guarded_write(signal, info)
+/// The faults [`darwin::signal`]'s handler, which displaces this one when the guest
+/// installs a fault handler of its own, must not deliver as they are.
+pub(crate) fn fault_filter(
+    signal: i32,
+    info: *mut libc::siginfo_t,
+    context: *mut libc::c_void,
+) -> bool {
+    is_guarded_write(signal, info) || crate::recover::intercept(signal, info, context)
 }
 
 /// The handler. Prints, restores the previous disposition, and returns.
@@ -619,6 +766,10 @@ extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
     // and let the store retry. First, and before any lock, since the store may be a
     // host `memcpy` as easily as lifted code. See [`crate::smc`].
     if is_guarded_write(signal, info) {
+        return;
+    }
+    // A fault in translated code that the guest handles itself is the guest's.
+    if crate::recover::intercept(signal, info, context) {
         return;
     }
     // A fault *inside* this handler would recurse until the alternate stack ran
@@ -1528,6 +1679,66 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The word at `addr`, or `None` if it cannot be read. Through a pipe, because
+    /// the kernel reports an unreadable source as `EFAULT` where a load would fault.
+    fn read_word(addr: usize) -> Option<u64> {
+        let mut fds = [0; 2];
+        let mut word = 0u64;
+        // SAFETY: a fresh pipe; `write` validates `addr` itself, and `read` fills a
+        // live local of the size asked for.
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+            let wrote = libc::write(fds[1], addr as *const libc::c_void, 8);
+            if wrote == 8 {
+                libc::read(fds[0], (&raw mut word).cast(), 8);
+            }
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+            (wrote == 8).then_some(word)
+        }
+    }
+
+    #[test]
+    fn a_finished_threads_alternate_stack_is_unmapped() {
+        const MARKER: u64 = 0x616c_7473_7461_636b;
+        let stack = std::thread::spawn(|| {
+            install_alternate_stack();
+            let stack = current_alternate_stack();
+            assert_eq!(stack.ss_size, ALTERNATE_STACK_BYTES);
+            // SAFETY: the bottom word of the writable mapping just installed.
+            unsafe { stack.ss_sp.cast::<u64>().write(MARKER) };
+            stack.ss_sp as usize
+        })
+        .join()
+        .unwrap();
+        // Unmapped, or already handed to some other mapping.
+        assert_ne!(read_word(stack), Some(MARKER));
+    }
+
+    #[test]
+    fn a_displaced_alternate_stack_is_reinstalled_rather_than_remapped() {
+        std::thread::spawn(|| {
+            install_alternate_stack();
+            let own = current_alternate_stack().ss_sp;
+            // What Crashpad installs over it.
+            let mut small = vec![0u8; libc::MINSIGSTKSZ];
+            let guest = libc::stack_t {
+                ss_sp: small.as_mut_ptr().cast(),
+                ss_size: small.len(),
+                ss_flags: 0,
+            };
+            // SAFETY: `small` outlives its time as this thread's alternate stack.
+            assert_eq!(
+                unsafe { libc::sigaltstack(&guest, std::ptr::null_mut()) },
+                0
+            );
+            install_alternate_stack();
+            assert_eq!(current_alternate_stack().ss_sp, own);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn dispatch_workers_have_room_to_report_a_fault() {

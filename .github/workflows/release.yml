@@ -253,6 +253,8 @@ jobs:
     name: package (macOS)
     needs: launcher
     uses: ./.github/workflows/macos.yml
+    # For the Cachix token.
+    secrets: inherit
     permissions:
       contents: read
       id-token: write

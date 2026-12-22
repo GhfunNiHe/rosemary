@@ -648,6 +648,8 @@ pub(crate) struct HostProviders {
     /// OpenAL, as MojoAL over SDL3. See [`crate::openal`].
     openal: machish::resolve::LazyDylib,
     eager: machish::resolve::SyntheticDylib,
+    /// What only lifted code is given. See [`crate::shims::ldt`].
+    emulation: machish::resolve::SyntheticDylib,
     native: NativeDylibProvider,
 }
 
@@ -693,6 +695,7 @@ impl HostProviders {
             openal: crate::openal::provider(),
             opengl: crate::gl::provider(),
             eager: eager_binding_shims(),
+            emulation: crate::shims::ldt::emulation_provider(),
             native,
         }
     }
@@ -718,6 +721,7 @@ impl HostProviders {
         providers.push(&self.opengl);
         providers.push(&self.openal);
         providers.push(&self.eager);
+        providers.push(&self.emulation);
         // Last, and only when the host's own libraries are allowed to answer at
         // all: under `darwin::strict` an import this tree does not implement goes
         // unbound and is named by `announce_unbound_imports` instead.
@@ -826,6 +830,8 @@ pub fn lifter_config_base() -> LifterConfig {
         side_stack: crate::jit::side_stack(),
         // Or give each entry a function of its own. See [`crate::jit::direct_entries`].
         direct_entries: crate::jit::direct_entries(),
+        // A guest may handle the `SIGSEGV` of a load. See [`crate::recover`].
+        fault_states: crate::jit::fault_states(),
         // A guest may handle the `SIGFPE` of a divide error. See [`crate::siginfo::trap`].
         optimizations: Optimizations::all()
             .without(Optimization::UnsafeImpreciseDivisionExceptions),

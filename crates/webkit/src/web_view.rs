@@ -50,6 +50,8 @@ struct View {
     cursor: Option<&'static str>,
     /// `-customUserAgent`, which replaces the configuration's agent.
     custom_user_agent: Option<String>,
+    // FIXME (ACCURACY): WebKitGTK has no link preview UI.
+    allows_link_preview: bool,
     /// `-pageZoom`, the scale of the whole page.
     page_zoom: f64,
 }
@@ -912,6 +914,14 @@ unsafe extern "C" fn set_custom_user_agent(receiver: Id, _sel: Sel, agent: Id) {
     unsafe { apply_user_agent(engine, gtk, configuration, &agent) };
 }
 
+unsafe extern "C" fn allows_link_preview(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(with_object(receiver, |v| v.allows_link_preview).unwrap_or(true))
+}
+
+unsafe extern "C" fn set_allows_link_preview(receiver: Id, _sel: Sel, allowed: u8) {
+    with_object(receiver, |v| v.allows_link_preview = allowed != 0);
+}
+
 /// `-tabFocusesLinks` for the live views whose configuration holds
 /// `preferences`: a change on macOS reaches the views already made with them.
 pub(crate) fn apply_tab_focuses_links(preferences: Id, enabled: bool) {
@@ -1033,12 +1043,21 @@ unsafe fn make_gtk_view(engine: &Engine, configuration: Id, id: usize) -> Ptr {
         unsafe { configuration::preferences(configuration::preferences_of(configuration)) };
     let developer = preferences.as_ref().is_some_and(|p| p.developer_extras);
     let tabs_to_links = preferences.as_ref().is_some_and(|p| p.tab_focuses_links);
+    // FIXME (ACCURACY): WebKitGTK has one switch for all media, so asking for
+    // a gesture before audio alone also holds back silent video.
+    // SAFETY: a configuration.
+    let gesture = unsafe { configuration::media_requiring_user_action_of(configuration) }
+        != configuration::AUDIOVISUAL_MEDIA_TYPE_NONE;
     // SAFETY: the view's own settings, and a string they copy.
     unsafe {
         let settings = (api.webkit_web_view_get_settings)(gtk);
         (api.webkit_settings_set_user_agent)(settings, agent.as_ptr());
         (api.webkit_settings_set_enable_developer_extras)(settings, c_int::from(developer));
         (api.webkit_settings_set_enable_tabs_to_links)(settings, c_int::from(tabs_to_links));
+        (api.webkit_settings_set_media_playback_requires_user_gesture)(
+            settings,
+            c_int::from(gesture),
+        );
         (api.webkit_settings_set_enable_write_console_messages_to_stdout)(
             settings,
             c_int::from(engine::tracing()),
@@ -1215,6 +1234,7 @@ unsafe extern "C" fn init_with_frame_configuration(
             modifier_flags: 0,
             cursor: None,
             custom_user_agent: None,
+            allows_link_preview: true,
             page_zoom: DEFAULT_PAGE_ZOOM,
         })
     });
@@ -1478,11 +1498,7 @@ unsafe extern "C" fn reset_cursor_rects(receiver: Id, _sel: Sel) {
     let class = objc::class::lookup(c"NSCursor").expect("registered by AppKit");
     // SAFETY: each cursor class method is `id (Class, SEL)`.
     let cursor = unsafe {
-        let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        send(
-            objc::class::ptr(class) as Id,
-            objc::sel::get(cursor_selector(name)),
-        )
+        objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get(cursor_selector(name)); Id)
     };
     appkit::cursor::add_rect(receiver, appkit::view::bounds_of(receiver), cursor);
 }
@@ -2141,6 +2157,8 @@ pub fn install() {
         "evaluateJavaScript:completionHandler:" => evaluate_javascript, c"v32@0:8@16@?24";
         "customUserAgent" => custom_user_agent, c"@16@0:8";
         "setCustomUserAgent:" => set_custom_user_agent, c"v24@0:8@16";
+        "allowsLinkPreview" => allows_link_preview, c"c16@0:8";
+        "setAllowsLinkPreview:" => set_allows_link_preview, c"v20@0:8c16";
         "pageZoom" => page_zoom, c"d16@0:8";
         "setPageZoom:" => set_page_zoom, c"v24@0:8d16";
         "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";
