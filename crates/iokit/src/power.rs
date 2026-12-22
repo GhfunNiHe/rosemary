@@ -115,7 +115,10 @@ const AC_POWER_VALUE: &str = "AC Power";
 
 /// `kIOPSTimeRemainingUnlimited`: the estimate for a source that does not
 /// drain, or one whose rate is not being measured.
-const TIME_REMAINING_UNLIMITED: &str = "kIOPSTimeRemainingUnlimited";
+///
+/// Unlike the power-source-type string, this constant is a `CFTimeInterval`
+/// (`-2.0`), not a `CFStringRef`.
+const K_IOPS_TIME_REMAINING_UNLIMITED: f64 = -2.0;
 
 /// `CFStringRef IOPSGetProvidingPowerSourceType(CFTypeRef snapshot)`.
 ///
@@ -127,13 +130,14 @@ pub unsafe extern "C" fn IOPSGetProvidingPowerSourceType(_snapshot: CFTypeRef) -
     corefoundation::base::interned_name(AC_POWER_VALUE) as usize as CFTypeRef
 }
 
-/// `CFStringRef IOPSGetTimeRemainingEstimate(void)`.
+/// `CFTimeInterval IOPSGetTimeRemainingEstimate(void)`.
 ///
 /// Unlimited, for the same reason: there is no battery to estimate a remaining
-/// charge from. The answer is the interned constant a caller compares against,
-/// not a new string, and it is not owned.
-pub unsafe extern "C" fn IOPSGetTimeRemainingEstimate() -> CFTypeRef {
-    corefoundation::base::interned_name(TIME_REMAINING_UNLIMITED) as usize as CFTypeRef
+/// charge from. Darwin's prototype returns the `CFTimeInterval`
+/// `kIOPSTimeRemainingUnlimited` (`-2.0`) in the floating-point register, not
+/// a string object.
+pub unsafe extern "C" fn IOPSGetTimeRemainingEstimate() -> f64 {
+    K_IOPS_TIME_REMAINING_UNLIMITED
 }
 
 exports::exports! {
@@ -176,32 +180,25 @@ mod tests {
         );
     }
 
-    /// The providing source and the time-remaining estimate are the framework's
-    /// own constants, and a caller compares them by identity. Both are non-null
-    /// and stable across calls, so a guest's `==` and a `nil` check both work.
+    /// The providing source is the framework's interned string constant, which
+    /// a caller compares by identity. The time-remaining estimate is the
+    /// `CFTimeInterval` `kIOPSTimeRemainingUnlimited` (`-2.0`), not a string.
     #[test]
-    fn power_source_and_estimate_are_the_interned_constants() {
+    fn power_source_is_interned_and_estimate_is_unlimited_seconds() {
         // SAFETY: these take no live arguments; null is the documented input.
-        let (source, estimate) = unsafe {
-            (
-                IOPSGetProvidingPowerSourceType(std::ptr::null()),
-                IOPSGetTimeRemainingEstimate(),
-            )
-        };
-        assert!(!source.is_null() && !estimate.is_null());
+        let source = unsafe { IOPSGetProvidingPowerSourceType(std::ptr::null()) };
+        let estimate = unsafe { IOPSGetTimeRemainingEstimate() };
+        assert!(!source.is_null());
         assert_eq!(
             unsafe { corefoundation::string::as_string(source) }
                 .map(|s| s.utf8())
                 .as_deref(),
             Some(AC_POWER_VALUE.as_bytes())
         );
-        assert_eq!(
-            unsafe { corefoundation::string::as_string(estimate) }
-                .map(|s| s.utf8())
-                .as_deref(),
-            Some(TIME_REMAINING_UNLIMITED.as_bytes())
-        );
-        // SAFETY: the same calls again; interned results are identical.
+        assert_eq!(estimate, K_IOPS_TIME_REMAINING_UNLIMITED);
+        assert_eq!(estimate, -2.0);
+        assert!(estimate.is_sign_negative());
+        // SAFETY: the same calls again; the interned source is identical.
         unsafe {
             assert_eq!(IOPSGetProvidingPowerSourceType(std::ptr::null()), source);
             assert_eq!(IOPSGetTimeRemainingEstimate(), estimate);

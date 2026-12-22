@@ -498,6 +498,25 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "SwiftUI",
+        version: 'A',
+        umbrellas: &[],
+        provide: Some(swiftui::provide),
+        data: None,
+        symbol: Some(swiftui::symbol),
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("AppKit"),
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                framework!("CoreText"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
         leaf: "Metal",
         version: 'A',
         umbrellas: &[],

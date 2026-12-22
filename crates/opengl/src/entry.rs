@@ -35,7 +35,7 @@ pub fn address(name: &str) -> Option<u64> {
         "glGenerateMipmap" if apple_gl().is_some() && enable_mipmap_perf_hack() => {
             generate_mipmap as *const ()
         }
-        _ => return crate::profile::address(name),
+        _ => return crate::profile::address(name).or_else(|| crate::fallback::address(name)),
     };
     Some(f as usize as u64)
 }

@@ -431,6 +431,8 @@ unsafe extern "C" fn get_stringi(name: u32, index: u32) -> *const c_char {
 
 unsafe extern "C" fn get_integerv(name: u32, out: *mut i32) {
     let Some(real) = GET_INTEGERV.get() else {
+        // SAFETY: the guest's out-parameter, filled with the fallback state.
+        unsafe { crate::fallback::get_integerv(name, out) };
         return;
     };
     let context = match name {

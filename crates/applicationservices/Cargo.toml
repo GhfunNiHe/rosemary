@@ -7,6 +7,11 @@ license.workspace = true
 
 [dependencies]
 exports.workspace = true
+corefoundation.workspace = true
+darwin.workspace = true
+foundation.workspace = true
+appkit.workspace = true
+objc.workspace = true
 
 [lints]
 workspace = true

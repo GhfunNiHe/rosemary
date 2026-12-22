@@ -642,10 +642,12 @@ fn note_draw_framebuffer(target: u32, framebuffer: u32) {
 }
 
 pub(crate) unsafe extern "C" fn bind_texture(target: u32, texture: u32) {
-    if let Some(real) = BIND_TEXTURE.get() {
-        // SAFETY: the guest's call, passed on.
-        unsafe { real(target, texture) };
-    }
+    let Some(real) = BIND_TEXTURE.get() else {
+        crate::fallback::bind_texture(target, texture);
+        return;
+    };
+    // SAFETY: the guest's call, passed on.
+    unsafe { real(target, texture) };
     if !active() {
         return;
     }
@@ -663,6 +665,11 @@ pub(crate) unsafe extern "C" fn bind_texture(target: u32, texture: u32) {
 }
 
 pub(crate) unsafe extern "C" fn delete_textures(count: Size, textures: *const u32) {
+    let Some(real) = DELETE_TEXTURES.get() else {
+        // SAFETY: the guest's array of `count` names.
+        unsafe { crate::fallback::delete_textures(count, textures) };
+        return;
+    };
     if active()
         && count > 0
         && !textures.is_null()
@@ -672,10 +679,8 @@ pub(crate) unsafe extern "C" fn delete_textures(count: Size, textures: *const u3
         let names = unsafe { std::slice::from_raw_parts(textures, count as usize) };
         tracking().retain(|b| !(b.group == group && names.contains(&b.texture)));
     }
-    if let Some(real) = DELETE_TEXTURES.get() {
-        // SAFETY: the guest's call, passed on.
-        unsafe { real(count, textures) };
-    }
+    // SAFETY: the guest's call, passed on.
+    unsafe { real(count, textures) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,18 +778,22 @@ pub(crate) unsafe extern "C" fn copy_tex_sub_image_2d(
 }
 
 pub(crate) unsafe extern "C" fn bind_framebuffer(target: u32, framebuffer: u32) {
-    if let Some(real) = BIND_FRAMEBUFFER.get() {
-        // SAFETY: the guest's call, passed on.
-        unsafe { real(target, framebuffer) };
-    }
+    let Some(real) = BIND_FRAMEBUFFER.get() else {
+        crate::fallback::bind_framebuffer(target, framebuffer);
+        return;
+    };
+    // SAFETY: the guest's call, passed on.
+    unsafe { real(target, framebuffer) };
     note_draw_framebuffer(target, framebuffer);
 }
 
 pub(crate) unsafe extern "C" fn bind_framebuffer_ext(target: u32, framebuffer: u32) {
-    if let Some(real) = BIND_FRAMEBUFFER_EXT.get() {
-        // SAFETY: the guest's call, passed on.
-        unsafe { real(target, framebuffer) };
-    }
+    let Some(real) = BIND_FRAMEBUFFER_EXT.get() else {
+        crate::fallback::bind_framebuffer(target, framebuffer);
+        return;
+    };
+    // SAFETY: the guest's call, passed on.
+    unsafe { real(target, framebuffer) };
     note_draw_framebuffer(target, framebuffer);
 }
 

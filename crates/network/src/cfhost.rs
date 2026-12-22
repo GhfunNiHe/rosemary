@@ -357,8 +357,8 @@ pub unsafe extern "C" fn CFHostGetAddressing(
     if host.addressing.is_null() {
         return std::ptr::null();
     }
-    // SAFETY: a live CFArray this host owns; returning +1 as Apple's does.
-    unsafe { corefoundation::api::CFRetain(host.addressing) }
+    // Under the CoreFoundation Get Rule the array is borrowed from the host.
+    host.addressing
 }
 
 /// `void CFStreamCreatePairWithSocketToCFHost(CFAllocatorRef, CFHostRef, SInt32, CFReadStreamRef *, CFWriteStreamRef *)`
@@ -458,12 +458,11 @@ mod tests {
             assert_eq!(bytes[0], 16);
             assert_eq!(bytes[1], 2); // DARWIN_AF_INET
             assert_eq!(&bytes[4..8], &[127, 0, 0, 1]);
-            release(arr);
-            // Each call hands back a +1 reference the caller releases.
+            // Borrowed (unretained): each call answers the host's own array.
             let again = CFHostGetAddressing(host, &mut has_resolved);
             assert_eq!(has_resolved, 1);
+            assert_eq!(again, arr);
             assert_eq!(corefoundation::api::CFArrayGetCount(again), 1);
-            release(again);
             release(host);
         }
     }
