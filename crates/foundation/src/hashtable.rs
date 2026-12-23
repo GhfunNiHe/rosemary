@@ -18,9 +18,15 @@ struct Objects {
 
 impl Objects {
     fn new(policy: Policy) -> Objects {
+        Objects::with_capacity(policy, 0)
+    }
+
+    /// A table whose member vector is sized for `capacity` members, a hint as
+    /// Apple treats it.
+    fn with_capacity(policy: Policy, capacity: usize) -> Objects {
         Objects {
             policy,
-            members: Vec::new(),
+            members: Vec::with_capacity(capacity),
         }
     }
 
@@ -62,9 +68,19 @@ unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
     receiver
 }
 
-unsafe extern "C" fn init_with_options(receiver: Id, _sel: Sel, options: usize) -> Id {
+unsafe extern "C" fn init_with_options_capacity(
+    receiver: Id,
+    _sel: Sel,
+    options: usize,
+    capacity: usize,
+) -> Id {
     // SAFETY: a newly allocated instance of this class.
-    unsafe { crate::boxed::fill(receiver, Objects::new(Policy::from_options(options))) };
+    unsafe {
+        crate::boxed::fill(
+            receiver,
+            Objects::with_capacity(Policy::from_options(options), capacity),
+        )
+    };
     receiver
 }
 
@@ -73,10 +89,7 @@ unsafe extern "C" fn hash_table_with_options(_class: Id, _sel: Sel, options: usi
 }
 
 unsafe extern "C" fn weak_objects(_class: Id, _sel: Sel) -> Id {
-    new_objects(Policy {
-        weak: true,
-        ..Policy::STRONG
-    })
+    new_objects(Policy::WEAK)
 }
 
 unsafe extern "C" fn strong_objects(_class: Id, _sel: Sel) -> Id {
@@ -140,6 +153,11 @@ fn collection(receiver: Id, set: bool) -> Id {
     let Some(table) = (unsafe { objects_of(receiver) }) else {
         return std::ptr::null_mut();
     };
+    if table.policy.is_opaque() {
+        objc::fail!(
+            "NSInvalidArgumentException: NSHashTable allObjects and setRepresentation require object members"
+        );
+    }
     table.prune();
     let values: Vec<corefoundation::base::CFTypeRef> = table
         .members
@@ -172,7 +190,7 @@ unsafe extern "C" fn any_object(receiver: Id, _sel: Sel) -> Id {
     };
     table.prune();
     match table.members.first() {
-        Some(member) => objc::arc::autorelease(member.load()),
+        Some(member) => member.get(),
         None => std::ptr::null_mut(),
     }
 }
@@ -181,7 +199,7 @@ pub(crate) fn install() {
     let class = objects_class();
     methods!(class, {
         "init" => init, c"@16@0:8";
-        "initWithOptions:" => init_with_options, c"@24@0:8Q16";
+        "initWithOptions:capacity:" => init_with_options_capacity, c"@32@0:8Q16Q24";
         "addObject:" => add_object, c"v24@0:8@16";
         "removeObject:" => remove_object, c"v24@0:8@16";
         "removeAllObjects" => remove_all_objects, c"v16@0:8";
@@ -209,6 +227,36 @@ mod tests {
 
     fn text(value: &str) -> Id {
         crate::string::from_str(value)
+    }
+
+    #[test]
+    fn opaque_members_are_unowned_addresses_even_on_lookup_and_destruction() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let member = 0x10 as Id;
+        let other = 0x20 as Id;
+        // SAFETY: opaque memory permits non-object addresses.
+        unsafe {
+            let table = init_with_options_capacity(
+                objc::object::create_instance(objects_class(), 0),
+                objc::sel::get("initWithOptions:capacity:"),
+                option::OPAQUE,
+                1,
+            );
+            add_object(table, objc::sel::get("addObject:"), member);
+            add_object(table, objc::sel::get("addObject:"), member);
+            assert_eq!(count(table, objc::sel::get("count")), 1);
+            assert_eq!(any_object(table, objc::sel::get("anyObject")), member);
+            assert_eq!(
+                contains_object(table, objc::sel::get("containsObject:"), other),
+                0
+            );
+            remove_object(table, objc::sel::get("removeObject:"), member);
+            assert_eq!(count(table, objc::sel::get("count")), 0);
+            add_object(table, objc::sel::get("addObject:"), other);
+            objc::arc::release(table);
+        }
+        objc::arc::pool_pop(pool);
     }
 
     #[test]
@@ -280,6 +328,27 @@ mod tests {
             assert_eq!(count(table, objc::sel::get("count")), 1);
             objc::arc::release(member);
             assert_eq!(count(table, objc::sel::get("count")), 0);
+        }
+    }
+
+    #[test]
+    fn alloc_init_with_options_capacity_applies_the_policy() {
+        crate::bootstrap();
+        // SAFETY: a newly allocated instance of this class and its own methods.
+        unsafe {
+            let instance = objc::object::create_instance(objects_class(), 0);
+            let table = init_with_options_capacity(
+                instance,
+                objc::sel::get("initWithOptions:capacity:"),
+                option::WEAK,
+                4,
+            );
+            let member = text("weak");
+            add_object(table, objc::sel::get("addObject:"), member);
+            assert_eq!(count(table, objc::sel::get("count")), 1);
+            objc::arc::release(member);
+            assert_eq!(count(table, objc::sel::get("count")), 0);
+            objc::arc::release(instance);
         }
     }
 }

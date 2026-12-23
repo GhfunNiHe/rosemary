@@ -38,6 +38,8 @@ exports::exports! {
     constants {
         // 4-byte Swift resilient enum tag globals.
         "$s7SwiftUI5ColorV13RGBColorSpaceO4sRGByA2EmFWC" => &color::RGB_COLOR_SPACE_SRGB as *const u32 as usize as u64,
+        "$s7SwiftUI5ColorV13RGBColorSpaceO10sRGBLinearyA2EmFWC" => &color::RGB_COLOR_SPACE_SRGB_LINEAR as *const u32 as usize as u64,
+        "$s7SwiftUI5ColorV13RGBColorSpaceO9displayP3yA2EmFWC" => &color::RGB_COLOR_SPACE_DISPLAY_P3 as *const u32 as usize as u64,
         "$s7SwiftUI11ColorSchemeO5lightyA2CmFWC" => &color::COLOR_SCHEME_LIGHT as *const u32 as usize as u64,
         "$s7SwiftUI11ColorSchemeO4darkyA2CmFWC" => &color::COLOR_SCHEME_DARK as *const u32 as usize as u64,
         // Data descriptors imported by FluentUI.framework.
@@ -327,5 +329,30 @@ mod tests {
         assert_eq!(color::RGB_COLOR_SPACE_SRGB, 0);
         assert_eq!(color::COLOR_SCHEME_LIGHT, 0);
         assert_eq!(color::COLOR_SCHEME_DARK, 1);
+    }
+
+    #[test]
+    fn color_space_case_symbols_resolve_to_their_tags() {
+        let srgb = symbol("$s7SwiftUI5ColorV13RGBColorSpaceO4sRGByA2EmFWC").unwrap();
+        let linear = symbol("$s7SwiftUI5ColorV13RGBColorSpaceO10sRGBLinearyA2EmFWC").unwrap();
+        let p3 = symbol("$s7SwiftUI5ColorV13RGBColorSpaceO9displayP3yA2EmFWC").unwrap();
+        assert_eq!(
+            srgb,
+            &color::RGB_COLOR_SPACE_SRGB as *const u32 as usize as u64
+        );
+        assert_eq!(
+            linear,
+            &color::RGB_COLOR_SPACE_SRGB_LINEAR as *const u32 as usize as u64
+        );
+        assert_eq!(
+            p3,
+            &color::RGB_COLOR_SPACE_DISPLAY_P3 as *const u32 as usize as u64
+        );
+        // SAFETY: the symbols name 4-byte tag globals this crate defines.
+        unsafe {
+            assert_eq!(*(srgb as *const u32), color::SRGB);
+            assert_eq!(*(linear as *const u32), color::SRGB_LINEAR);
+            assert_eq!(*(p3 as *const u32), color::DISPLAY_P3);
+        }
     }
 }

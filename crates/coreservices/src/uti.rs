@@ -53,7 +53,22 @@ fn declared_identifier_for(
     })
 }
 
+fn register_extensions() {
+    corefoundation::uti::register_extension_resolver(|extension| {
+        declared_identifier_for(
+            &foundation::bundle::main()?.info,
+            FILENAME_EXTENSION,
+            extension,
+        )
+    });
+}
+
 pub(crate) fn identifier_for(tag_class: &str, tag: &str) -> Option<String> {
+    // Direct framework calls can precede symbol publication.
+    if tag_class == FILENAME_EXTENSION {
+        register_extensions();
+        return corefoundation::uti::identifier_for(tag_class, tag);
+    }
     let system = corefoundation::uti::identifier_for(tag_class, tag)?;
     if !system.starts_with(corefoundation::uti::DYNAMIC) {
         return Some(system);
@@ -563,18 +578,34 @@ pub unsafe extern "C" fn UTTypeCopyDeclaration(identifier: *const c_void) -> *co
     unsafe { dictionary(&top) }
 }
 
-exports::exports! {
-    functions {
-        "UTCreateStringForOSType" => UTCreateStringForOSType,
-        "UTGetOSTypeFromString" => UTGetOSTypeFromString,
-        "UTTypeConformsTo" => UTTypeConformsTo,
-        "UTTypeCopyDeclaration" => UTTypeCopyDeclaration,
-        "UTTypeCopyDescription" => UTTypeCopyDescription,
-        "UTTypeCopyPreferredTagWithClass" => UTTypeCopyPreferredTagWithClass,
-        "UTTypeCreatePreferredIdentifierForTag" => UTTypeCreatePreferredIdentifierForTag,
-        "UTTypeEqual" => UTTypeEqual,
+mod symbols {
+    exports::exports! {
+        functions {
+            "UTCreateStringForOSType" => super::UTCreateStringForOSType,
+            "UTGetOSTypeFromString" => super::UTGetOSTypeFromString,
+            "UTTypeConformsTo" => super::UTTypeConformsTo,
+            "UTTypeCopyDeclaration" => super::UTTypeCopyDeclaration,
+            "UTTypeCopyDescription" => super::UTTypeCopyDescription,
+            "UTTypeCopyPreferredTagWithClass" => super::UTTypeCopyPreferredTagWithClass,
+            "UTTypeCreatePreferredIdentifierForTag" => super::UTTypeCreatePreferredIdentifierForTag,
+            "UTTypeEqual" => super::UTTypeEqual,
+        }
     }
 }
+
+pub use symbols::{MEMBERS, library, names, null_data, symbol};
+
+// Register before the guest can query a URL, even if it never calls UTType.
+pub fn provide(out: &mut dyn exports::Exports) {
+    register_extensions();
+    symbols::provide(out);
+}
+
+pub const MODULE: exports::Module = exports::Module {
+    path: module_path!(),
+    provide,
+    ..symbols::MODULE
+};
 
 #[cfg(test)]
 mod tests {
@@ -615,6 +646,82 @@ mod tests {
             declared_identifier_for(&info, FILENAME_EXTENSION, "missing"),
             None
         );
+    }
+
+    #[test]
+    fn url_type_matches_preferred_identifier_for_a_bundle_extension() {
+        // set_main is process-wide and has no reset operation.
+        const CHILD: &str = "ROSEMARY_TEST_UTI_BUNDLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        foundation::bootstrap();
+        crate::provide(&mut exports::Recording::default());
+        let app = std::env::temp_dir().join(format!("rosemary-uti-{}.app", std::process::id()));
+        let contents = app.join("Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::write(
+            contents.join("Info.plist"),
+            br#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>UTExportedTypeDeclarations</key><array><dict>
+                <key>UTTypeIdentifier</key><string>org.example.bundle-document</string>
+                <key>UTTypeTagSpecification</key><dict>
+                    <key>public.filename-extension</key><string>bundleDoc</string>
+                </dict>
+            </dict></array></dict></plist>"#,
+        )
+        .unwrap();
+        assert!(foundation::bundle::set_main(
+            &contents.join("MacOS/Example")
+        ));
+        let file = app.join("sample.BUNDLEDOC");
+        std::fs::write(&file, b"data").unwrap();
+        let url_type =
+            corefoundation::urlresource::property(file.to_str().unwrap(), "NSURLTypeIdentifierKey")
+                .unwrap();
+        assert_eq!(
+            read(url_type).as_deref(),
+            Some("org.example.bundle-document")
+        );
+        // SAFETY: these CF objects are owned until the end of this test.
+        unsafe {
+            let class = make(FILENAME_EXTENSION);
+            let ext = make("bundledoc");
+            let preferred = UTTypeCreatePreferredIdentifierForTag(class, ext, std::ptr::null());
+            assert_eq!(read(preferred), read(url_type));
+            for object in [class, ext, preferred, url_type] {
+                corefoundation::api::CFRelease(object);
+            }
+        }
+        std::fs::remove_dir_all(app).unwrap();
+    }
+
+    #[test]
+    fn dynamic_ostypes_with_distinct_case_are_unequal_and_reversible() {
+        // SAFETY: fresh CFStrings created and released within this test.
+        unsafe {
+            let class = make(OS_TYPE);
+            let mixed = make("XyZa");
+            let lower = make("xyza");
+            let first = UTTypeCreatePreferredIdentifierForTag(class, mixed, std::ptr::null());
+            let second = UTTypeCreatePreferredIdentifierForTag(class, lower, std::ptr::null());
+            assert_eq!(UTTypeEqual(first, second), 0);
+            for (id, original) in [(first, mixed), (second, lower)] {
+                let tag = UTTypeCopyPreferredTagWithClass(id, class);
+                assert_eq!(read(tag), read(original));
+                for object in [id, original, tag] {
+                    corefoundation::api::CFRelease(object);
+                }
+            }
+            corefoundation::api::CFRelease(class);
+        }
     }
 
     #[test]

@@ -376,10 +376,18 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
     }
     let numbered = numbered.as_slice();
     let mut out = Vec::with_capacity(fmt.len());
+    let mut pending_wide = Vec::<u16>::new();
+    let flush_wide = |out: &mut Vec<u8>, pending: &mut Vec<u16>| {
+        if !pending.is_empty() {
+            out.extend_from_slice(String::from_utf16_lossy(pending).as_bytes());
+            pending.clear();
+        }
+    };
     let mut i = 0usize;
 
     while i < fmt.len() {
         if fmt[i] != b'%' {
+            flush_wide(&mut out, &mut pending_wide);
             out.push(fmt[i]);
             i += 1;
             continue;
@@ -441,7 +449,9 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
             } else {
                 let mut p = 0usize;
                 while i < fmt.len() && fmt[i].is_ascii_digit() {
-                    p = p.saturating_mul(10) + usize::from(fmt[i] - b'0');
+                    p = p
+                        .saturating_mul(10)
+                        .saturating_add(usize::from(fmt[i] - b'0'));
                     i += 1;
                 }
                 spec.prec = Some(p);
@@ -480,10 +490,15 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
 
         let Some(&conv) = fmt.get(i) else {
             // A format string ending mid-conversion: emit what was there.
+            flush_wide(&mut out, &mut pending_wide);
             out.extend_from_slice(&fmt[start..]);
             break;
         };
         i += 1;
+        // Cocoa conversions can supply the two halves of one surrogate pair.
+        if !matches!(conv, b'C' | b'S') {
+            flush_wide(&mut out, &mut pending_wide);
+        }
 
         match conv {
             b'%' => out.push(b'%'),
@@ -518,25 +533,22 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
                 pad_number(&mut out, &body, false, &spec, prefix, spec.prec);
             }
             b'C' if args.object.is_some() => {
-                let unit = take_int(args, numbered, position)? as u16;
-                let body = String::from_utf16_lossy(&[unit]);
-                out.extend_from_slice(body.as_bytes());
+                pending_wide.push(take_int(args, numbered, position)? as u16);
             }
             b'S' if args.object.is_some() => {
                 let ptr = take_int(args, numbered, position)?;
                 if ptr == 0 {
-                    out.extend_from_slice(b"(null)");
+                    pending_wide.extend("(null)".encode_utf16());
                     continue;
                 }
                 let units = read_utf16_string(args, ptr, spec.prec)?;
-                let body = String::from_utf16_lossy(&units);
                 let padding = spec.width.saturating_sub(units.len());
                 if !spec.minus {
-                    out.extend(core::iter::repeat_n(b' ', padding));
+                    pending_wide.extend(core::iter::repeat_n(u16::from(b' '), padding));
                 }
-                out.extend_from_slice(body.as_bytes());
+                pending_wide.extend(units);
                 if spec.minus {
-                    out.extend(core::iter::repeat_n(b' ', padding));
+                    pending_wide.extend(core::iter::repeat_n(u16::from(b' '), padding));
                 }
             }
             // `%lc` and `%C` are a `wint_t` - a whole `wchar_t` rather than a
@@ -601,6 +613,7 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
             _ => out.extend_from_slice(&fmt[start..i]),
         }
     }
+    flush_wide(&mut out, &mut pending_wide);
     Ok(out)
 }
 
@@ -633,7 +646,8 @@ fn read_wide_string(args: &VarArgs<'_>, ptr: u64) -> Result<Vec<char>> {
 
 fn read_utf16_string(args: &VarArgs<'_>, ptr: u64, precision: Option<usize>) -> Result<Vec<u16>> {
     let mut units = Vec::new();
-    for index in 0..precision.unwrap_or(MAX_WIDE).min(MAX_WIDE) {
+    let limit = precision.unwrap_or(MAX_WIDE).min(MAX_WIDE);
+    for index in 0..limit {
         let mut bytes = [0; size_of::<u16>()];
         args.mem
             .read(
@@ -643,9 +657,12 @@ fn read_utf16_string(args: &VarArgs<'_>, ptr: u64, precision: Option<usize>) -> 
             .map_err(|_| bad_pointer(args.symbol, ptr))?;
         let unit = u16::from_le_bytes(bytes);
         if unit == 0 {
-            break;
+            return Ok(units);
         }
         units.push(unit);
+    }
+    if precision != Some(limit) {
+        return Err(bad_pointer(args.symbol, ptr));
     }
     Ok(units)
 }
@@ -1200,6 +1217,33 @@ mod tests {
     use machish::memory::{AddressSpace, BufferSpace, Placement};
 
     #[test]
+    fn cocoa_string_precision_cannot_read_past_the_wide_limit() {
+        const BASE: u64 = 0x3_0000_0000;
+        let mut memory = BufferSpace::new(BASE);
+        let mut bytes = b"a\0".repeat(MAX_WIDE);
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        memory
+            .reserve(bytes.len(), 16, Placement::Fixed(BASE))
+            .unwrap();
+        AddressSpace::write(&mut memory, BASE, &bytes).unwrap();
+        let format = |precision, address| {
+            let mut context = RegisterContext::new();
+            context.rdi = precision;
+            context.rsi = address;
+            let describe = |_| Vec::new();
+            let mut args =
+                VarArgs::with_objects("CFStringCreateWithFormat", &context, &memory, 0, &describe);
+            render(b"%.*S", &mut args)
+        };
+        assert!(format(i32::MAX as u64, BASE).is_err());
+        assert_eq!(format(MAX_WIDE as u64, BASE).unwrap().len(), MAX_WIDE);
+        assert_eq!(
+            format(i32::MAX as u64, BASE + 2).unwrap().len(),
+            MAX_WIDE - 1
+        );
+    }
+
+    #[test]
     fn cocoa_unicode_width_counts_utf16_units() {
         const BASE: u64 = 0x3_0000_0000;
         let mut memory = BufferSpace::new(BASE);
@@ -1222,5 +1266,24 @@ mod tests {
             let rendered = render(format.as_bytes(), &mut arguments).unwrap();
             assert_eq!(rendered, expected.as_bytes(), "{format}");
         }
+
+        let mut context = RegisterContext::new();
+        context.rdi = 0xd83c;
+        context.rsi = 0xdfa9;
+        let mut arguments =
+            VarArgs::with_objects("CFStringCreateWithFormat", &context, &memory, 0, &describe);
+        assert_eq!(
+            render("%C%C".as_bytes(), &mut arguments).unwrap(),
+            "🎩".as_bytes()
+        );
+
+        let units = [b'a' as u16, 0, b'b' as u16, 0];
+        let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+        AddressSpace::write(&mut memory, BASE + 16, &bytes).unwrap();
+        let mut context = RegisterContext::new();
+        context.rdi = BASE + 16;
+        let mut arguments =
+            VarArgs::with_objects("CFStringCreateWithFormat", &context, &memory, 0, &describe);
+        assert_eq!(render("%S".as_bytes(), &mut arguments).unwrap(), b"a");
     }
 }

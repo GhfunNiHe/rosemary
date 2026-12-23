@@ -587,18 +587,25 @@ pub unsafe extern "C" fn SCDynamicStoreSetNotificationKeys(
     u8::from(!store.is_null())
 }
 
-/// `CFStringRef SCDynamicStoreKeyCreate(CFAllocatorRef allocator, CFStringRef fmt, ...)`
-///
-/// C-variadic, and this runtime cannot forward a variadic tail generically: the
-/// four pointer slots the format may draw from are declared as arguments
-/// (`sig!("SCDynamicStoreKeyCreate", P, P, P, P, P, P)`), and only the slots
-/// `fmt` consumes are read. `%@` names the text of a string object (or the
-/// description of any other), `%s` a NUL-terminated C string, `%%` a literal
-/// percent; any other conversion is left in the key as it was written.
-///
-/// A format that asks for a slot with none left, or whose `%@` is not a live
-/// object, answers NULL and records the invalid argument, as the other key
-/// constructors do.
+darwin::variadic! {
+    // Darwin arm64 puts the tail on the stack, even on an AAPCS64 host.
+    fn dynamic_store_key_native(allocator: CFTypeRef, format: CFTypeRef) -> CFTypeRef
+        => dynamic_store_key_list;
+}
+
+const KEY_SLOTS: usize = 4;
+
+unsafe extern "C" fn dynamic_store_key_list(
+    _allocator: CFTypeRef,
+    format: CFTypeRef,
+    mut args: std::ffi::VaList<'_>,
+) -> CFTypeRef {
+    // SAFETY: fetch only the pointers consumed by supported conversions.
+    let slots = (0..KEY_SLOTS).map(|_| unsafe { args.next_arg::<CFTypeRef>() });
+    unsafe { dynamic_store_key(format, slots) }
+}
+
+/// Fixed register slots for the emulated x86-64 shim, not a native export.
 ///
 /// # Safety
 ///
@@ -612,11 +619,18 @@ pub unsafe extern "C" fn SCDynamicStoreKeyCreate(
     third: CFTypeRef,
     fourth: CFTypeRef,
 ) -> CFTypeRef {
+    let slots: [CFTypeRef; KEY_SLOTS] = [first, second, third, fourth];
+    unsafe { dynamic_store_key(format, slots.into_iter()) }
+}
+
+unsafe fn dynamic_store_key(
+    format: CFTypeRef,
+    mut slots: impl Iterator<Item = CFTypeRef>,
+) -> CFTypeRef {
     // SAFETY: the caller's format.
     let Some(format) = (unsafe { text_of(format) }) else {
         return invalid();
     };
-    let mut slots = [first, second, third, fourth].into_iter();
     let mut key: Vec<u8> = Vec::with_capacity(format.len());
     let mut rest: &[u8] = &format;
     while let Some(percent) = rest.iter().position(|byte| *byte == b'%') {
@@ -650,12 +664,9 @@ pub unsafe extern "C" fn SCDynamicStoreKeyCreate(
                 key.extend_from_slice(bytes);
                 rest = &after[1..];
             }
-            // A conversion this subset does not know: the characters are the
-            // key, so they stay as they were written.
-            _ => {
-                key.push(b'%');
-                rest = after;
-            }
+            // Producing a key with a literal unsupported conversion would
+            // silently corrupt the caller's lookup, so reject it.
+            _ => return invalid(),
         }
     }
     key.extend_from_slice(rest);
@@ -686,15 +697,19 @@ unsafe fn argument_text(object: CFTypeRef) -> Option<Vec<u8>> {
 
 /// `Boolean SCDynamicStoreSetDispatchQueue(SCDynamicStoreRef store, dispatch_queue_t queue)`
 ///
-/// Accepted and never delivered on, for the reason
-/// [`SCDynamicStoreSetNotificationKeys`] gives. A null queue unschedules and
-/// answers TRUE, as Apple's does; FALSE for something that is not a store.
+/// A null queue unschedules and answers TRUE, as Apple's does. This runtime has
+/// no way to deliver on a foreign dispatch queue, so a non-null queue is
+/// explicitly rejected rather than reported as installed.
+/// FIXME (ACCURACY): dispatch queue notification delivery is not implemented.
 pub unsafe extern "C" fn SCDynamicStoreSetDispatchQueue(
     store: CFTypeRef,
-    _queue: *const c_void,
+    queue: *const c_void,
 ) -> u8 {
     // SAFETY: null or an object of this runtime's.
-    u8::from(!store.is_null() && unsafe { crate::base::is_kind_of(store, store_class()) })
+    if store.is_null() || !unsafe { crate::base::is_kind_of(store, store_class()) } {
+        return 0;
+    }
+    u8::from(queue.is_null())
 }
 
 /// `CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef, SCDynamicStoreRef, CFIndex)`
@@ -918,7 +933,7 @@ exports::exports! {
         "SCDynamicStoreCopyValue" => SCDynamicStoreCopyValue,
         "SCDynamicStoreKeyCreateProxies" => SCDynamicStoreKeyCreateProxies,
         "SCDynamicStoreSetNotificationKeys" => SCDynamicStoreSetNotificationKeys,
-        "SCDynamicStoreKeyCreate" => SCDynamicStoreKeyCreate,
+        "SCDynamicStoreKeyCreate" => dynamic_store_key_native,
         "SCDynamicStoreSetDispatchQueue" => SCDynamicStoreSetDispatchQueue,
         "SCDynamicStoreCreateRunLoopSource" => SCDynamicStoreCreateRunLoopSource,
         "SCPreferencesCreate" => SCPreferencesCreate,
@@ -1145,6 +1160,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_store_key_reads_the_darwin_variadic_tail() {
+        crate::bootstrap();
+        let address = symbol("SCDynamicStoreKeyCreate").unwrap();
+        let format = crate::string::from_bytes(b"%@/%%/%s", false);
+        let domain = crate::string::from_bytes(b"State:", false);
+        let path = c"Network".as_ptr();
+        // SAFETY: the two live arguments match the two pointer conversions.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            let key: CFTypeRef = {
+                let result: CFTypeRef;
+                // Leave x2 and x3 null so a fixed-argument export fails cleanly.
+                core::arch::asm!(
+                    "stp x9, x10, [sp, #-16]!",
+                    "blr x11",
+                    "add sp, sp, #16",
+                    inlateout("x0") std::ptr::null::<c_void>() => result,
+                    in("x1") format,
+                    in("x2") 0usize,
+                    in("x3") 0usize,
+                    in("x9") domain,
+                    in("x10") path,
+                    in("x11") address,
+                    clobber_abi("C"),
+                );
+                result
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let key = {
+                let create: unsafe extern "C" fn(CFTypeRef, CFTypeRef, ...) -> CFTypeRef =
+                    std::mem::transmute(address);
+                create(std::ptr::null(), format, domain, path)
+            };
+            assert_eq!(text_of(key).unwrap(), b"State:/%/Network");
+            crate::api::CFRelease(key);
+            crate::api::CFRelease(domain);
+            crate::api::CFRelease(format);
+        }
+    }
+
     /// `SCDynamicStoreKeyCreate`'s format, as far as the four slots cover it:
     /// `%@` an object's text, `%s` a C string, `%%` a percent, and slots taken
     /// in the order the format asks for them.
@@ -1189,11 +1245,15 @@ mod tests {
                 "State:%/Network/Global/IPv4"
             );
             crate::api::CFRelease(format);
-            let format = text("100%% %d %@");
+            let format = text("100%% %@");
             assert_eq!(
                 spelled(SCDynamicStoreKeyCreate(n, format, domain, n, n, n)),
-                "100% %d Foo"
+                "100% Foo"
             );
+            crate::api::CFRelease(format);
+            let format = text("100% d");
+            assert!(SCDynamicStoreKeyCreate(n, format, domain, n, n, n).is_null());
+            assert_eq!(SCError(), status::INVALID_ARGUMENT);
             crate::api::CFRelease(format);
             crate::api::CFRelease(state);
             crate::api::CFRelease(path);
@@ -1243,7 +1303,7 @@ mod tests {
             assert_eq!(SCDynamicStoreSetDispatchQueue(store, std::ptr::null()), 1);
             assert_eq!(
                 SCDynamicStoreSetDispatchQueue(store, std::ptr::dangling_mut::<c_void>()),
-                1
+                0
             );
             assert_eq!(
                 SCDynamicStoreSetDispatchQueue(std::ptr::null(), std::ptr::null()),

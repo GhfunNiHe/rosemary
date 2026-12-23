@@ -161,38 +161,64 @@ pub(crate) mod option {
     /// Equality and hashing by address rather than by `-isEqual:`/`-hash`.
     pub const OBJECT_POINTER_PERSONALITY: usize = 2 << 8;
     pub const OPAQUE_PERSONALITY: usize = 1 << 8;
+    pub const INTEGER_PERSONALITY: usize = 5 << 8;
+    pub const PERSONALITY_MASK: usize = 0xff << 8;
     /// The member is `-copy`ed on the way in.
     pub const COPY_IN: usize = 1 << 16;
 }
 
-/// How one side of a table holds what it is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Memory {
+    Strong,
+    Weak,
+    Copy,
+    Opaque,
+}
+
+/// Pointer identity and ownership are independent for object references.
 #[derive(Clone, Copy)]
 pub(crate) struct Policy {
-    /// Address identity rather than `-isEqual:`.
-    pub(crate) pointer: bool,
-    /// Held through a zeroing weak reference.
-    pub(crate) weak: bool,
-    /// `-copy`ed on the way in.
-    pub(crate) copy: bool,
+    pointer: bool,
+    memory: Memory,
 }
 
 impl Policy {
     pub(crate) const STRONG: Policy = Policy {
         pointer: false,
-        weak: false,
-        copy: false,
+        memory: Memory::Strong,
+    };
+    pub(crate) const WEAK: Policy = Policy {
+        pointer: false,
+        memory: Memory::Weak,
     };
 
+    fn parse(options: usize) -> Option<Policy> {
+        let memory = match options & !option::PERSONALITY_MASK {
+            0 => Memory::Strong,
+            option::COPY_IN => Memory::Copy,
+            option::WEAK | option::ZEROING_WEAK => Memory::Weak,
+            option::OPAQUE => Memory::Opaque,
+            _ => return None,
+        };
+        let pointer = match options & option::PERSONALITY_MASK {
+            0 => memory == Memory::Opaque,
+            option::OPAQUE_PERSONALITY | option::OBJECT_POINTER_PERSONALITY => true,
+            option::INTEGER_PERSONALITY if memory == Memory::Opaque => true,
+            _ => return None,
+        };
+        Some(Policy { pointer, memory })
+    }
+
     pub(crate) fn from_options(options: usize) -> Policy {
-        let memory = options & 0x7;
-        let personality = options & 0x700;
-        Policy {
-            pointer: personality == option::OBJECT_POINTER_PERSONALITY
-                || personality == option::OPAQUE_PERSONALITY
-                || memory == option::OPAQUE,
-            weak: memory == option::WEAK || memory == option::ZEROING_WEAK,
-            copy: options & option::COPY_IN != 0,
-        }
+        Self::parse(options).unwrap_or_else(|| {
+            objc::fail!(
+                "NSInvalidArgumentException: unsupported NSPointerFunctionsOptions {options:#x}"
+            )
+        })
+    }
+
+    pub(crate) fn is_opaque(self) -> bool {
+        self.memory == Memory::Opaque
     }
 }
 
@@ -205,20 +231,18 @@ pub(crate) enum Slot {
 
 impl Slot {
     pub(crate) fn new(policy: Policy, object: Id) -> Slot {
-        if object.is_null() {
-            return Slot::Opaque(object);
+        match policy.memory {
+            Memory::Opaque => Slot::Opaque(object),
+            Memory::Strong => Slot::Strong(objc::arc::retain(object)),
+            Memory::Weak => Slot::Weak(crate::notification::WeakObserver::new(object)),
+            Memory::Copy => {
+                // SAFETY: -copy returns an owned object.
+                let copy = unsafe { send_object(object, "copy") };
+                Slot::Strong(copy.filter(|copy| !copy.is_null()).unwrap_or_else(|| {
+                    objc::fail!("NSInvalidArgumentException: NSPointerFunctionsCopyIn requires a copyable object")
+                }))
+            }
         }
-        if policy.weak {
-            return Slot::Weak(crate::notification::WeakObserver::new(object));
-        }
-        if policy.copy {
-            // SAFETY: `-copy` is `id (id, SEL)`; a class without one keeps the
-            // object itself.
-            return Slot::Strong(unsafe {
-                send_object(object, "copy").unwrap_or_else(|| objc::arc::retain(object))
-            });
-        }
-        Slot::Strong(objc::arc::retain(object))
     }
 
     /// The member's address, null once a weak one has deallocated.
@@ -229,11 +253,12 @@ impl Slot {
         }
     }
 
-    /// The member, retained, or null once a weak one has deallocated.
-    pub(crate) fn load(&self) -> Id {
+    /// A getter must not put a non-object address in an autorelease pool.
+    pub(crate) fn get(&self) -> Id {
         match self {
-            Slot::Strong(object) | Slot::Opaque(object) => objc::arc::retain(*object),
-            Slot::Weak(observer) => observer.load(),
+            Slot::Opaque(address) => *address,
+            Slot::Strong(object) => objc::arc::autorelease(objc::arc::retain(*object)),
+            Slot::Weak(observer) => objc::arc::autorelease(observer.load()),
         }
     }
 }
@@ -298,10 +323,16 @@ struct Objects {
 
 impl Objects {
     fn new(keys: Policy, values: Policy) -> Objects {
+        Objects::with_capacity(keys, values, 0)
+    }
+
+    /// A table whose entry vector is sized for `capacity` entries, a hint as
+    /// Apple treats it.
+    fn with_capacity(keys: Policy, values: Policy, capacity: usize) -> Objects {
         Objects {
             keys,
             values,
-            entries: Vec::new(),
+            entries: Vec::with_capacity(capacity),
         }
     }
 
@@ -348,6 +379,27 @@ unsafe extern "C" fn table_init(receiver: Id, _sel: objc::sel::Sel) -> Id {
     receiver
 }
 
+unsafe extern "C" fn table_init_with_capacity(
+    receiver: Id,
+    _sel: objc::sel::Sel,
+    keys: usize,
+    values: usize,
+    capacity: usize,
+) -> Id {
+    // SAFETY: a newly allocated instance of this class.
+    unsafe {
+        crate::boxed::fill(
+            receiver,
+            Objects::with_capacity(
+                Policy::from_options(keys),
+                Policy::from_options(values),
+                capacity,
+            ),
+        )
+    };
+    receiver
+}
+
 unsafe extern "C" fn table_with_options(
     _class: Id,
     _sel: objc::sel::Sel,
@@ -362,36 +414,15 @@ unsafe extern "C" fn strong_to_strong(_class: Id, _sel: objc::sel::Sel) -> Id {
 }
 
 unsafe extern "C" fn weak_to_strong(_class: Id, _sel: objc::sel::Sel) -> Id {
-    new_objects(
-        Policy {
-            weak: true,
-            ..Policy::STRONG
-        },
-        Policy::STRONG,
-    )
+    new_objects(Policy::WEAK, Policy::STRONG)
 }
 
 unsafe extern "C" fn strong_to_weak(_class: Id, _sel: objc::sel::Sel) -> Id {
-    new_objects(
-        Policy::STRONG,
-        Policy {
-            weak: true,
-            ..Policy::STRONG
-        },
-    )
+    new_objects(Policy::STRONG, Policy::WEAK)
 }
 
 unsafe extern "C" fn weak_to_weak(_class: Id, _sel: objc::sel::Sel) -> Id {
-    new_objects(
-        Policy {
-            weak: true,
-            ..Policy::STRONG
-        },
-        Policy {
-            weak: true,
-            ..Policy::STRONG
-        },
-    )
+    new_objects(Policy::WEAK, Policy::WEAK)
 }
 
 unsafe extern "C" fn object_for_key(receiver: Id, _sel: objc::sel::Sel, key: Id) -> Id {
@@ -400,8 +431,9 @@ unsafe extern "C" fn object_for_key(receiver: Id, _sel: objc::sel::Sel, key: Id)
         return std::ptr::null_mut();
     };
     table.prune();
-    let found = table.position(key).map(|at| table.entries[at].1.load());
-    objc::arc::autorelease(found.unwrap_or(std::ptr::null_mut()))
+    table
+        .position(key)
+        .map_or(std::ptr::null_mut(), |at| table.entries[at].1.get())
 }
 
 unsafe extern "C" fn set_object_for_key(receiver: Id, _sel: objc::sel::Sel, value: Id, key: Id) {
@@ -455,6 +487,11 @@ unsafe extern "C" fn dictionary_representation(receiver: Id, _sel: objc::sel::Se
     let Some(table) = (unsafe { objects_of(receiver) }) else {
         return std::ptr::null_mut();
     };
+    if table.keys.is_opaque() || table.values.is_opaque() {
+        objc::fail!(
+            "NSInvalidArgumentException: -[NSMapTable dictionaryRepresentation] requires object keys and values"
+        );
+    }
     table.prune();
     let pairs: Vec<(
         corefoundation::base::CFTypeRef,
@@ -485,6 +522,7 @@ pub(crate) fn install() {
     let class = objects_class();
     methods!(class, {
         "init" => table_init, c"@16@0:8";
+        "initWithKeyOptions:valueOptions:capacity:" => table_init_with_capacity, c"@40@0:8Q16Q24Q32";
         "objectForKey:" => object_for_key, c"@24@0:8@16";
         "setObject:forKey:" => set_object_for_key, c"v32@0:8@16@24";
         "removeObjectForKey:" => remove_object_for_key, c"v24@0:8@16";
@@ -639,6 +677,56 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_pointer_options_do_not_fall_back_to_strong_objects() {
+        const MALLOC_MEMORY: usize = 3;
+        const MACH_VM_MEMORY: usize = 4;
+        const STRUCT_PERSONALITY: usize = 4 << 8;
+        for options in [
+            MALLOC_MEMORY,
+            MACH_VM_MEMORY,
+            option::OPAQUE | option::COPY_IN,
+            option::WEAK | option::COPY_IN,
+            option::OPAQUE | STRUCT_PERSONALITY,
+            option::INTEGER_PERSONALITY,
+            1 << 17,
+        ] {
+            assert!(Policy::parse(options).is_none(), "{options:#x}");
+        }
+    }
+
+    #[test]
+    fn opaque_keys_and_values_never_enter_arc() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let mut token = 42usize;
+        let key = (&raw mut token).cast();
+        let first = 0x10 as Id;
+        let second = 0x20 as Id;
+        // SAFETY: all non-object addresses have opaque memory policies.
+        unsafe {
+            let table = table_init_with_capacity(
+                objc::object::create_instance(objects_class(), 0),
+                objc::sel::get("initWithKeyOptions:valueOptions:capacity:"),
+                option::OPAQUE | option::OPAQUE_PERSONALITY,
+                option::OPAQUE | option::INTEGER_PERSONALITY,
+                1,
+            );
+            let put = objc::sel::get("setObject:forKey:");
+            let get = objc::sel::get("objectForKey:");
+            set_object_for_key(table, put, first, key);
+            assert_eq!(object_for_key(table, get, key), first);
+            assert!(object_for_key(table, get, first).is_null());
+            set_object_for_key(table, put, second, key);
+            assert_eq!(object_for_key(table, get, key), second);
+            remove_object_for_key(table, objc::sel::get("removeObjectForKey:"), key);
+            assert!(object_for_key(table, get, key).is_null());
+            set_object_for_key(table, put, first, key);
+            objc::arc::release(table);
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
     fn an_object_table_stores_replaces_and_removes() {
         crate::bootstrap();
         // SAFETY: the class is registered by `install`, and each prototype is the
@@ -765,6 +853,33 @@ mod tests {
             assert_eq!(count(table, objc::sel::get("count")), 1);
             objc::arc::release(key);
             assert_eq!(count(table, objc::sel::get("count")), 0);
+        }
+    }
+
+    #[test]
+    fn alloc_init_with_key_options_sets_the_key_policy() {
+        crate::bootstrap();
+        // SAFETY: a newly allocated instance of this class and its own methods.
+        unsafe {
+            let instance = objc::object::create_instance(objects_class(), 0);
+            let table = table_init_with_capacity(
+                instance,
+                objc::sel::get("initWithKeyOptions:valueOptions:capacity:"),
+                option::WEAK,
+                0,
+                4,
+            );
+            let key = text("weak-key");
+            set_object_for_key(
+                table,
+                objc::sel::get("setObject:forKey:"),
+                text("value"),
+                key,
+            );
+            assert_eq!(count(table, objc::sel::get("count")), 1);
+            objc::arc::release(key);
+            assert_eq!(count(table, objc::sel::get("count")), 0);
+            objc::arc::release(instance);
         }
     }
 }

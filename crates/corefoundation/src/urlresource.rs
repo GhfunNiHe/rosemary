@@ -242,21 +242,15 @@ const PACKAGE_EXTENSIONS: &[&str] = &[
 
 /// The type identifier of the item at `path`, as Finder's own types name it.
 ///
-/// Launch Services would also know the types installed applications declare
-/// for their documents; with no such database here, a package or file whose
-/// extension only an application declares is a plain package, or has the
-/// dynamic identifier [`crate::uti`] makes for its extension.
+/// File extensions use the same system and main-bundle declarations as CoreServices.
 fn type_identifier(guest: &str, path: &std::path::Path, metadata: &std::fs::Metadata) -> String {
     use std::os::unix::fs::PermissionsExt;
-    let extension = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
+    let extension = path.extension().and_then(|e| e.to_str());
     if metadata.is_symlink() {
         return "public.symlink".to_string();
     }
     if metadata.is_dir() {
-        let identifier = match extension.as_deref() {
+        let identifier = match extension.map(str::to_ascii_lowercase).as_deref() {
             _ if is_volume_root(guest) => "public.volume",
             Some("app") => "com.apple.application-bundle",
             Some("framework") => "com.apple.framework",
@@ -270,7 +264,7 @@ fn type_identifier(guest: &str, path: &std::path::Path, metadata: &std::fs::Meta
         return "public.item".to_string();
     }
     match extension {
-        Some(ext) => crate::uti::identifier_for(crate::uti::FILENAME_EXTENSION, &ext)
+        Some(ext) => crate::uti::identifier_for(crate::uti::FILENAME_EXTENSION, ext)
             .expect("a filename extension is a tag class with a column"),
         None if metadata.permissions().mode() & 0o111 != 0 => "public.unix-executable".to_string(),
         None => "public.data".to_string(),

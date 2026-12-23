@@ -1147,6 +1147,16 @@ pub fn new_data(bytes: Vec<u8>) -> CFTypeRef {
     make(data_class(), bytes)
 }
 
+/// The bytes of a data object, shared between readers.
+///
+/// # Safety
+///
+/// `object` must be null or a live object, unmodified for `'a`.
+pub unsafe fn data_ref<'a>(object: CFTypeRef) -> Option<&'a [u8]> {
+    // SAFETY: data_class stores a Vec<u8>, shared for the caller's borrow.
+    unsafe { crate::boxed::contents_ref::<Vec<u8>>(object, data_class()) }.map(Vec::as_slice)
+}
+
 /// # Safety
 ///
 /// As [`contents`].
@@ -1162,6 +1172,19 @@ pub fn at(index: CFIndex, len: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_readers_share_the_same_bytes() {
+        let data = new_data(vec![1, 2, 3]);
+        // SAFETY: the object stays live and immutable across both borrows.
+        unsafe {
+            let first = data_ref(data).unwrap();
+            let second = data_ref(data).unwrap();
+            assert!(std::ptr::eq(first, second));
+            assert_eq!(first, &[1, 2, 3]);
+            crate::api::CFRelease(data);
+        }
+    }
 
     /// Plain integers posing as pointers, which `Policy::NONE` never reads.
     fn token(n: usize) -> CFTypeRef {

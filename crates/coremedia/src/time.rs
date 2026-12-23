@@ -263,20 +263,30 @@ pub extern "C" fn CMTimeMakeWithSeconds(seconds: f64, preferred_timescale: i32) 
             NEGATIVE_INFINITY
         });
     }
-    let value = (seconds * f64::from(preferred_timescale)).round();
-    if !value.is_finite() || value < i64::MIN as f64 || value > i64::MAX as f64 {
-        return special(if seconds < 0.0 {
-            NEGATIVE_INFINITY
-        } else {
-            POSITIVE_INFINITY
-        });
+    let mut timescale = preferred_timescale;
+    while timescale > 0 {
+        let product = seconds * f64::from(timescale);
+        let value = product.round();
+        // `i64::MAX as f64` rounds up to 2^63, which is not an i64 value.
+        if value.is_finite() && value >= i64::MIN as f64 && value < i64::MAX as f64 {
+            let result = value as i64;
+            // Compare the value read back from the tick against the input, not the
+            // product: `0.29 * 100.0` lands just below 29 but is still exact.
+            let rounded = (result as f64) / f64::from(timescale) != seconds;
+            return CMTime {
+                value: result,
+                timescale,
+                flags: VALID | if rounded { HAS_BEEN_ROUNDED } else { 0 },
+                epoch: 0,
+            };
+        }
+        timescale /= 2;
     }
-    CMTime {
-        value: value as i64,
-        timescale: preferred_timescale,
-        flags: VALID,
-        epoch: 0,
-    }
+    special(if seconds < 0.0 {
+        NEGATIVE_INFINITY
+    } else {
+        POSITIVE_INFINITY
+    })
 }
 
 /// `CMTimeRange CMTimeRangeMake(CMTime start, CMTime duration)`.
@@ -677,15 +687,27 @@ mod tests {
     #[test]
     fn a_time_from_seconds_rounds_and_keeps_special_signs() {
         assert_eq!(CMTimeMakeWithSeconds(1.5, 600), CMTimeMake(900, 600));
+        // 0.29 at scale 100 is exactly 29 ticks; the float product is not.
+        assert_eq!(
+            CMTimeMakeWithSeconds(0.29, 100),
+            CMTimeMake(29, 100),
+            "an exact tick must not be flagged as rounded"
+        );
         assert_eq!(
             CMTimeMakeWithSeconds(0.5, 3),
-            CMTimeMake(2, 3),
-            "ties away from zero"
+            CMTime {
+                flags: VALID | HAS_BEEN_ROUNDED,
+                ..CMTimeMake(2, 3)
+            },
+            "ties away from zero and records the rounding"
         );
         assert_eq!(
             CMTimeMakeWithSeconds(-0.5, 3),
-            CMTimeMake(-2, 3),
-            "ties away from zero"
+            CMTime {
+                flags: VALID | HAS_BEEN_ROUNDED,
+                ..CMTimeMake(-2, 3)
+            },
+            "ties away from zero and records the rounding"
         );
         assert_eq!(CMTimeMakeWithSeconds(1.0, 0), CMTime::INVALID);
         assert_eq!(CMTimeMakeWithSeconds(f64::NAN, 10), CMTime::INVALID);
@@ -701,6 +723,43 @@ mod tests {
             CMTimeMakeWithSeconds(1e30, 1),
             special(POSITIVE_INFINITY),
             "a numerator too large for i64 is an infinite duration"
+        );
+    }
+
+    #[test]
+    fn seconds_overflow_halves_timescale_and_saturates_at_the_i64_boundary() {
+        let positive_boundary = i64::MAX as f64;
+        assert_eq!(
+            CMTimeMakeWithSeconds(positive_boundary, 1),
+            special(POSITIVE_INFINITY),
+            "2^63 is not a representable i64 numerator"
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(i64::MIN as f64, 1),
+            CMTimeMake(i64::MIN, 1),
+            "-2^63 is an exact i64 numerator"
+        );
+        let seconds = positive_boundary / 4.0;
+        assert_eq!(
+            CMTimeMakeWithSeconds(seconds, 8),
+            CMTimeMake(1_i64 << 62, 2),
+            "halve 8 -> 4 -> 2 until the numerator fits"
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(-seconds, 8),
+            CMTimeMake(i64::MIN, 4),
+            "halve 8 -> 4 where -2^63 fits exactly as i64::MIN"
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(seconds, 1),
+            CMTimeMake(1_i64 << 61, 1)
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(0.25, 3),
+            CMTime {
+                flags: VALID | HAS_BEEN_ROUNDED,
+                ..CMTimeMake(1, 3)
+            }
         );
     }
 

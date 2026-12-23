@@ -5386,7 +5386,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFWriteStreamGetStatus", I64, P),
     sig!("CFWriteStreamCanAcceptBytes", U8, P),
     sig!("CFWriteStreamCopyError", P, P),
-    sig!("SCDynamicStoreKeyCreate", P, P, P, P, P, P, P),
+    vsig!("SCDynamicStoreKeyCreate", P, P, P),
     // Round 10: libSystem.B.dylib + CommonCrypto
     sig!("iswascii", I32, I32),
     sig!("os_signpost_enabled", BOOL, P),

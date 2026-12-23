@@ -17,6 +17,54 @@ pub struct Color {
     /// A heap copy of the block passed to `+colorWithName:dynamicProvider:`,
     /// or nil for a plain component colour.
     provider: Id,
+    // A dynamic colour must apply its effects after resolving the provider.
+    effect: ColorEffect,
+}
+
+const EFFECT_NONE: isize = 0;
+const EFFECT_PRESSED: isize = 1;
+const EFFECT_DEEP_PRESSED: isize = 2;
+const EFFECT_DISABLED: isize = 3;
+const EFFECT_ROLLOVER: isize = 4;
+
+#[derive(Clone, Copy)]
+struct ColorEffect {
+    scale: f64,
+    offset: f64,
+    opacity: f64,
+}
+
+impl ColorEffect {
+    const IDENTITY: Self = Self {
+        scale: 1.0,
+        offset: 0.0,
+        opacity: 1.0,
+    };
+
+    fn then(self, effect: isize) -> Option<Self> {
+        // FIXME (ACCURACY): fixed sRGB blends, not AppKit's per-appearance curves.
+        const PRESS_SHADE: f64 = 0.15;
+        const DEEP_PRESS_SHADE: f64 = 0.30;
+        const DISABLED_OPACITY: f64 = 0.5;
+        const ROLLOVER_HIGHLIGHT: f64 = 0.10;
+        let (scale, offset, opacity) = match effect {
+            EFFECT_PRESSED => (1.0 - PRESS_SHADE, 0.0, 1.0),
+            EFFECT_DEEP_PRESSED => (1.0 - DEEP_PRESS_SHADE, 0.0, 1.0),
+            EFFECT_DISABLED => (1.0, 0.0, DISABLED_OPACITY),
+            EFFECT_ROLLOVER => (1.0 - ROLLOVER_HIGHLIGHT, ROLLOVER_HIGHLIGHT, 1.0),
+            _ => return None,
+        };
+        Some(Self {
+            scale: self.scale * scale,
+            offset: self.offset * scale + offset,
+            opacity: self.opacity * opacity,
+        })
+    }
+
+    fn apply(self, (r, g, b, a): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        let adjust = |c| c * self.scale + self.offset;
+        (adjust(r), adjust(g), adjust(b), a * self.opacity)
+    }
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Color>();
@@ -59,7 +107,9 @@ unsafe fn resolved_components(
             let f: unsafe extern "C" fn(Id, Id) -> Id = unsafe { std::mem::transmute(invoke) };
             let resolved = unsafe { f(c.provider, appearance) };
             if !resolved.is_null() && resolved != color {
-                return unsafe { resolved_components(resolved, Some(appearance), depth + 1) };
+                return c
+                    .effect
+                    .apply(unsafe { resolved_components(resolved, Some(appearance), depth + 1) });
             }
         }
     }
@@ -109,6 +159,7 @@ fn allocate(red: f64, green: f64, blue: f64, alpha: f64) -> Id {
         (*color).blue = blue;
         (*color).alpha = alpha;
         (*color).provider = std::ptr::null_mut();
+        (*color).effect = ColorEffect::IDENTITY;
     }
     color as Id
 }
@@ -412,11 +463,29 @@ unsafe extern "C" fn resolved_color_with_appearance(receiver: Id, _sel: Sel, app
 }
 
 /// `-[NSColor colorWithSystemEffect:]`
-///
-/// The receiver: control states here draw the plain colour rather than shading
-/// it, so the effect is accepted without changing the components.
-unsafe extern "C" fn color_with_system_effect(receiver: Id, _sel: Sel, _effect: isize) -> Id {
-    receiver
+unsafe extern "C" fn color_with_system_effect(receiver: Id, _sel: Sel, effect: isize) -> Id {
+    if effect == EFFECT_NONE {
+        return receiver;
+    }
+    if !unsafe { is_color(receiver) } {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the receiver has this crate's NSColor layout.
+    let base = unsafe { &*receiver.cast::<Color>() };
+    let Some(effect) = base.effect.then(effect) else {
+        return std::ptr::null_mut();
+    };
+    if base.provider.is_null() {
+        let (r, g, b, a) = effect.apply((base.red, base.green, base.blue, base.alpha));
+        return make(r, g, b, a);
+    }
+    let result = allocate(base.red, base.green, base.blue, base.alpha);
+    // SAFETY: the new colour owns an independent reference to the block.
+    unsafe {
+        (*result.cast::<Color>()).provider = objc::block::copy(base.provider);
+        (*result.cast::<Color>()).effect = effect;
+    }
+    objc::arc::autorelease(result)
 }
 
 /// `+currentControlTint`: `NSBlueControlTint`, the default appearance's, which
@@ -1059,15 +1128,42 @@ mod tests {
         // SAFETY: a colour this crate just made.
         assert_eq!(unsafe { components(resolved) }, (1.0, 1.0, 1.0, 1.0));
 
-        // Control-state effects leave the colour itself usable.
         let effect: unsafe extern "C" fn(Id, Sel, isize) -> Id =
             unsafe { std::mem::transmute(objc::msg::entry()) };
-        assert_eq!(
-            unsafe { effect(color, objc::sel::get("colorWithSystemEffect:"), 3) },
-            color
-        );
-
+        let disabled = unsafe {
+            effect(
+                color,
+                objc::sel::get("colorWithSystemEffect:"),
+                EFFECT_DISABLED,
+            )
+        };
+        assert_eq!(unsafe { components(disabled) }, (0.0, 0.0, 0.0, 0.5));
         crate::appearance::use_aqua_on_this_thread();
+        assert_eq!(unsafe { components(disabled) }, (1.0, 1.0, 1.0, 0.5));
+        assert_eq!(unsafe { components(color) }, (1.0, 1.0, 1.0, 1.0));
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn system_effects_adjust_components_without_mutating_the_original() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let original = make(0.25, 0.5, 0.75, 0.8);
+        let sel = objc::sel::get("colorWithSystemEffect:");
+        // SAFETY: all colours remain live in this pool.
+        let adjusted =
+            |effect| unsafe { components(color_with_system_effect(original, sel, effect)) };
+        assert_eq!(
+            unsafe { color_with_system_effect(original, sel, EFFECT_NONE) },
+            original
+        );
+        let pressed = adjusted(EFFECT_PRESSED);
+        let deep = adjusted(EFFECT_DEEP_PRESSED);
+        let rollover = adjusted(EFFECT_ROLLOVER);
+        assert!(deep.1 < pressed.1 && pressed.1 < 0.5 && rollover.1 > 0.5);
+        assert_eq!((pressed.3, deep.3, rollover.3), (0.8, 0.8, 0.8));
+        assert_eq!(adjusted(EFFECT_DISABLED), (0.25, 0.5, 0.75, 0.4));
+        assert_eq!(unsafe { components(original) }, (0.25, 0.5, 0.75, 0.8));
         objc::arc::pool_pop(pool);
     }
 

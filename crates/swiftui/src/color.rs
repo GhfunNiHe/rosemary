@@ -14,8 +14,19 @@ const PURE_SWIFT_DEALLOC: u64 = 1;
 const INITIAL_UNOWNED: u64 = 1 << 1;
 const INITIAL_REFCOUNTS: u64 = PURE_SWIFT_DEALLOC | INITIAL_UNOWNED;
 
+/// `Color.RGBColorSpace` tags (4-byte Swift resilient enum globals).
+pub const SRGB: u32 = 0;
+pub const SRGB_LINEAR: u32 = 1;
+pub const DISPLAY_P3: u32 = 2;
+
 /// `Color.RGBColorSpace.sRGB` tag value (4-byte Swift resilient enum global).
-pub static RGB_COLOR_SPACE_SRGB: u32 = 0;
+pub static RGB_COLOR_SPACE_SRGB: u32 = SRGB;
+
+/// `Color.RGBColorSpace.sRGBLinear` tag value (4-byte Swift resilient enum global).
+pub static RGB_COLOR_SPACE_SRGB_LINEAR: u32 = SRGB_LINEAR;
+
+/// `Color.RGBColorSpace.displayP3` tag value (4-byte Swift resilient enum global).
+pub static RGB_COLOR_SPACE_DISPLAY_P3: u32 = DISPLAY_P3;
 
 /// `ColorScheme.light` and `ColorScheme.dark` tag values.
 pub static COLOR_SCHEME_LIGHT: u32 = 0;
@@ -165,14 +176,88 @@ unsafe fn is_our_box(color: *const ColorBox) -> bool {
     unsafe { (*color).metadata == box_metadata_ptr() }
 }
 
-unsafe fn components_of(color: *const ColorBox) -> Option<(f64, f64, f64, f64)> {
+unsafe fn components_of(color: *const ColorBox) -> Option<(f64, f64, f64, f64, u32)> {
     if !unsafe { is_our_box(color) } {
         return None;
     }
     // SAFETY: `is_our_box` verified the pointer names a `ColorBox` this crate
     // allocated and pinned.
     let boxed = unsafe { &*color };
-    Some((boxed.red, boxed.green, boxed.blue, boxed.opacity))
+    Some((
+        boxed.red,
+        boxed.green,
+        boxed.blue,
+        boxed.opacity,
+        boxed.color_space,
+    ))
+}
+
+const SRGB_LINEAR_THRESHOLD: f64 = 0.04045;
+const SRGB_ENCODE_THRESHOLD: f64 = 0.0031308;
+const SRGB_TRANSFER_SCALE: f64 = 12.92;
+const SRGB_TRANSFER_OFFSET: f64 = 0.055;
+const SRGB_TRANSFER_GAIN: f64 = 1.055;
+const SRGB_TRANSFER_GAMMA: f64 = 2.4;
+
+/// Display P3 to linear sRGB, both referenced to D65.
+const P3_TO_LINEAR_SRGB: [[f64; 3]; 3] = [
+    [1.224_940_202_847, -0.224_940_202_847, 0.0],
+    [-0.042_056_955_042, 1.042_056_955_042, 0.0],
+    [-0.019_637_554_587, -0.078_636_045_650, 1.098_273_600_238],
+];
+
+fn srgb_to_linear(channel: f64) -> f64 {
+    let magnitude = channel.abs();
+    let linear = if magnitude <= SRGB_LINEAR_THRESHOLD {
+        magnitude / SRGB_TRANSFER_SCALE
+    } else {
+        ((magnitude + SRGB_TRANSFER_OFFSET) / SRGB_TRANSFER_GAIN).powf(SRGB_TRANSFER_GAMMA)
+    };
+    linear.copysign(channel)
+}
+
+fn linear_to_srgb(channel: f64) -> f64 {
+    let magnitude = channel.abs();
+    let encoded = if magnitude <= SRGB_ENCODE_THRESHOLD {
+        magnitude * SRGB_TRANSFER_SCALE
+    } else {
+        SRGB_TRANSFER_GAIN * magnitude.powf(1.0 / SRGB_TRANSFER_GAMMA) - SRGB_TRANSFER_OFFSET
+    };
+    encoded.copysign(channel)
+}
+
+fn multiply_matrix(matrix: &[[f64; 3]; 3], rgb: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|row| (0..3).map(|col| matrix[row][col] * rgb[col]).sum::<f64>())
+}
+
+fn known_space(space: u32) -> bool {
+    matches!(space, SRGB | SRGB_LINEAR | DISPLAY_P3)
+}
+
+/// `Color.Resolved` stores extended linear sRGB components.
+///
+/// An unknown tag is refused rather than approximated as sRGB.
+fn to_linear_srgb(rgb: [f64; 3], space: u32) -> Option<[f64; 3]> {
+    match space {
+        SRGB => Some(rgb.map(srgb_to_linear)),
+        SRGB_LINEAR => Some(rgb),
+        DISPLAY_P3 => Some(multiply_matrix(&P3_TO_LINEAR_SRGB, rgb.map(srgb_to_linear))),
+        _ => None,
+    }
+}
+
+/// `NSColor` device RGB uses the sRGB transfer function and primaries.
+///
+/// An unknown tag is refused rather than passed through as sRGB.
+fn to_srgb(rgb: [f64; 3], space: u32) -> Option<[f64; 3]> {
+    match space {
+        SRGB => Some(rgb),
+        SRGB_LINEAR => Some(rgb.map(linear_to_srgb)),
+        DISPLAY_P3 => {
+            Some(multiply_matrix(&P3_TO_LINEAR_SRGB, rgb.map(srgb_to_linear)).map(linear_to_srgb))
+        }
+        _ => None,
+    }
 }
 
 /// Components of an `NSColor` (resolving dynamic providers through AppKit).
@@ -276,8 +361,13 @@ pub extern "C" fn color_clear() -> *mut ColorBox {
 
 /// `SwiftUI.Color.opacity(_:)`.
 pub unsafe extern "C" fn color_opacity(color: *mut ColorBox, opacity: f64) -> *mut ColorBox {
-    let (red, green, blue, alpha) = unsafe { components_of(color) }.unwrap_or((0.0, 0.0, 0.0, 1.0));
-    alloc_color_box(red, green, blue, alpha * opacity, 0)
+    let Some((red, green, blue, alpha, space)) = (unsafe { components_of(color) }) else {
+        return std::ptr::null_mut();
+    };
+    if !known_space(space) {
+        return std::ptr::null_mut();
+    }
+    alloc_color_box(red, green, blue, alpha * opacity, space)
 }
 
 /// `SwiftUI.Color.init(_ colorSpace: RGBColorSpace, red: Double, green: Double, blue: Double, opacity: Double)`.
@@ -292,11 +382,15 @@ pub unsafe extern "C" fn color_init_rgb(
     opacity: f64,
 ) -> *mut ColorBox {
     let space = if color_space.is_null() {
-        0
+        SRGB
     } else {
         // SAFETY: the caller passes a buffer holding a 4-byte `RGBColorSpace`.
         unsafe { *color_space }
     };
+    // An unknown tag has no defined conversion; refuse rather than assume sRGB.
+    if !known_space(space) {
+        return std::ptr::null_mut();
+    }
     alloc_color_box(red, green, blue, opacity, space)
 }
 
@@ -307,12 +401,11 @@ pub extern "C" fn rgb_color_space_metadata(_request: *mut c_void) -> MetadataRes
 
 /// `SwiftUI.Color.==`.
 pub unsafe extern "C" fn color_eq(a: *mut ColorBox, b: *mut ColorBox) -> bool {
-    if a == b {
-        return true;
-    }
     match (unsafe { components_of(a) }, unsafe { components_of(b) }) {
-        (Some((ar, ag, ab, aa)), Some((br, bg, bb, ba))) => {
-            ar == br && ag == bg && ab == bb && aa == ba
+        (Some((ar, ag, ab, aa, aspace)), Some((br, bg, bb, ba, bspace)))
+            if known_space(aspace) && known_space(bspace) =>
+        {
+            a == b || (aspace == bspace && ar == br && ag == bg && ab == bb && aa == ba)
         }
         _ => false,
     }
@@ -333,13 +426,24 @@ pub unsafe extern "C" fn color_resolve(
     _environment: *const c_void,
     color: *mut ColorBox,
 ) -> ColorResolved {
-    let (red, green, blue, opacity) =
-        unsafe { components_of(color) }.unwrap_or((0.0, 0.0, 0.0, 1.0));
-    ColorResolved {
-        red: red as f32,
-        green: green as f32,
-        blue: blue as f32,
-        opacity: opacity as f32,
+    let invalid = ColorResolved {
+        red: f32::NAN,
+        green: f32::NAN,
+        blue: f32::NAN,
+        opacity: f32::NAN,
+    };
+    let Some((red, green, blue, opacity, space)) = (unsafe { components_of(color) }) else {
+        return invalid;
+    };
+    match to_linear_srgb([red, green, blue], space) {
+        Some([red, green, blue]) => ColorResolved {
+            red: red as f32,
+            green: green as f32,
+            blue: blue as f32,
+            opacity: opacity as f32,
+        },
+        // Unreachable for a box this crate made; NaN rather than a wrong colour.
+        None => invalid,
     }
 }
 
@@ -350,7 +454,7 @@ pub extern "C" fn color_init_resolved(resolved: ColorResolved) -> *mut ColorBox 
         resolved.green as f64,
         resolved.blue as f64,
         resolved.opacity as f64,
-        0,
+        SRGB_LINEAR,
     )
 }
 
@@ -362,8 +466,12 @@ pub extern "C" fn color_init_resolved(resolved: ColorResolved) -> *mut ColorBox 
 /// imports it fails to resolve instead of silently producing a broken color.
 /// `NSColor.init(_ color: SwiftUI.Color)` from SwiftUI's AppKit extension.
 pub unsafe extern "C" fn ns_color_init_with_color(color: *mut ColorBox) -> *mut c_void {
-    let (red, green, blue, opacity) =
-        unsafe { components_of(color) }.unwrap_or((0.0, 0.0, 0.0, 1.0));
+    let Some((red, green, blue, opacity, space)) = (unsafe { components_of(color) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some([red, green, blue]) = to_srgb([red, green, blue], space) else {
+        return std::ptr::null_mut();
+    };
     ns_color_from_components(red, green, blue, opacity)
 }
 
@@ -523,4 +631,126 @@ pub unsafe extern "C" fn env_is_presented() {
         "jmp {imp}",
         imp = sym env_is_presented_impl,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_space(space: u32, rgb: [f64; 3]) -> *mut ColorBox {
+        let tag = space;
+        unsafe { color_init_rgb(&tag, rgb[0], rgb[1], rgb[2], 0.75) }
+    }
+
+    #[test]
+    fn opacity_preserves_the_rgb_color_space() {
+        for space in [SRGB, SRGB_LINEAR, DISPLAY_P3] {
+            let color = with_space(space, [0.2, 0.4, 0.6]);
+            let faded = unsafe { color_opacity(color, 0.5) };
+            assert_eq!(unsafe { (*faded).color_space }, space);
+            assert_eq!(
+                unsafe { components_of(faded) },
+                Some((0.2, 0.4, 0.6, 0.375, space))
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_color_space_tag_is_rejected() {
+        let unknown = DISPLAY_P3 + 1;
+        let rejected = unsafe { color_init_rgb(&unknown, 0.1, 0.2, 0.3, 1.0) };
+        assert!(
+            rejected.is_null(),
+            "an unknown tag must not fall back to sRGB"
+        );
+        assert_eq!(to_linear_srgb([0.1, 0.2, 0.3], unknown), None);
+        assert_eq!(to_srgb([0.1, 0.2, 0.3], unknown), None);
+
+        // Downstream consumers must propagate refusal instead of fabricating sRGB black.
+        assert!(unsafe { color_opacity(rejected, 0.5) }.is_null());
+        assert!(unsafe { ns_color_init_with_color(rejected) }.is_null());
+        let resolved = unsafe { color_resolve(std::ptr::null(), rejected) };
+        assert!(resolved.red.is_nan());
+        assert!(resolved.green.is_nan());
+        assert!(resolved.blue.is_nan());
+        assert!(resolved.opacity.is_nan());
+        assert!(!unsafe { color_eq(rejected, rejected) });
+        assert!(!unsafe { color_eq(rejected, color_black()) });
+    }
+
+    #[test]
+    fn equality_distinguishes_rgb_color_spaces() {
+        let srgb = with_space(SRGB, [0.5, 0.5, 0.5]);
+        let linear = with_space(SRGB_LINEAR, [0.5, 0.5, 0.5]);
+        let p3 = with_space(DISPLAY_P3, [0.5, 0.5, 0.5]);
+        let same = with_space(SRGB, [0.5, 0.5, 0.5]);
+        assert!(unsafe { color_eq(srgb, same) });
+        assert!(!unsafe { color_eq(srgb, linear) });
+        assert!(!unsafe { color_eq(srgb, p3) });
+        assert!(!unsafe { color_eq(linear, p3) });
+    }
+
+    #[test]
+    fn resolve_converts_each_space_to_linear_srgb() {
+        let gray = 0.5_f64;
+        let expected_linear = srgb_to_linear(gray);
+        assert!((expected_linear - 0.214_041_139_6).abs() < 1e-7);
+
+        let resolved = unsafe { color_resolve(std::ptr::null(), with_space(SRGB, [gray; 3])) };
+        assert!((f64::from(resolved.red) - expected_linear).abs() < 1e-6);
+        assert!((f64::from(resolved.green) - expected_linear).abs() < 1e-6);
+        assert!((f64::from(resolved.blue) - expected_linear).abs() < 1e-6);
+        assert_eq!(resolved.opacity, 0.75);
+
+        let resolved =
+            unsafe { color_resolve(std::ptr::null(), with_space(SRGB_LINEAR, [gray; 3])) };
+        assert!((f64::from(resolved.red) - gray).abs() < 1e-6);
+
+        // Display P3 primaries are wider than sRGB, including negative lobes.
+        let resolved =
+            unsafe { color_resolve(std::ptr::null(), with_space(DISPLAY_P3, [1.0, 0.0, 0.0])) };
+        assert!((f64::from(resolved.red) - 1.224_940_202_847).abs() < 1e-6);
+        assert!((f64::from(resolved.green) + 0.042_056_955_042).abs() < 1e-6);
+        assert!((f64::from(resolved.blue) + 0.019_637_554_587).abs() < 1e-6);
+
+        let resolved =
+            unsafe { color_resolve(std::ptr::null(), with_space(DISPLAY_P3, [gray; 3])) };
+        assert!((f64::from(resolved.red) - expected_linear).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ns_color_converts_linear_and_p3_to_srgb() {
+        appkit::bootstrap();
+        let linear = with_space(SRGB_LINEAR, [0.5, 0.25, 0.0]);
+        let ns = unsafe { ns_color_init_with_color(linear) };
+        assert!(!ns.is_null());
+        let got = unsafe { appkit::color::components(ns) };
+        assert!((got.0 - 0.735_356_987_3).abs() < 1e-6);
+        assert!((got.1 - 0.537_098_712_1).abs() < 1e-6);
+        assert_eq!(got.2, 0.0);
+        assert_eq!(got.3, 0.75);
+        objc::arc::release(ns);
+
+        let gray = 0.5_f64;
+        let p3 = with_space(DISPLAY_P3, [gray; 3]);
+        let ns = unsafe { ns_color_init_with_color(p3) };
+        let got = unsafe { appkit::color::components(ns) };
+        assert!((got.0 - gray).abs() < 1e-6);
+        assert!((got.1 - gray).abs() < 1e-6);
+        assert!((got.2 - gray).abs() < 1e-6);
+        objc::arc::release(ns);
+    }
+
+    #[test]
+    fn resolved_init_uses_linear_srgb_space() {
+        let resolved = ColorResolved {
+            red: 0.25,
+            green: 0.5,
+            blue: 0.75,
+            opacity: 1.0,
+        };
+        let boxed = color_init_resolved(resolved);
+        assert_eq!(unsafe { (*boxed).color_space }, SRGB_LINEAR);
+        assert_eq!(unsafe { color_resolve(std::ptr::null(), boxed) }, resolved);
+    }
 }

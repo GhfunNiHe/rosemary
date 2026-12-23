@@ -24,6 +24,8 @@ const TYPE_NULL: u32 = four(b"null");
 const TYPE_LIST: u32 = four(b"list");
 const TYPE_RECORD: u32 = four(b"reco");
 const TYPE_APPLE_EVENT: u32 = four(b"aevt");
+/// An object specifier, which is a keyword-addressed record too.
+const TYPE_OBJECT_SPECIFIER: u32 = four(b"obj ");
 const TYPE_UNICODE_TEXT: u32 = four(b"utxt");
 const TYPE_UTF8_TEXT: u32 = four(b"utf8");
 const TYPE_CHAR: u32 = four(b"TEXT");
@@ -83,8 +85,16 @@ impl Desc {
     }
 
     /// Whether items are addressed by keyword rather than by position.
+    ///
+    /// Judged by the storage the descriptor keeps and the record-like kinds,
+    /// not by a closed list of codes: an object specifier (`'obj '`) is a
+    /// keyword-addressed record just as a record or an Apple event is.
     fn keyed(&self) -> bool {
-        matches!(self.kind, TYPE_RECORD | TYPE_APPLE_EVENT)
+        matches!(
+            self.kind,
+            TYPE_RECORD | TYPE_APPLE_EVENT | TYPE_OBJECT_SPECIFIER
+        ) || !self.record.is_empty()
+            || !self.attributes.is_empty()
     }
 }
 
@@ -1040,8 +1050,11 @@ pub unsafe extern "C" fn AECheckIsRecord(desc: *const AeDesc) -> u8 {
         return 0;
     }
     // SAFETY: `desc` checked non-null above.
-    let kind = unsafe { (*desc).descriptor_type };
-    u8::from(matches!(kind, TYPE_RECORD | TYPE_APPLE_EVENT))
+    let value = unsafe { &*desc };
+    // Judge by the record structure the descriptor actually holds, so an object
+    // specifier ('obj ') answers as the record it is, not by its type code.
+    // SAFETY: `data_handle` is null or an object this runtime allocated.
+    u8::from(unsafe { desc_of(value.data_handle) }.is_some_and(|d| d.keyed()))
 }
 
 /// `OSErr AEDuplicateDesc(const AEDesc *theAEDesc, AEDesc *result)`
@@ -1753,7 +1766,7 @@ pub unsafe extern "C" fn CreateObjSpecifier(
         return PARAM_ERR;
     }
     let mut rec = Desc {
-        kind: four(b"obj "),
+        kind: TYPE_OBJECT_SPECIFIER,
         ..Desc::default()
     };
     rec.record.push((
@@ -1780,7 +1793,7 @@ pub unsafe extern "C" fn CreateObjSpecifier(
     // SAFETY: `obj_specifier` checked non-null above.
     unsafe {
         obj_specifier.write(AeDesc {
-            descriptor_type: four(b"obj "),
+            descriptor_type: TYPE_OBJECT_SPECIFIER,
             data_handle: wrap(rec),
         });
     }
@@ -2572,6 +2585,79 @@ mod tests {
             assert_eq!(AEDisposeDesc(&mut spec), 0);
             assert_eq!(AEDisposeDesc(&mut list), 0);
             assert_eq!(AEDisposeDesc(&mut ev), 0);
+        }
+    }
+
+    #[test]
+    fn object_specifier_is_a_record_with_four_keys() {
+        crate::bootstrap();
+        // SAFETY: stack descriptors and the C entry points that build them.
+        unsafe {
+            let mut container = AeDesc {
+                descriptor_type: TYPE_NULL,
+                data_handle: std::ptr::null_mut(),
+            };
+            AEInitializeDesc(&mut container);
+            let mut key_data = AeDesc {
+                descriptor_type: TYPE_NULL,
+                data_handle: std::ptr::null_mut(),
+            };
+            let idx_one: i32 = 1;
+            assert_eq!(
+                AECreateDesc(
+                    TYPE_SINT32,
+                    (&idx_one as *const i32).cast(),
+                    4,
+                    &mut key_data,
+                ),
+                0
+            );
+
+            let mut spec = AeDesc {
+                descriptor_type: TYPE_NULL,
+                data_handle: std::ptr::null_mut(),
+            };
+            assert_eq!(
+                CreateObjSpecifier(
+                    four(b"docu"),
+                    &mut container,
+                    four(b"indx"),
+                    &mut key_data,
+                    0,
+                    &mut spec,
+                ),
+                0
+            );
+
+            // An object specifier is a keyword-addressed record.
+            assert_eq!(AECheckIsRecord(&spec), 1);
+            let mut count = 0_isize;
+            assert_eq!(AECountItems(&spec, &mut count), 0);
+            assert_eq!(count, 4);
+
+            // And its four keys are readable.
+            let mut keywords = Vec::new();
+            for index in 1..=4_isize {
+                let mut result = AeDesc {
+                    descriptor_type: TYPE_NULL,
+                    data_handle: std::ptr::null_mut(),
+                };
+                let mut keyword = 0_u32;
+                assert_eq!(
+                    AEGetNthDesc(&spec, index, TYPE_WILDCARD, &mut keyword, &mut result),
+                    0
+                );
+                keywords.push(keyword);
+                let _ = AEDisposeDesc(&mut result);
+            }
+            let mut expected = vec![four(b"want"), four(b"form"), four(b"from"), four(b"seld")];
+            keywords.sort();
+            expected.sort();
+            assert_eq!(keywords, expected);
+
+            assert_eq!(AEDisposeDesc(&mut container), 0);
+            assert_eq!(AEDisposeDesc(&mut key_data), 0);
+            assert_eq!(AEDisposeDesc(&mut spec), 0);
         }
     }
 }

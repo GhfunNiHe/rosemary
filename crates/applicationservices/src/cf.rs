@@ -1,7 +1,5 @@
 //! CoreFoundation helpers shared by ApplicationServices' object types.
 
-use std::fmt::Write;
-
 use corefoundation::base::CFTypeRef;
 
 /// Owned reference to a CoreFoundation object, released on drop.
@@ -82,27 +80,4 @@ pub(crate) fn data_bytes(pointer: CFTypeRef) -> Option<Vec<u8>> {
     // SAFETY: null or a live CoreFoundation object; non-data answers None.
     let data = unsafe { corefoundation::collections::data(pointer) }?;
     Some(data.clone())
-}
-
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
-pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    let (pairs, remainder) = bytes.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(pairs.len());
-    for &[high, low] in pairs {
-        let hi = (high as char).to_digit(16)?;
-        let lo = (low as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    Some(out)
 }

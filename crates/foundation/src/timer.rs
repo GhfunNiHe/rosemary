@@ -66,6 +66,12 @@ pub fn date_since_1970(seconds: f64) -> Id {
     date(seconds - UNIX_TO_REFERENCE)
 }
 
+/// A date object for a Unix timestamp, retained (+1) for CF-style callers.
+pub fn create_date_since_1970(seconds: f64) -> Id {
+    crate::bootstrap();
+    make_date(seconds - UNIX_TO_REFERENCE)
+}
+
 /// The Unix timestamp of an `NSDate`, or `None` for anything else.
 ///
 /// Type-checked, because the caller is reading a value a guest put in a

@@ -87,10 +87,7 @@ pub unsafe fn contents<'a, T>(object: CFTypeRef, class: &'static Class) -> Optio
 /// # Safety
 ///
 /// As [`contents_ptr`]. The contents must remain live and unmodified for `'a`.
-pub(crate) unsafe fn contents_ref<'a, T>(
-    object: CFTypeRef,
-    class: &'static Class,
-) -> Option<&'a T> {
+pub unsafe fn contents_ref<'a, T>(object: CFTypeRef, class: &'static Class) -> Option<&'a T> {
     unsafe { contents_ptr::<T>(object, class).as_ref() }
 }
 

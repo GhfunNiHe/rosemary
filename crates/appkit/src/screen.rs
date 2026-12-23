@@ -1355,6 +1355,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn session_buttons_do_not_leak_to_hid_or_private_sources() {
+        let session = || Some(sdl3::mouse::mask(sdl3::mouse::RIGHT));
+        assert!(source_button_state(COMBINED_SESSION_STATE, 1, session));
+        assert!(!source_button_state(COMBINED_SESSION_STATE, 2, session));
+        assert!(!source_button_state(COMBINED_SESSION_STATE, 1, || None));
+        assert!(!source_button_state(
+            COMBINED_SESSION_STATE,
+            u32::MAX,
+            session
+        ));
+        for source in [HID_SYSTEM_STATE, -1, HID_SYSTEM_STATE + 1, i32::MIN] {
+            assert!(!source_button_state(source, 1, session));
+        }
+    }
+
+    #[test]
     fn display_units_and_masks_survive_reordering_and_reject_disconnected_ids() {
         let mut units = DisplayUnits::default();
         units.update(&[31, 7]);
@@ -2561,13 +2577,29 @@ pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, _key: u16) -> u8 {
     0
 }
 
+const COMBINED_SESSION_STATE: i32 = 0;
+const HID_SYSTEM_STATE: i32 = 1;
+
+fn source_button_state(source_id: i32, button: u32, session: impl FnOnce() -> Option<u32>) -> bool {
+    if button >= u32::BITS {
+        return false;
+    }
+    match source_id {
+        // FIXME (ACCURACY): SDL exposes only the desktop mask, not raw HID.
+        // There is no error result for an unavailable backend or HID state.
+        COMBINED_SESSION_STATE => session()
+            .is_some_and(|buttons| crate::button::pressed_mask(buttons) & (1u64 << button) != 0),
+        HID_SYSTEM_STATE => false,
+        // Private sources never receive buttons: CGEventPost rejects them.
+        // Neither a private ID nor an invalid ID inherits the session mask.
+        _ => false,
+    }
+}
+
 /// `bool CGEventSourceButtonState(CGEventSourceStateID, CGMouseButton)`.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn CGEventSourceButtonState(_source: i32, button: u32) -> u8 {
-    if button >= 64 {
-        return 0;
-    }
-    let mask = sdl3::video::global_mouse_state()
-        .map_or(0, |(_, _, buttons)| crate::button::pressed_mask(buttons));
-    u8::from((mask >> button) & 1 != 0)
+pub unsafe extern "C" fn CGEventSourceButtonState(source_id: i32, button: u32) -> u8 {
+    u8::from(source_button_state(source_id, button, || {
+        sdl3::video::global_mouse_state().map(|(_, _, buttons)| buttons)
+    }))
 }

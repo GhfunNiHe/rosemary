@@ -195,7 +195,10 @@ pub fn usage(pid: i32) -> Option<Usage> {
 pub fn threads(pid: i32) -> Option<Vec<Thread>> {
     let _host = crate::syscall::ScopedHostSyscallContext::new();
     match host_pid(pid) == host_self() {
-        true => starnix::process::threads(host_self()),
+        true => starnix::process::threads(host_self()).map(|mut threads| {
+            threads.iter_mut().for_each(prefer_full_thread_name);
+            threads
+        }),
         false => server::client::threads(pid),
     }
 }
@@ -204,12 +207,27 @@ pub fn threads(pid: i32) -> Option<Vec<Thread>> {
 pub fn thread(pid: i32, tid: i32) -> Option<Thread> {
     let _host = crate::syscall::ScopedHostSyscallContext::new();
     match host_pid(pid) == host_self() {
-        true => starnix::process::thread(host_self(), tid),
+        true => starnix::process::thread(host_self(), tid).map(|mut thread| {
+            prefer_full_thread_name(&mut thread);
+            thread
+        }),
         false => server::client::threads(pid)?
             .into_iter()
             .find(|thread| thread.tid == tid),
     }
 }
+
+/// The host's thread name is a truncated `comm`; a name the guest set through
+/// `pthread_setname_np` is kept whole, so prefer it for this process's threads.
+#[cfg(not(target_os = "macos"))]
+fn prefer_full_thread_name(thread: &mut Thread) {
+    if let Some(name) = crate::pthread::thread_name(thread.tid as u32) {
+        thread.name = name;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn prefer_full_thread_name(_thread: &mut Thread) {}
 
 /// Whether `pid` is a guest process this one may hold a task port for.
 pub fn visible(pid: i32) -> bool {

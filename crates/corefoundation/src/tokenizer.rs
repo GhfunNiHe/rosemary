@@ -8,7 +8,12 @@ use crate::api::{CFAllocatorRef, CFRange, NOT_FOUND};
 use crate::base::{CFIndex, CFTypeID, CFTypeRef};
 use crate::{base, boxed, string};
 
+const UNIT_MASK: u64 = 0xff;
+const UNIT_WORD: u64 = 0;
+const UNIT_SENTENCE: u64 = 1;
 const UNIT_PARAGRAPH: u64 = 2;
+const UNIT_LINE_BREAK: u64 = 3;
+const UNIT_WORD_BOUNDARY: u64 = 4;
 const TOKEN_NONE: u64 = 0;
 const TOKEN_NORMAL: u64 = 1;
 const CR: u16 = b'\r' as u16;
@@ -16,34 +21,81 @@ const LF: u16 = b'\n' as u16;
 const PARAGRAPH_SEPARATOR: u16 = 0x2029;
 
 struct Tokenizer {
-    boundaries: Vec<CFIndex>,
-    cursor: usize,
+    unit: u64,
+    ranges: Vec<CFRange>,
+    next: usize,
+    current: Option<CFRange>,
 }
 
 impl Tokenizer {
-    fn paragraphs(text: &string::CFString, location: CFIndex, length: CFIndex) -> Option<Self> {
+    fn from_units(
+        text: &string::CFString,
+        location: CFIndex,
+        length: CFIndex,
+        unit: u64,
+    ) -> Option<Self> {
+        use icu_segmenter::{LineSegmenter, SentenceSegmenter, WordSegmenter};
+
         let start = usize::try_from(location).ok()?;
         let end = start.checked_add(usize::try_from(length).ok()?)?;
         let units = text.utf16();
         let selected = units.get(start..end)?;
-        let mut boundaries = vec![location];
-        for (offset, &unit) in selected.iter().enumerate() {
-            let next = offset + 1;
-            if unit == CR && selected.get(next) == Some(&LF) {
-                continue;
+        let mut ranges = Vec::new();
+        let mut previous = 0;
+        let mut boundary = |end: usize| {
+            let begin = std::mem::replace(&mut previous, end);
+            if begin == end {
+                return;
             }
-            if matches!(unit, CR | LF | PARAGRAPH_SEPARATOR) || next == selected.len() {
-                boundaries.push((start + next) as CFIndex);
+            // Word skips separators; WordBoundary exposes every interval.
+            if unit == UNIT_WORD
+                && !char::decode_utf16(selected[begin..end].iter().copied())
+                    .flatten()
+                    .any(char::is_alphanumeric)
+            {
+                return;
             }
+            ranges.push(CFRange {
+                location: location + begin as CFIndex,
+                length: (end - begin) as CFIndex,
+            });
+        };
+        // FIXME (ACCURACY): ICU's invariant boundaries lack locale tailoring.
+        match unit {
+            UNIT_WORD | UNIT_WORD_BOUNDARY => WordSegmenter::new_dictionary(Default::default())
+                .segment_utf16(selected)
+                .for_each(boundary),
+            UNIT_SENTENCE => SentenceSegmenter::new(Default::default())
+                .segment_utf16(selected)
+                .for_each(boundary),
+            UNIT_LINE_BREAK => LineSegmenter::new_dictionary(Default::default())
+                .segment_utf16(selected)
+                .for_each(boundary),
+            UNIT_PARAGRAPH => {
+                for (offset, &unit) in selected.iter().enumerate() {
+                    let next = offset + 1;
+                    if unit == CR && selected.get(next) == Some(&LF) {
+                        continue;
+                    }
+                    if matches!(unit, CR | LF | PARAGRAPH_SEPARATOR) || next == selected.len() {
+                        boundary(next);
+                    }
+                }
+            }
+            _ => return None,
         }
         Some(Self {
-            boundaries,
-            cursor: 0,
+            unit,
+            ranges,
+            next: 0,
+            current: None,
         })
     }
 
-    fn token_type(&self) -> u64 {
-        if (1..self.boundaries.len()).contains(&self.cursor) {
+    fn advance(&mut self) -> u64 {
+        self.current = self.ranges.get(self.next).copied();
+        if self.current.is_some() {
+            self.next += 1;
             TOKEN_NORMAL
         } else {
             TOKEN_NONE
@@ -153,12 +205,15 @@ unsafe extern "C" fn CFStringTokenizerCreate(
     options: u64,
     _locale: CFTypeRef,
 ) -> CFTypeRef {
-    // FIXME (ACCURACY): Other units and token attributes require linguistic analysis.
-    if options != UNIT_PARAGRAPH {
+    let unit = options & UNIT_MASK;
+    let attributes = options & !UNIT_MASK;
+    // Attribute flags alter token metadata, which this compact tokenizer does
+    // not represent. Reject them instead of silently returning wrong data.
+    if attributes != 0 || unit > UNIT_WORD_BOUNDARY {
         return std::ptr::null();
     }
     unsafe { string::as_string(text) }
-        .and_then(|text| Tokenizer::paragraphs(text, location, length))
+        .and_then(|text| Tokenizer::from_units(text, location, length, unit))
         .map_or(std::ptr::null(), |tokens| boxed::make(class(), tokens))
 }
 
@@ -170,7 +225,7 @@ unsafe extern "C" fn CFStringTokenizerSetString(
 ) {
     if let Some(tokens) = unsafe { boxed::contents::<Tokenizer>(tokenizer, class()) }
         && let Some(text) = unsafe { string::as_string(text) }
-        && let Some(replacement) = Tokenizer::paragraphs(text, location, length)
+        && let Some(replacement) = Tokenizer::from_units(text, location, length, tokens.unit)
     {
         *tokens = replacement;
     }
@@ -183,35 +238,35 @@ unsafe extern "C" fn CFStringTokenizerGoToTokenAtIndex(
     let Some(tokens) = (unsafe { boxed::contents::<Tokenizer>(tokenizer, class()) }) else {
         return TOKEN_NONE;
     };
-    tokens.cursor = tokens
-        .boundaries
-        .partition_point(|&boundary| boundary <= index);
-    tokens.token_type()
+    tokens.next = tokens
+        .ranges
+        .partition_point(|range| range.location + range.length <= index);
+    if tokens
+        .ranges
+        .get(tokens.next)
+        .is_some_and(|range| index < range.location)
+    {
+        tokens.current = None;
+        return TOKEN_NONE;
+    }
+    tokens.advance()
 }
 
 unsafe extern "C" fn CFStringTokenizerAdvanceToNextToken(tokenizer: CFTypeRef) -> u64 {
     let Some(tokens) = (unsafe { boxed::contents::<Tokenizer>(tokenizer, class()) }) else {
         return TOKEN_NONE;
     };
-    if tokens.cursor < tokens.boundaries.len() {
-        tokens.cursor += 1;
-    }
-    tokens.token_type()
+    tokens.advance()
 }
 
 unsafe extern "C" fn CFStringTokenizerGetCurrentTokenRange(tokenizer: CFTypeRef) -> CFRange {
-    let tokens = unsafe { boxed::contents_ref::<Tokenizer>(tokenizer, class()) };
-    let Some(tokens) = tokens.filter(|tokens| tokens.token_type() != TOKEN_NONE) else {
-        return CFRange {
+    // SAFETY: the caller keeps the tokenizer live while we copy the range.
+    unsafe { boxed::contents_ref::<Tokenizer>(tokenizer, class()) }
+        .and_then(|tokens| tokens.current)
+        .unwrap_or(CFRange {
             location: NOT_FOUND,
             length: 0,
-        };
-    };
-    let location = tokens.boundaries[tokens.cursor - 1];
-    CFRange {
-        location,
-        length: tokens.boundaries[tokens.cursor] - location,
-    }
+        })
 }
 
 exports::exports! {
@@ -270,6 +325,62 @@ mod tests {
             .utf8();
         unsafe { CFRelease(language) };
         String::from_utf8(tag).unwrap()
+    }
+
+    #[test]
+    fn word_ranges_skip_separators_and_survive_reset() {
+        crate::bootstrap();
+        let text = string::from_utf16(&"_a, 😀 b_".encode_utf16().collect::<Vec<_>>());
+        // SAFETY: both objects are held throughout the walk.
+        unsafe {
+            let tokens = CFStringTokenizerCreate(null(), text, 1, 7, UNIT_WORD, null());
+            assert_eq!(CFStringTokenizerAdvanceToNextToken(tokens), TOKEN_NORMAL);
+            assert_eq!(range(tokens), (1, 1));
+            assert_eq!(CFStringTokenizerGoToTokenAtIndex(tokens, 2), TOKEN_NONE);
+            assert_eq!(range(tokens), (NOT_FOUND, 0));
+            assert_eq!(CFStringTokenizerAdvanceToNextToken(tokens), TOKEN_NORMAL);
+            assert_eq!(range(tokens), (7, 1));
+            CFStringTokenizerSetString(tokens, text, 2, 6);
+            assert_eq!(CFStringTokenizerAdvanceToNextToken(tokens), TOKEN_NORMAL);
+            assert_eq!(range(tokens), (7, 1));
+            CFRelease(tokens);
+            let tokens = CFStringTokenizerCreate(null(), text, 1, 7, UNIT_WORD_BOUNDARY, null());
+            assert_eq!(CFStringTokenizerGoToTokenAtIndex(tokens, 5), TOKEN_NORMAL);
+            assert_eq!(range(tokens), (4, 2));
+            CFRelease(tokens);
+            CFRelease(text);
+        }
+    }
+
+    #[test]
+    fn sentence_and_line_breaks_have_distinct_utf16_boundaries() {
+        crate::bootstrap();
+        let text = string::from_bytes(b"One two. Next", false);
+        // SAFETY: the selected range covers the live string.
+        unsafe {
+            for (unit, first) in [(UNIT_SENTENCE, (0, 9)), (UNIT_LINE_BREAK, (0, 4))] {
+                let tokens = CFStringTokenizerCreate(null(), text, 0, 13, unit, null());
+                assert_eq!(CFStringTokenizerAdvanceToNextToken(tokens), TOKEN_NORMAL);
+                assert_eq!(range(tokens), first);
+                CFRelease(tokens);
+            }
+            CFRelease(text);
+        }
+    }
+
+    #[test]
+    fn unsupported_attributes_and_units_are_rejected() {
+        crate::bootstrap();
+        let text = string::from_bytes(b"one", false);
+        const LATIN_TRANSCRIPTION: u64 = 1 << 16;
+        const LANGUAGE: u64 = 1 << 17;
+        // SAFETY: the string is live; no unsupported option should create a tokenizer.
+        unsafe {
+            for options in [UNIT_PARAGRAPH | LANGUAGE, LATIN_TRANSCRIPTION, UNIT_MASK] {
+                assert!(CFStringTokenizerCreate(null(), text, 0, 3, options, null()).is_null());
+            }
+            CFRelease(text);
+        }
     }
 
     #[test]

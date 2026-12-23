@@ -7,9 +7,9 @@
 //! which this runtime does not implement, so archiving or unarchiving one
 //! fails with an error naming its class rather than dropping it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
@@ -94,6 +94,55 @@ fn unarchiver_global_classes() -> &'static Mutex<ArchiveClassMap> {
 fn unarchiver_instance_classes() -> &'static Mutex<HashMap<usize, ArchiveClassMap>> {
     static CLASSES: OnceLock<Mutex<HashMap<usize, ArchiveClassMap>>> = OnceLock::new();
     CLASSES.get_or_init(Default::default)
+}
+
+/// Drop outside the registry locks: -dealloc can reenter either registry.
+struct Retained(usize);
+
+impl Retained {
+    fn new(object: Id) -> Self {
+        Self(objc::arc::retain(object) as usize)
+    }
+}
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        objc::arc::release(self.0 as Id);
+    }
+}
+
+struct Writing {
+    entries: BTreeMap<String, Retained>,
+    data: Retained,
+}
+
+fn archiver_writing() -> &'static Mutex<HashMap<usize, Writing>> {
+    static WRITING: OnceLock<Mutex<HashMap<usize, Writing>>> = OnceLock::new();
+    WRITING.get_or_init(Default::default)
+}
+
+struct Reading {
+    decoded: Mutex<HashMap<usize, Retained>>,
+    archive: OnceLock<Option<Archive>>,
+    data: Retained,
+}
+
+impl Reading {
+    fn archive(&self) -> Option<&Archive> {
+        self.archive
+            .get_or_init(|| {
+                // SAFETY: the retained input is unmodified while parsing.
+                let bytes = unsafe { collections::data_ref(self.data.0 as CFTypeRef) }?;
+                Archive::parse(bytes).ok()
+            })
+            .as_ref()
+    }
+}
+
+/// Keep an in-flight decode's session alive across reinitialization.
+fn unarchiver_reading() -> &'static Mutex<HashMap<usize, Arc<Reading>>> {
+    static READING: OnceLock<Mutex<HashMap<usize, Arc<Reading>>>> = OnceLock::new();
+    READING.get_or_init(Default::default)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -324,12 +373,123 @@ unsafe extern "C" fn class_for_class_name_instance(receiver: Id, _sel: Sel, clas
 
 unsafe extern "C" fn archiver_dealloc(receiver: Id, _sel: Sel) {
     lock(archiver_instance_names()).remove(&(receiver as usize));
+    let writing = lock(archiver_writing()).remove(&(receiver as usize));
+    drop(writing);
     objc::arc::finalize(receiver);
 }
 
 unsafe extern "C" fn unarchiver_dealloc(receiver: Id, _sel: Sel) {
     lock(unarchiver_instance_classes()).remove(&(receiver as usize));
+    end_reading(receiver);
     objc::arc::finalize(receiver);
+}
+
+/// `-[NSKeyedArchiver initForWritingWithMutableData:]`: remember the data the
+/// finished archive will be appended to.
+unsafe extern "C" fn archiver_init_for_writing(receiver: Id, _sel: Sel, data: Id) -> Id {
+    let writing = Writing {
+        entries: BTreeMap::new(),
+        data: Retained::new(data),
+    };
+    let previous = lock(archiver_writing()).insert(receiver as usize, writing);
+    drop(previous);
+    receiver
+}
+
+/// A leading '$' is reserved for archive metadata.
+fn top_key(mut key: String) -> String {
+    if key.starts_with('$') {
+        key.insert(0, '$');
+    }
+    key
+}
+
+unsafe extern "C" fn archiver_encode_object(receiver: Id, _sel: Sel, object: Id, key: Id) {
+    // SAFETY: read the NSString before locking; subclasses can reenter.
+    let Some(key) = (unsafe { string_argument(key) }) else {
+        objc::fail!("NSInvalidArgumentException: -[NSKeyedArchiver encodeObject:forKey:]: nil key");
+    };
+    let held = Retained::new(object);
+    let previous = {
+        let mut all = lock(archiver_writing());
+        let Some(writing) = all.get_mut(&(receiver as usize)) else {
+            return;
+        };
+        writing.entries.insert(top_key(key), held)
+    };
+    drop(previous);
+}
+
+/// `-[NSKeyedArchiver finishEncoding]`: write the archive the instance held.
+unsafe extern "C" fn archiver_finish_encoding(receiver: Id, _sel: Sel) {
+    let writing = lock(archiver_writing()).remove(&(receiver as usize));
+    let Some(writing) = writing else {
+        return;
+    };
+    let names = archiver_names(Some(receiver));
+    let entries = writing
+        .entries
+        .iter()
+        .map(|(key, object)| (key.clone(), object.0 as Id));
+    let bytes = archive_entries(entries, &names).unwrap_or_else(|why| {
+        objc::fail!("NSInvalidArgumentException: -[NSKeyedArchiver finishEncoding]: {why}")
+    });
+    // SAFETY: the mutable data the archiver was initialized with.
+    let Some(out) = (unsafe { collections::data(writing.data.0 as CFTypeRef) }) else {
+        objc::fail!(
+            "NSInvalidArgumentException: -[NSKeyedArchiver finishEncoding]: invalid mutable data"
+        );
+    };
+    out.extend_from_slice(&bytes);
+}
+
+/// `-[NSKeyedUnarchiver initForReadingWithData:]`: start a new session.
+unsafe extern "C" fn unarchiver_init_for_reading(receiver: Id, _sel: Sel, data: Id) -> Id {
+    let reading = Arc::new(Reading {
+        decoded: Mutex::default(),
+        archive: OnceLock::new(),
+        data: Retained::new(data),
+    });
+    let previous = lock(unarchiver_reading()).insert(receiver as usize, reading);
+    drop(previous);
+    receiver
+}
+
+/// `-[NSKeyedUnarchiver decodeObjectForKey:]`: decode under the instance's own
+/// class mappings. A non-secure decode admits every class, as Apple's does.
+unsafe extern "C" fn unarchiver_decode_object(receiver: Id, _sel: Sel, key: Id) -> Id {
+    // SAFETY: the guest passed an NSString or nil.
+    let Some(key) = (unsafe { string_argument(key) }) else {
+        return std::ptr::null_mut();
+    };
+    let reading = lock(unarchiver_reading())
+        .get(&(receiver as usize))
+        .cloned();
+    let Some(reading) = reading else {
+        return std::ptr::null_mut();
+    };
+    let Some(archive) = reading.archive() else {
+        return std::ptr::null_mut();
+    };
+    let classes = unarchiver_classes(Some(receiver));
+    Decoder {
+        archive,
+        allowed: &[],
+        restricted: false,
+        classes: &classes,
+        decoded: &reading.decoded,
+    }
+    .decode_top(&top_key(key))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+fn end_reading(receiver: Id) {
+    let reading = lock(unarchiver_reading()).remove(&(receiver as usize));
+    drop(reading);
+}
+
+unsafe extern "C" fn unarchiver_finish_decoding(receiver: Id, _sel: Sel) {
+    end_reading(receiver);
 }
 
 /// Whether `object` is an instance of the class named `name`.
@@ -472,8 +632,8 @@ impl<'a> Encoder<'a> {
             }
             // FIXME (ACCURACY): `NSMutableData` is written as `NSData`: this
             // runtime's data objects do not record which they are.
-            if let Some(bytes) = collections::data(object) {
-                let uid = self.push(Value::Data(bytes.clone()));
+            if let Some(bytes) = collections::data_ref(object) {
+                let uid = self.push(Value::Data(bytes.to_vec()));
                 self.written.insert(object as usize, uid);
                 return Ok(uid);
             }
@@ -539,16 +699,19 @@ impl<'a> Encoder<'a> {
 /// The keyed archive of `root`, using the archiver's class-level mappings.
 pub fn archive(root: Id) -> Result<Vec<u8>, String> {
     let names = archiver_names(None);
-    archive_with_names(root, &names)
+    archive_entries([("root".to_owned(), root)], &names)
 }
 
-/// The keyed archive of `root` under `names`, a runtime-class-name to archive-
-/// class-name map.
-fn archive_with_names(root: Id, names: &ClassNameMap) -> Result<Vec<u8>, String> {
+fn archive_entries(
+    entries: impl IntoIterator<Item = (String, Id)>,
+    names: &ClassNameMap,
+) -> Result<Vec<u8>, String> {
     let mut encoder = Encoder::new(names);
-    let uid = encoder.encode(root as CFTypeRef, 0)?;
     let mut top = BTreeMap::new();
-    top.insert("root".to_owned(), Value::Uid(uid));
+    for (key, object) in entries {
+        let uid = encoder.encode(object as CFTypeRef, 0)?;
+        top.insert(key, Value::Uid(uid));
+    }
     let mut document = BTreeMap::new();
     document.insert(
         "$archiver".to_owned(),
@@ -562,22 +725,16 @@ fn archive_with_names(root: Id, names: &ClassNameMap) -> Result<Vec<u8>, String>
     )))
 }
 
-/// Objects being rebuilt from one archive, each at +1 until handed out.
 struct Decoder<'a> {
     archive: &'a Archive,
     /// Classes the caller allowed, beside the safe property-list ones.
     allowed: &'a [String],
+    /// Whether the allowed list is enforced; a non-secure decode admits all.
+    restricted: bool,
     /// Archived class names mapped to the classes they stand for.
     classes: &'a ArchiveClassMap,
-    decoded: HashMap<usize, CFTypeRef>,
-}
-
-impl Drop for Decoder<'_> {
-    fn drop(&mut self) {
-        for object in self.decoded.values() {
-            objc::arc::release(*object as Id);
-        }
-    }
+    /// Entries stay live for the whole decode, including recursive reads.
+    decoded: &'a Mutex<HashMap<usize, Retained>>,
 }
 
 impl Decoder<'_> {
@@ -592,26 +749,36 @@ impl Decoder<'_> {
     }
 
     fn allows(&self, name: &str) -> bool {
-        self.allowed.iter().any(|allowed| allowed == name) || SAFE_PLIST_CLASSES.contains(&name)
+        !self.restricted
+            || self.allowed.iter().any(|allowed| allowed == name)
+            || SAFE_PLIST_CLASSES.contains(&name)
     }
 
-    /// The object `uid` names, retained by the decoder; nil for `$null`.
-    fn decode(&mut self, uid: Uid, depth: usize) -> Result<CFTypeRef, String> {
+    /// The object `uid` names, retained by the cache; nil for `$null`.
+    fn decode(&self, uid: Uid, depth: usize) -> Result<CFTypeRef, String> {
         if uid.is_null() {
             return Ok(std::ptr::null());
         }
         if depth > MAX_DEPTH {
             return Err(format!("the archive nests deeper than {MAX_DEPTH} levels"));
         }
-        if let Some(&object) = self.decoded.get(&uid.0) {
-            return Ok(object);
+        if let Some(object) = lock(self.decoded).get(&uid.0) {
+            return Ok(object.0 as CFTypeRef);
         }
-        let object = self.build(uid, depth)?;
-        self.decoded.insert(uid.0, object);
-        Ok(object)
+        // Build outside the lock: construction can call guest code.
+        let built = Retained(self.build(uid, depth)? as usize);
+        let object = {
+            let mut decoded = lock(self.decoded);
+            match decoded.entry(uid.0) {
+                Entry::Occupied(entry) => entry.get().0,
+                Entry::Vacant(entry) => entry.insert(built).0,
+            }
+        };
+        // An unpublished object drops after the cache guard.
+        Ok(object as CFTypeRef)
     }
 
-    fn build(&mut self, uid: Uid, depth: usize) -> Result<CFTypeRef, String> {
+    fn build(&self, uid: Uid, depth: usize) -> Result<CFTypeRef, String> {
         let archive = self.archive;
         let value = archive
             .value(uid)
@@ -630,14 +797,14 @@ impl Decoder<'_> {
                 "the archive holds an {name}, which was not an allowed class"
             ));
         }
-        let elements = |decoder: &mut Self, uids: Vec<Uid>| {
+        let elements = |uids: Vec<Uid>| {
             uids.into_iter()
-                .map(|uid| decoder.decode(uid, depth + 1))
+                .map(|uid| self.decode(uid, depth + 1))
                 .collect::<Result<Vec<_>, _>>()
         };
         let object = match name.as_str() {
             "NSArray" | "NSMutableArray" => {
-                let values = elements(self, archive.array(uid))?;
+                let values = elements(archive.array(uid))?;
                 collections::new_array(
                     &values,
                     Policy::from_type_callbacks(),
@@ -646,8 +813,8 @@ impl Decoder<'_> {
             }
             "NSDictionary" | "NSMutableDictionary" => {
                 let pairs = archive.dictionary(uid);
-                let keys = elements(self, pairs.iter().map(|(key, _)| *key).collect())?;
-                let values = elements(self, pairs.iter().map(|(_, value)| *value).collect())?;
+                let keys = elements(pairs.iter().map(|(key, _)| *key).collect())?;
+                let values = elements(pairs.iter().map(|(_, value)| *value).collect())?;
                 let pairs: Vec<_> = keys.into_iter().zip(values).collect();
                 collections::new_dictionary(
                     &pairs,
@@ -657,7 +824,7 @@ impl Decoder<'_> {
                 )
             }
             "NSSet" | "NSMutableSet" => {
-                let values = elements(self, archive.array(uid))?;
+                let values = elements(archive.array(uid))?;
                 let array = collections::new_array(&values, Policy::from_type_callbacks(), false);
                 let class =
                     class_named(&std::ffi::CString::new(name.as_str()).expect("a class name"))
@@ -727,6 +894,9 @@ impl Decoder<'_> {
 
     /// Whether the root object is of one of the classes the caller allowed.
     fn root_allowed(&self, uid: Uid) -> bool {
+        if !self.restricted {
+            return true;
+        }
         let archive = self.archive;
         let classes: Vec<String> = match archive.value(uid) {
             Some(Value::String(_)) => vec!["NSString".to_owned()],
@@ -753,12 +923,39 @@ impl Decoder<'_> {
     /// checked against an object, so only the registered ones speak: the caller
     /// passed class objects, which are registered by construction.
     fn allowed_object(&self, object: CFTypeRef) -> bool {
+        if !self.restricted {
+            return true;
+        }
         self.allowed.iter().any(|name| {
             runtime_class(name).is_some_and(|class| {
                 // SAFETY: `object` is live and `class` is one this runtime has.
                 unsafe { corefoundation::base::is_kind_of(object, class) }
             })
         })
+    }
+
+    fn decode_top(&self, key: &str) -> Result<Id, String> {
+        let Some(root) = self.archive.top(key) else {
+            if self.restricted {
+                return Err("the archive has no root object".to_owned());
+            }
+            return Ok(std::ptr::null_mut());
+        };
+        if !root.is_null() && !self.root_allowed(root) {
+            let name = self.archive.class_name(root).unwrap_or("value");
+            return Err(format!(
+                "the root object is an {name}, which was not an allowed class"
+            ));
+        }
+        let object = self.decode(root, 0)?;
+        // A class mapping can resolve an allowed name to a disallowed object.
+        if !object.is_null() && !self.allowed_object(object) {
+            return Err(format!(
+                "the root object unarchived as {}, which was not an allowed class",
+                class_name_of(object)
+            ));
+        }
+        Ok(objc::arc::autorelease(objc::arc::retain(object as Id)))
     }
 }
 
@@ -775,31 +972,15 @@ fn unarchive_with_classes(
     classes: &ArchiveClassMap,
 ) -> Result<Id, String> {
     let archive = Archive::parse(bytes).map_err(|why| why.0)?;
-    let root = archive.root().ok_or("the archive has no root object")?;
-    let mut decoder = Decoder {
+    let decoded = Mutex::default();
+    Decoder {
         archive: &archive,
         allowed,
+        restricted: true,
         classes,
-        decoded: HashMap::new(),
-    };
-    if !root.is_null() && !decoder.root_allowed(root) {
-        let name = archive.class_name(root).unwrap_or("value");
-        return Err(format!(
-            "the root object is an {name}, which was not an allowed class"
-        ));
+        decoded: &decoded,
     }
-    let object = decoder.decode(root, 0)?;
-    // What the caller asked for is about the object it gets back, so the answer
-    // is read off that object's own inheritance rather than off the names the
-    // archive claimed: a mapping can resolve a benign `$classes` name to a
-    // class whose instances the caller never allowed.
-    if !object.is_null() && !decoder.allowed_object(object) {
-        return Err(format!(
-            "the root object unarchived as {}, which was not an allowed class",
-            class_name_of(object)
-        ));
-    }
-    Ok(objc::arc::autorelease(objc::arc::retain(object as Id)))
+    .decode_top("root")
 }
 
 /// Report `why` through `error`, as the `...error:` methods do, and answer nil.
@@ -849,12 +1030,11 @@ fn names_of_classes(classes: &[Id]) -> Vec<String> {
 /// `data` is nil or an `NSData`; `error` is null or a writable `NSError **`.
 unsafe fn unarchived(data: Id, allowed: &[Id], error: *mut Id) -> Id {
     // SAFETY: nil or an `NSData`, by the caller.
-    let Some(bytes) = (unsafe { collections::data(data as CFTypeRef) }).map(|bytes| bytes.clone())
-    else {
+    let Some(bytes) = (unsafe { collections::data_ref(data as CFTypeRef) }) else {
         // SAFETY: the caller's `error`.
         return unsafe { fail(error, CODER_READ_CORRUPT_ERROR, "the data is not an NSData") };
     };
-    match unarchive(&bytes, &names_of_classes(allowed)) {
+    match unarchive(bytes, &names_of_classes(allowed)) {
         Ok(object) => object,
         // SAFETY: the caller's `error`.
         Err(why) => unsafe { fail(error, CODER_READ_CORRUPT_ERROR, &why) },
@@ -900,6 +1080,9 @@ pub(crate) fn install() {
         "classNameForClass:" => class_name_for_class_global, c"@24@0:8#16";
     });
     methods!(archiver, {
+        "initForWritingWithMutableData:" => archiver_init_for_writing, c"@24@0:8@16";
+        "encodeObject:forKey:" => archiver_encode_object, c"v32@0:8@16@24";
+        "finishEncoding" => archiver_finish_encoding, c"v16@0:8";
         "setClassName:forClass:" => set_class_name_instance, c"v32@0:8@16#24";
         "classNameForClass:" => class_name_for_class_instance, c"@24@0:8#16";
         "dealloc" => archiver_dealloc, c"v16@0:8";
@@ -913,6 +1096,9 @@ pub(crate) fn install() {
         "classForClassName:" => class_for_class_name_global, c"#24@0:8@16";
     });
     methods!(unarchiver, {
+        "initForReadingWithData:" => unarchiver_init_for_reading, c"@24@0:8@16";
+        "decodeObjectForKey:" => unarchiver_decode_object, c"@24@0:8@16";
+        "finishDecoding" => unarchiver_finish_decoding, c"v16@0:8";
         "setClass:forClassName:" => set_class_instance, c"v32@0:8#16@24";
         "classForClassName:" => class_for_class_name_instance, c"#24@0:8@16";
         "dealloc" => unarchiver_dealloc, c"v16@0:8";
@@ -1115,6 +1301,15 @@ mod tests {
         unsafe {
             let f: unsafe extern "C" fn(Id, Sel, Id, Id) = std::mem::transmute(objc::msg::entry());
             f(receiver, objc::sel::get(selector), first, second);
+        }
+    }
+
+    /// `void (id, SEL)` for the nullary finishing selectors.
+    unsafe fn send_void(receiver: Id, selector: &str) {
+        // SAFETY: every selector sent here is `void (id, SEL)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get(selector));
         }
     }
 
@@ -1410,5 +1605,260 @@ mod tests {
         objc::arc::release(instance);
 
         objc::arc::release(date_object);
+    }
+
+    #[test]
+    fn coders_release_objects_outside_the_registry_locks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _serial = test_lock();
+        crate::bootstrap();
+        struct Probe(Arc<AtomicBool>, fn() -> bool);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.store((self.1)(), Ordering::SeqCst);
+            }
+        }
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let probe = crate::boxed::make(
+            crate::boxed::register::<Probe>(c"RosemaryArchiverReleaseProbe", None),
+            Probe(unlocked.clone(), || archiver_writing().try_lock().is_ok()),
+        );
+        let writer = objc::object::create_instance(class(c"NSKeyedArchiver"), 0);
+        let data = collections::new_data(Vec::new()) as Id;
+        let key = crate::string::from_str("item");
+        send_id_id(writer, "initForWritingWithMutableData:", data);
+        // SAFETY: only retain the probe; this archive is never finished.
+        unsafe { send_void_id_id(writer, "encodeObject:forKey:", probe, key) };
+        objc::arc::release(probe);
+        objc::arc::release(writer);
+        assert!(unlocked.load(Ordering::SeqCst));
+        objc::arc::release(key);
+        objc::arc::release(data);
+
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let data = crate::boxed::make(
+            crate::boxed::register::<Probe>(
+                c"RosemaryUnarchiverReleaseProbe",
+                Some(class(c"NSData")),
+            ),
+            Probe(unlocked.clone(), || unarchiver_reading().try_lock().is_ok()),
+        );
+        let reader = objc::object::create_instance(class(c"NSKeyedUnarchiver"), 0);
+        send_id_id(reader, "initForReadingWithData:", data);
+        objc::arc::release(data);
+        objc::arc::release(reader);
+        assert!(unlocked.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn instance_coders_preserve_distinct_top_keys_and_explicit_nil() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let writer = objc::object::create_instance(class(c"NSKeyedArchiver"), 0);
+        let reader = objc::object::create_instance(class(c"NSKeyedUnarchiver"), 0);
+        let data = collections::new_data(Vec::new()) as Id;
+        let [root, other, absent, empty, first, second] =
+            ["root", "item", "missing", "empty", "one", "two"].map(crate::string::from_str);
+        send_id_id(writer, "initForWritingWithMutableData:", data);
+        // SAFETY: fresh objects and the archiver's own selectors.
+        unsafe {
+            send_void_id_id(writer, "encodeObject:forKey:", first, root);
+            send_void_id_id(writer, "encodeObject:forKey:", second, other);
+            send_void_id_id(writer, "encodeObject:forKey:", std::ptr::null_mut(), empty);
+            send_void(writer, "finishEncoding");
+        }
+        // SAFETY: the finished archive stays immutable until the final release.
+        let archive =
+            Archive::parse(unsafe { collections::data_ref(data.cast()).unwrap() }).unwrap();
+        assert_eq!(archive.top("empty"), Some(Uid(0)));
+        assert!(archive.top("item").is_some());
+        send_id_id(reader, "initForReadingWithData:", data);
+        let read = |key| string_value(send_id_id(reader, "decodeObjectForKey:", key));
+        assert_eq!(read(root).as_deref(), Some("one"));
+        assert_eq!(read(other).as_deref(), Some("two"));
+        assert_eq!(read(empty), None);
+        assert_eq!(read(absent), None);
+        for object in [
+            reader, writer, data, root, other, absent, empty, first, second,
+        ] {
+            objc::arc::release(object);
+        }
+    }
+
+    #[test]
+    fn top_keys_sharing_a_mutable_array_observe_the_same_mutations() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let writer = objc::object::create_instance(class(c"NSKeyedArchiver"), 0);
+        let reader = objc::object::create_instance(class(c"NSKeyedUnarchiver"), 0);
+        let data = collections::new_data(Vec::new()) as Id;
+        let array = collections::new_array(&[], Policy::from_type_callbacks(), true) as Id;
+        let [key_a, key_b, item] = ["a", "b", "item"].map(crate::string::from_str);
+        send_id_id(writer, "initForWritingWithMutableData:", data);
+        // SAFETY: fresh objects and the archiver's own selectors.
+        unsafe {
+            send_void_id_id(writer, "encodeObject:forKey:", array, key_a);
+            send_void_id_id(writer, "encodeObject:forKey:", array, key_b);
+            send_void(writer, "finishEncoding");
+        }
+        send_id_id(reader, "initForReadingWithData:", data);
+        let a = send_id_id(reader, "decodeObjectForKey:", key_a);
+        let b = send_id_id(reader, "decodeObjectForKey:", key_b);
+        assert!(!a.is_null());
+        assert_eq!(a, b);
+        // SAFETY: -[NSMutableArray addObject:] takes one id and returns void.
+        unsafe { objc::msg_send!(a, objc::sel::get("addObject:"), item => Id; ()) };
+        assert_eq!(send_id(b, "firstObject"), item);
+        objc::arc::release(reader);
+        assert_eq!(send_id(b, "firstObject"), item);
+        objc::arc::pool_pop(pool);
+        for object in [writer, data, array, key_a, key_b, item] {
+            objc::arc::release(object);
+        }
+    }
+
+    #[test]
+    fn a_nested_uid_is_shared_only_within_one_reading_session() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let reader = objc::object::create_instance(class(c"NSKeyedUnarchiver"), 0);
+        let child = collections::new_array(&[], Policy::from_type_callbacks(), true);
+        let parent = collections::new_array(&[child], Policy::from_type_callbacks(), false);
+        let bytes = archive_entries(
+            [
+                ("parent".to_owned(), parent as Id),
+                ("child".to_owned(), child as Id),
+            ],
+            &ClassNameMap::new(),
+        )
+        .unwrap();
+        let data = collections::new_data(bytes) as Id;
+        let [parent_key, child_key] = ["parent", "child"].map(crate::string::from_str);
+        send_id_id(reader, "initForReadingWithData:", data);
+        let pool = objc::arc::pool_push();
+        let outer = send_id_id(reader, "decodeObjectForKey:", parent_key);
+        let nested = send_id(outer, "firstObject");
+        assert!(!nested.is_null());
+        objc::arc::pool_pop(pool);
+
+        let pool = objc::arc::pool_push();
+        let direct = send_id_id(reader, "decodeObjectForKey:", child_key);
+        assert_eq!(direct, nested);
+        send_id_id(reader, "initForReadingWithData:", data);
+        let fresh = send_id_id(reader, "decodeObjectForKey:", child_key);
+        assert!(!fresh.is_null());
+        assert_ne!(fresh, direct);
+        objc::arc::pool_pop(pool);
+        for object in [
+            reader,
+            data,
+            parent_key,
+            child_key,
+            parent as Id,
+            child as Id,
+        ] {
+            objc::arc::release(object);
+        }
+    }
+
+    #[test]
+    fn instance_archiver_writes_with_its_own_class_name_mapping() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let _guard = ArchiverMappingsGuard;
+        let archiver_class = class(c"NSKeyedArchiver");
+        let archiver = class_id(archiver_class);
+        let date = class(c"NSDate");
+
+        // A class-level mapping, which the class convenience path uses.
+        archiver_set_class_name(archiver, "setClassName:forClass:", date, Some("GlobalDate"));
+
+        let instance = objc::object::create_instance(archiver_class, 0);
+        let data = collections::new_data(Vec::new()) as Id;
+        let date_object = corefoundation::propertylist::object_from_value(&Value::Date(1234.5))
+            .expect("an NSDate") as Id;
+        let key = crate::string::from_str("root");
+        // The instance's own mapping differs from the class-level one.
+        archiver_set_class_name(
+            instance,
+            "setClassName:forClass:",
+            date,
+            Some("InstanceDate"),
+        );
+        // SAFETY: fresh objects and the archiver's own selectors.
+        unsafe {
+            send_id_id(instance, "initForWritingWithMutableData:", data);
+            send_void_id_id(instance, "encodeObject:forKey:", date_object, key);
+            send_void(instance, "finishEncoding");
+        }
+
+        // SAFETY: the archiver's own mutable data.
+        let bytes = unsafe { collections::data_ref(data as CFTypeRef) }.expect("archived bytes");
+        let parsed = Archive::parse(bytes).expect("a keyed archive");
+        let root = parsed.root().expect("a root");
+        assert_eq!(parsed.class_name(root), Some("InstanceDate"));
+
+        // The class convenience path reads only the class-level map.
+        let class_bytes = archive(date_object).expect("an archive");
+        let class_parsed = Archive::parse(&class_bytes).expect("a keyed archive");
+        let class_root = class_parsed.root().expect("a root");
+        assert_eq!(class_parsed.class_name(class_root), Some("GlobalDate"));
+
+        objc::arc::release(key);
+        objc::arc::release(date_object);
+        objc::arc::release(data);
+        objc::arc::release(instance);
+    }
+
+    #[test]
+    fn instance_unarchiver_reads_with_its_own_class_mapping() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let _archiver_guard = ArchiverMappingsGuard;
+        let _unarchiver_guard = UnarchiverMappingsGuard;
+        let date = class(c"NSDate");
+        let archiver = class_id(class(c"NSKeyedArchiver"));
+        let unarchiver_class = class(c"NSKeyedUnarchiver");
+
+        // An archive whose root declares "RosemaryDate".
+        archiver_set_class_name(
+            archiver,
+            "setClassName:forClass:",
+            date,
+            Some("RosemaryDate"),
+        );
+        let date_object = corefoundation::propertylist::object_from_value(&Value::Date(1234.5))
+            .expect("an NSDate") as Id;
+        let bytes = archive(date_object).expect("an archive");
+        archiver_set_class_name(archiver, "setClassName:forClass:", date, None);
+
+        // With no mapping the class-level unarchiver refuses the name.
+        assert!(unarchive(&bytes, &allowed(&["NSDate"])).is_err());
+
+        let instance = objc::object::create_instance(unarchiver_class, 0);
+        let data = collections::new_data(bytes.clone()) as Id;
+        let key = crate::string::from_str("root");
+        unarchiver_set_class(
+            instance,
+            "setClass:forClassName:",
+            Some(date),
+            Some("RosemaryDate"),
+        );
+        // SAFETY: fresh objects and the unarchiver's own selectors.
+        unsafe {
+            send_id_id(instance, "initForReadingWithData:", data);
+            let decoded = send_id_id(instance, "decodeObjectForKey:", key);
+            assert_eq!(value_of(decoded), Value::Date(1234.5));
+            send_void(instance, "finishDecoding");
+        }
+
+        // The class-level path still cannot resolve the name.
+        assert!(unarchive(&bytes, &allowed(&["NSDate"])).is_err());
+
+        objc::arc::release(key);
+        objc::arc::release(date_object);
+        objc::arc::release(data);
+        objc::arc::release(instance);
     }
 }

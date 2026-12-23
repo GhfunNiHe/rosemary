@@ -2481,16 +2481,23 @@ pub unsafe extern "C" fn CFArrayBSearchValues(
     ) else {
         return NOT_FOUND;
     };
-    let Some(values) = (unsafe { collections::array_view(array) })
-        .and_then(|a| a.values.get(start..end).map(ToOwned::to_owned))
+    let Some(length) = (unsafe { collections::array_view(array) })
+        .and_then(|a| a.values.get(start..end).map(|values| values.len()))
     else {
         return NOT_FOUND;
     };
-    let (mut low, mut high) = (0usize, values.len());
+    let (mut low, mut high) = (0usize, length);
     while low < high {
         let mid = low + (high - low) / 2;
+        // End the shared borrow before guest code runs: a comparator may mutate
+        // the array, and retaining the whole slice would make that undefined.
+        let Some(element) = (unsafe { collections::array_view(array) })
+            .and_then(|a| a.values.get(start + mid).copied())
+        else {
+            return NOT_FOUND;
+        };
         // SAFETY: `comparator` is supplied by the caller with this signature.
-        match unsafe { comparator(values[mid], value, context) }.cmp(&0) {
+        match unsafe { darwin::call_as_darwin!(comparator(element, value, context)) }.cmp(&0) {
             std::cmp::Ordering::Less => low = mid + 1,
             std::cmp::Ordering::Greater => high = mid,
             std::cmp::Ordering::Equal => return start as CFIndex + mid as CFIndex,
@@ -3092,14 +3099,14 @@ pub unsafe extern "C" fn CFDataCreateCopy(allocator: CFAllocatorRef, data: CFTyp
     }
     // silence clippy warning on non-macos
     let _ = allocator;
-    let Some(bytes) = (unsafe { collections::data(data) }) else {
+    let Some(bytes) = (unsafe { collections::data_ref(data) }) else {
         return std::ptr::null();
     };
-    collections::new_data(bytes.clone())
+    collections::new_data(bytes.to_vec())
 }
 
 pub unsafe extern "C" fn CFDataGetLength(data: CFTypeRef) -> CFIndex {
-    unsafe { collections::data(data) }.map_or(0, |d| d.len() as CFIndex)
+    unsafe { collections::data_ref(data) }.map_or(0, |d| d.len() as CFIndex)
 }
 
 /// The bytes, and for an empty `CFData` a readable byte rather than Rust's.
@@ -3473,7 +3480,7 @@ pub unsafe extern "C" fn CFArrayAppendArray(
 
 pub unsafe extern "C" fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8 {
     static EMPTY: u8 = 0;
-    unsafe { collections::data(data) }.map_or(std::ptr::null(), |d| match d.is_empty() {
+    unsafe { collections::data_ref(data) }.map_or(std::ptr::null(), |d| match d.is_empty() {
         true => &raw const EMPTY,
         false => d.as_ptr(),
     })
@@ -3990,7 +3997,7 @@ pub unsafe extern "C" fn CFURLCreateCopyDeletingPathExtension(
     let Some(url) = (unsafe { crate::url::as_url(url) }) else {
         return std::ptr::null();
     };
-    crate::url::new(&url.deleting_path_extension())
+    url.copy_deleting_path_extension()
 }
 
 /// Add URL percent escapes while preserving the caller-selected exceptions.

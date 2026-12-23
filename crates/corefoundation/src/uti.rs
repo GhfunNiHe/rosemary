@@ -2,10 +2,19 @@
 //! extensions. CoreServices' UTType API answers from this table, and so do
 //! URL type identifiers here, so the two cannot disagree.
 //!
-//! Only a table of the common types; Launch Services' database of every
-//! installed application's declarations has no counterpart here. A tag the
-//! table lacks gets a dynamic identifier, as Apple's does, which converts back
-//! to the tag it came from.
+//! CoreServices can supply the main bundle's extensions without a dependency
+//! cycle. Tags with no declaration get reversible dynamic identifiers.
+
+use crate::string::encoding;
+
+/// Called only for extensions not in the system table.
+pub type ExtensionResolver = fn(&str) -> Option<String>;
+static EXTENSION_RESOLVER: std::sync::OnceLock<ExtensionResolver> = std::sync::OnceLock::new();
+
+/// Install the process-wide resolver, not a snapshot of the main bundle.
+pub fn register_extension_resolver(resolver: ExtensionResolver) {
+    EXTENSION_RESOLVER.get_or_init(|| resolver);
+}
 
 /// `kUTTagClassMIMEType`, `kUTTagClassFilenameExtension` and `kUTTagClassOSType`
 /// - the same characters published by the framework string globals, which is
@@ -75,9 +84,22 @@ const OS_TYPES: &[(&str, &str)] = &[
     ("com.apple.quicktime-movie", "MooV"),
 ];
 
-/// The prefix of an identifier made up for a tag the table lacks. Apple's
-/// encode the tag opaquely after `dyn.`; this one keeps it readable.
+/// The prefix of an identifier made up for a tag the table lacks.
 pub const DYNAMIC: &str = "dyn.rosemary.";
+const DYNAMIC_OSTYPE: &str = "dyn.rosemary.ostype.";
+
+// UTI comparison folds ASCII case, but OSType bytes are case-sensitive.
+fn dynamic_ostype(tag: &str) -> Option<String> {
+    let mut units = tag.encode_utf16();
+    let mut bytes = [0; size_of::<u32>()];
+    for byte in &mut bytes {
+        *byte = crate::eightbit::encode(units.next()?, encoding::MAC_ROMAN)?;
+    }
+    if units.next().is_some() {
+        return None;
+    }
+    Some(format!("{DYNAMIC_OSTYPE}{:08x}", u32::from_be_bytes(bytes)))
+}
 
 pub fn column(tag_class: &str) -> Option<fn(&Row) -> &'static str> {
     match tag_class {
@@ -95,7 +117,7 @@ pub fn identifier_for(tag_class: &str, tag: &str) -> Option<String> {
             .iter()
             .find(|(_, code)| *code == tag)
             .map(|(id, _)| (*id).to_string());
-        return Some(found.unwrap_or_else(|| format!("{DYNAMIC}{tag_class}.{tag}")));
+        return found.or_else(|| dynamic_ostype(tag));
     }
     let of = column(tag_class)?;
     let tag = tag.to_ascii_lowercase();
@@ -106,25 +128,39 @@ pub fn identifier_for(tag_class: &str, tag: &str) -> Option<String> {
         .iter()
         .find(|t| !of(t).is_empty() && of(t) == tag)
         .or_else(|| {
+            if tag_class != MIME_TYPE {
+                return None;
+            }
             let bare = tag.split(';').next().unwrap_or_default().trim();
-            (!bare.is_empty())
-                .then(|| TYPES.iter().find(|t| !of(t).is_empty() && of(t) == bare))
-                .flatten()
+            TYPES.iter().find(|t| !of(t).is_empty() && of(t) == bare)
         })
-        .map(|t| t.0.to_string());
+        .map(|t| t.0.to_string())
+        .or_else(|| {
+            if tag_class != FILENAME_EXTENSION {
+                return None;
+            }
+            EXTENSION_RESOLVER.get()?(&tag)
+        });
     Some(found.unwrap_or_else(|| format!("{DYNAMIC}{tag_class}.{tag}")))
 }
 
 pub fn tag_for(identifier: &str, tag_class: &str) -> Option<String> {
     if tag_class == OS_TYPE {
-        if let Some((_, code)) = OS_TYPES.iter().find(|(id, _)| *id == identifier) {
+        if let Some((_, code)) = OS_TYPES
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(identifier))
+        {
             return Some((*code).to_string());
         }
-        return identifier
-            .strip_prefix(DYNAMIC)?
-            .strip_prefix(tag_class)?
-            .strip_prefix('.')
-            .map(str::to_string);
+        let identifier = identifier.to_ascii_lowercase();
+        let hex = identifier.strip_prefix(DYNAMIC_OSTYPE)?;
+        const HEX_DIGITS: usize = size_of::<u32>() * 2;
+        if hex.len() != HEX_DIGITS || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bytes = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+        let units = crate::eightbit::decode_all(&bytes, encoding::MAC_ROMAN)?;
+        return String::from_utf16(&units).ok();
     }
     let of = column(tag_class)?;
     if let Some(t) = TYPES
@@ -162,6 +198,31 @@ mod tests {
             tag_for("public.png", FILENAME_EXTENSION).as_deref(),
             Some("png")
         );
+    }
+
+    #[test]
+    fn dynamic_ostypes_preserve_mac_roman_bytes_under_uti_case_folding() {
+        for (tag, hex) in [
+            ("XyZa", "58795a61"),
+            ("xyza", "78797a61"),
+            ("MS\u{2122}\u{2026}", "4d53aac9"),
+            ("\0\0\0\0", "00000000"),
+        ] {
+            let id = identifier_for(OS_TYPE, tag).unwrap();
+            assert_eq!(id, format!("dyn.rosemary.ostype.{hex}"));
+            assert_eq!(
+                tag_for(&id.to_ascii_uppercase(), OS_TYPE).as_deref(),
+                Some(tag)
+            );
+        }
+        for malformed in ["123", "123456789", "+1234567", "nothexzz"] {
+            assert_eq!(
+                tag_for(&format!("{DYNAMIC_OSTYPE}{malformed}"), OS_TYPE),
+                None
+            );
+        }
+        assert_eq!(identifier_for(OS_TYPE, "ABC"), None);
+        assert_eq!(identifier_for(OS_TYPE, "ABCDE"), None);
     }
 
     #[test]

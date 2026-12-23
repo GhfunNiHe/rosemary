@@ -166,51 +166,107 @@ impl Contents {
         percent_decode(trim_trailing_slash(self.encoded_path()), b"/\0")
     }
 
-    pub fn path_extension(&self) -> Option<String> {
-        let source = self
-            .reference_target
+    fn extension_source(&self) -> &str {
+        self.reference_target
             .as_deref()
             .or(self.relative.as_deref())
-            .unwrap_or(&self.text);
-        let source = Contents::bare(source);
-        let path = source.encoded_path();
-        let path = path.strip_suffix('/').unwrap_or(path);
-        let component = percent_decode(path.rsplit('/').next().unwrap_or_default(), b"");
-        let (stem, extension) = component.rsplit_once('.')?;
-        if stem.is_empty()
-            || extension.is_empty()
-            || extension.chars().any(|character| {
-                matches!(
-                    character,
-                    ' ' | '/'
-                        | '\u{061c}'
-                        | '\u{200e}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-            })
-        {
-            return None;
-        }
-        Some(extension.to_string())
+            .unwrap_or(&self.text)
     }
 
-    /// Delete only the final extension, preserving the other URL components.
-    pub fn deleting_path_extension(&self) -> String {
-        let range = self.path_range();
-        let path = &self.text[range.clone()];
-        let trimmed = path.trim_end_matches('/');
+    /// Return the decoded extension and its raw removal range in the source URL.
+    ///
+    /// Keeping the range in the encoded source makes copy/delete operations
+    /// agree for escaped dots and separators while preserving query/fragment.
+    fn path_extension_info(&self) -> Option<(String, std::ops::Range<usize>)> {
+        let source = self.extension_source();
+        let parsed = Contents::bare(source);
+        let path_range = parsed.path_range();
+        let path = &source[path_range.clone()];
+        let trimmed_end = path.strip_suffix('/').unwrap_or(path).len();
+        let trimmed = &path[..trimmed_end];
         let component_start = trimmed.rfind('/').map_or(0, |slash| slash + 1);
         let component = &trimmed[component_start..];
-        let Some(dot) = component
-            .rfind('.')
-            .filter(|dot| *dot > 0 && *dot + 1 < component.len())
-        else {
-            return self.text.clone();
+        if component.is_empty() {
+            return None;
+        }
+
+        let mut decoded = Vec::with_capacity(component.len());
+        let mut dot = None;
+        let bytes = component.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let raw_start = at;
+            let (byte, raw_end) = if bytes[at] == b'%' && at + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[at + 1..at + 3]).ok();
+                match hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                    Some(byte) => (byte, at + 3),
+                    None => (bytes[at], at + 1),
+                }
+            } else {
+                (bytes[at], at + 1)
+            };
+            if byte == b'.' {
+                dot = Some((decoded.len(), raw_start));
+            }
+            decoded.push((byte, raw_start, raw_end));
+            at = raw_end;
+        }
+        let Some((dot_byte, dot_start)) = dot else {
+            return None;
         };
-        let dot = range.start + component_start + dot;
-        let end = range.start + trimmed.len();
-        format!("{}{}", &self.text[..dot], &self.text[end..])
+        if dot_byte == 0 || dot_byte + 1 == decoded.len() {
+            return None;
+        }
+        let extension_bytes: Vec<u8> = decoded[dot_byte + 1..]
+            .iter()
+            .map(|(byte, _, _)| *byte)
+            .collect();
+        let extension = String::from_utf8_lossy(&extension_bytes);
+        if extension.chars().any(|character| {
+            matches!(
+                character,
+                ' ' | '/'
+                    | '\u{061c}'
+                    | '\u{200e}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        }) {
+            return None;
+        }
+        let range_start = path_range.start + component_start + dot_start;
+        let range_end = path_range.start + component_start + component.len();
+        Some((extension.into_owned(), range_start..range_end))
+    }
+
+    pub fn path_extension(&self) -> Option<String> {
+        self.path_extension_info().map(|(extension, _)| extension)
+    }
+
+    /// The edited source spelling: target, relative reference or absolute URL.
+    pub fn deleting_path_extension(&self) -> String {
+        let mut source = self.extension_source().to_owned();
+        if let Some((_, extension)) = self.path_extension_info() {
+            source.replace_range(extension, "");
+        }
+        source
+    }
+
+    pub(crate) fn copy_deleting_path_extension(&self) -> CFTypeRef {
+        let edited = self.deleting_path_extension();
+        if self.reference_target.is_some() {
+            return with_reference_target(&self.text, Some(edited));
+        }
+        if let Some(relative) = &self.relative {
+            // A query or fragment alone must not remove an inherited extension.
+            let absolute = if relative == &edited {
+                self.text.clone()
+            } else {
+                Contents::bare(&self.text).deleting_path_extension()
+            };
+            return new_relative(&absolute, &edited, self.base);
+        }
+        new(&edited)
     }
 }
 
@@ -312,6 +368,10 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: objc::sel::Sel) {
 
 /// A URL holding `text`, owned by the caller.
 pub fn new(text: &str) -> CFTypeRef {
+    with_reference_target(text, None)
+}
+
+fn with_reference_target(text: &str, reference_target: Option<String>) -> CFTypeRef {
     // SAFETY: `Body` begins with `isa` and is the layout `class` was registered
     // with.
     let body: *mut Body = unsafe { crate::base::allocate(class()) };
@@ -320,6 +380,7 @@ pub fn new(text: &str) -> CFTypeRef {
     }
     let contents = Contents {
         string: crate::string::from_bytes(text.as_bytes(), false),
+        reference_target,
         ..Contents::bare(text)
     };
     // SAFETY: a live instance whose second word is ours to fill in.
@@ -352,31 +413,13 @@ pub fn new_relative(absolute: &str, relative: &str, base: CFTypeRef) -> CFTypeRe
 /// made from `text` alone would say `file:///.file/id=…` and report the path
 /// `/…/id=…` instead of the file's own, so the target is carried over.
 pub fn copy(contents: &Contents) -> CFTypeRef {
-    let url = new(&contents.text);
-    // SAFETY: `url` is a URL `new` just made, with live contents.
-    unsafe {
-        if let Some(body) = (url as *mut Body).as_mut()
-            && let Some(copied) = body.contents.as_mut()
-        {
-            copied.reference_target = contents.reference_target.clone();
-        }
-    }
-    url
+    with_reference_target(&contents.text, contents.reference_target.clone())
 }
 
 /// A file reference URL naming the file at `target` (a file URL's text).
 // FIXME (ACCURACY): The cached path does not follow renames or survive serialization.
 pub fn new_file_reference(id: &str, target: &str) -> CFTypeRef {
-    let url = new(&format!("file:///.file/id={id}"));
-    // SAFETY: `url` is a URL `new` just made, with live contents.
-    unsafe {
-        if let Some(body) = (url as *mut Body).as_mut()
-            && let Some(contents) = body.contents.as_mut()
-        {
-            contents.reference_target = Some(target.to_string());
-        }
-    }
-    url
+    with_reference_target(&format!("file:///.file/id={id}"), Some(target.to_owned()))
 }
 
 /// A path spelled for a URL: reserved bytes percent-escaped.
@@ -455,6 +498,88 @@ mod tests {
                 assert_eq!(actual.as_deref(), expected, "{text}");
                 crate::api::CFRelease(extension);
                 crate::api::CFRelease(url);
+            }
+        }
+    }
+
+    #[test]
+    fn deleting_extension_uses_the_same_encoded_range_and_keeps_suffixes() {
+        crate::bootstrap();
+        for (text, expected) in [
+            (
+                "https://example.com/report%2Edocx?download=1#part",
+                "https://example.com/report?download=1#part",
+            ),
+            (
+                "https://example.com/name.txt%2Fmore?x=1",
+                "https://example.com/name.txt%2Fmore?x=1",
+            ),
+            (
+                "https://example.com/archive.zip/",
+                "https://example.com/archive/",
+            ),
+        ] {
+            let url = new(text);
+            assert_eq!(deleting_path_extension_from(url), expected, "{text}");
+            unsafe { crate::api::CFRelease(url) };
+        }
+    }
+
+    fn deleting_path_extension_from(url: CFTypeRef) -> String {
+        unsafe { as_url(url) }
+            .expect("URL")
+            .deleting_path_extension()
+    }
+
+    #[test]
+    fn deleting_a_relative_extension_keeps_the_base_and_suffix() {
+        crate::bootstrap();
+        let base = new("https://example.com/docs/base.txt");
+        for (relative, absolute, edited, resolved) in [
+            ("child.md?x#y", "child.md?x#y", "child?x#y", "child?x#y"),
+            ("a%2Eb%2Emd/", "a%2Eb%2Emd/", "a%2Eb/", "a%2Eb/"),
+            ("#part", "base.txt#part", "#part", "base.txt#part"),
+        ] {
+            let url = new_relative(
+                &format!("https://example.com/docs/{absolute}"),
+                relative,
+                base,
+            );
+            // SAFETY: the copied URL retains the base independently of `url`.
+            unsafe {
+                let copy = crate::api::CFURLCreateCopyDeletingPathExtension(std::ptr::null(), url);
+                crate::api::CFRelease(url);
+                let contents = as_url(copy).unwrap();
+                assert_eq!(contents.base(), base);
+                assert_eq!(contents.relative.as_deref(), Some(edited));
+                assert_eq!(
+                    contents.text,
+                    format!("https://example.com/docs/{resolved}")
+                );
+                crate::api::CFRelease(copy);
+            }
+        }
+        unsafe { crate::api::CFRelease(base) };
+    }
+
+    #[test]
+    fn deleting_a_reference_extension_edits_the_target_not_the_id() {
+        crate::bootstrap();
+        for (target, expected) in [
+            ("file:///tmp/report%2Edocx?x#y", "file:///tmp/report?x#y"),
+            ("file:///tmp/report", "file:///tmp/report"),
+        ] {
+            let url = new_file_reference("123.456", target);
+            // SAFETY: the copy owns both the reference spelling and its target.
+            unsafe {
+                let copy = crate::api::CFURLCreateCopyDeletingPathExtension(std::ptr::null(), url);
+                crate::api::CFRelease(url);
+                let contents = as_url(copy).unwrap();
+                assert_eq!(contents.text, "file:///.file/id=123.456");
+                assert_eq!(contents.reference_target.as_deref(), Some(expected));
+                assert_eq!(contents.file_path().as_deref(), Some("/tmp/report"));
+                assert_eq!(crate::api::CFURLCanBeDecomposed(copy), 0);
+                crate::api::CFRelease(copy);
             }
         }
     }

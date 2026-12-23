@@ -11,8 +11,8 @@ use objc::class::Class;
 use crate::cf::{self, Retained};
 
 use super::types::{
-    K_PM_LANDSCAPE, K_PM_PORTRAIT, K_PM_REVERSE_LANDSCAPE, OSStatus, PARAM_ERR, PMPaperMargins,
-    PMRect, PMResolution,
+    K_PM_LANDSCAPE, K_PM_PORTRAIT, K_PM_REVERSE_LANDSCAPE, K_PM_REVERSE_PORTRAIT, OSStatus,
+    PARAM_ERR, PMPaperMargins, PMRect, PMResolution,
 };
 
 pub(crate) const DEFAULT_PRINTER_ID: &str = "com.apple.rosemary.virtual_printer";
@@ -367,30 +367,137 @@ pub(crate) fn adjusted_paper_rect(paper: &Paper, orientation: u16) -> PMRect {
     }
 }
 
+/// Rotate the sheet margins into the oriented page coordinate system.
+///
+/// Each orientation is a counterclockwise quarter-turn of the previous one:
+/// landscape is one turn, reverse portrait two, reverse landscape three.
+fn oriented_margins(margins: PMPaperMargins, orientation: u16) -> PMPaperMargins {
+    let top = margins.top.max(0.0);
+    let bottom = margins.bottom.max(0.0);
+    let left = margins.left.max(0.0);
+    let right = margins.right.max(0.0);
+    match orientation {
+        K_PM_PORTRAIT => PMPaperMargins {
+            top,
+            bottom,
+            left,
+            right,
+        },
+        K_PM_LANDSCAPE => PMPaperMargins {
+            top: right,
+            bottom: left,
+            left: top,
+            right: bottom,
+        },
+        K_PM_REVERSE_PORTRAIT => PMPaperMargins {
+            top: bottom,
+            bottom: top,
+            left: right,
+            right: left,
+        },
+        K_PM_REVERSE_LANDSCAPE => PMPaperMargins {
+            top: left,
+            bottom: right,
+            left: bottom,
+            right: top,
+        },
+        _ => PMPaperMargins::ZERO,
+    }
+}
+
 pub(crate) fn adjusted_page_rect(paper: &Paper, orientation: u16) -> PMRect {
     let (width, height) = oriented_dimensions(paper, orientation);
-    let margins = paper.margins;
-    let (top, bottom, left, right) = if is_landscape(orientation) {
-        (
-            margins.left.max(0.0),
-            margins.right.max(0.0),
-            margins.top.max(0.0),
-            margins.bottom.max(0.0),
-        )
-    } else {
-        (
-            margins.top.max(0.0),
-            margins.bottom.max(0.0),
-            margins.left.max(0.0),
-            margins.right.max(0.0),
-        )
-    };
-    let top = top.min(height);
-    let left = left.min(width);
+    let margins = oriented_margins(paper.margins, orientation);
+    let top = margins.top.min(height);
+    let left = margins.left.min(width);
     PMRect {
         top,
         left,
-        bottom: (height - bottom).max(top),
-        right: (width - right).max(left),
+        bottom: (height - margins.bottom).max(top),
+        right: (width - margins.right).max(left),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjusted_page_rect_rotates_asymmetric_margins_for_all_orientations() {
+        let margins = PMPaperMargins {
+            top: 10.0,
+            bottom: 20.0,
+            left: 30.0,
+            right: 40.0,
+        };
+        let paper = Paper {
+            printer_id: Retained::null(),
+            id: Retained::null(),
+            name: Retained::null(),
+            width: 500.0,
+            height: 700.0,
+            margins,
+        };
+        let cases = [
+            (
+                K_PM_PORTRAIT,
+                PMRect {
+                    top: 10.0,
+                    left: 30.0,
+                    bottom: 680.0,
+                    right: 460.0,
+                },
+            ),
+            (
+                K_PM_LANDSCAPE,
+                PMRect {
+                    top: 40.0,
+                    left: 10.0,
+                    bottom: 470.0,
+                    right: 680.0,
+                },
+            ),
+            (
+                K_PM_REVERSE_PORTRAIT,
+                PMRect {
+                    top: 20.0,
+                    left: 40.0,
+                    bottom: 690.0,
+                    right: 470.0,
+                },
+            ),
+            (
+                K_PM_REVERSE_LANDSCAPE,
+                PMRect {
+                    top: 30.0,
+                    left: 20.0,
+                    bottom: 460.0,
+                    right: 690.0,
+                },
+            ),
+        ];
+        for (orientation, expected) in cases {
+            assert_eq!(
+                adjusted_page_rect(&paper, orientation),
+                expected,
+                "orientation {orientation}"
+            );
+        }
+        assert_ne!(
+            adjusted_page_rect(&paper, K_PM_PORTRAIT),
+            adjusted_page_rect(&paper, K_PM_REVERSE_PORTRAIT)
+        );
+        assert_ne!(
+            adjusted_page_rect(&paper, K_PM_LANDSCAPE),
+            adjusted_page_rect(&paper, K_PM_REVERSE_LANDSCAPE)
+        );
+        assert_eq!(
+            adjusted_paper_rect(&paper, K_PM_PORTRAIT),
+            adjusted_paper_rect(&paper, K_PM_REVERSE_PORTRAIT)
+        );
+        assert_eq!(
+            adjusted_paper_rect(&paper, K_PM_LANDSCAPE),
+            adjusted_paper_rect(&paper, K_PM_REVERSE_LANDSCAPE)
+        );
     }
 }

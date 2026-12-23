@@ -49,6 +49,8 @@ const POLICY_APPLE_X509_BASIC: &str = "1.2.840.113635.100.1.2";
 
 const OID_X509_V1_ISSUER_NAME: &str = "2.16.840.1.113741.2.1.1.1.5";
 const OID_X509_V1_SUBJECT_NAME: &str = "2.16.840.1.113741.2.1.1.1.8";
+const OID_X509_V1_VALIDITY_NOT_BEFORE: &str = "2.16.840.1.113741.2.1.1.1.13";
+const OID_X509_V1_VALIDITY_NOT_AFTER: &str = "2.16.840.1.113741.2.1.1.1.14";
 const PROPERTY_KEY_TYPE: &str = "type";
 const PROPERTY_KEY_LABEL: &str = "label";
 const PROPERTY_KEY_VALUE: &str = "value";
@@ -650,6 +652,8 @@ fn decode_oid(bytes: &[u8]) -> Option<String> {
 
 const ASN1_TAG_OBJECT_IDENTIFIER: u8 = 0x06;
 const ASN1_TAG_INTEGER: u8 = 0x02;
+const ASN1_TAG_UTC_TIME: u8 = 0x17;
+const ASN1_TAG_GENERALIZED_TIME: u8 = 0x18;
 const ASN1_TAG_BMP_STRING: u8 = 0x1e;
 const ASN1_TAG_UNIVERSAL_STRING: u8 = 0x1c;
 const ASN1_TAG_SEQUENCE: u8 = 0x30;
@@ -746,6 +750,122 @@ fn parse_cert_names(der: &[u8]) -> Option<(Vec<(String, String)>, Vec<(String, S
     ))
 }
 
+/// Days from 1970-01-01 to `y-m-d`, by the standard civil-from-days closed form.
+/// The sign matters: a validity date can precede the epoch.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Whether `year` is a Gregorian leap year.
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// The number of days in `month` of `year`, for a month in `1..=12`.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+    }
+}
+
+/// An ASN.1 `UTCTime`/`GeneralizedTime` as seconds since the Unix epoch. Both
+/// are UTC (`Z`); a certificate's validity is never in a local time zone.
+fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Option<i64> {
+    let digits = std::str::from_utf8(bytes).ok()?.strip_suffix('Z')?;
+    // RFC 5280 requires UTC to the second and forbids fractional seconds, so the
+    // whole value between the tag and `Z` is digits of the expected width.
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| digits.get(range)?.parse::<i64>().ok();
+    let (year, month, day, hour, minute, second) = match tag {
+        // YYMMDDHHMMSS: 00-49 is 20xx, 50-99 is 19xx, as RFC 5280 says.
+        ASN1_TAG_UTC_TIME => {
+            if digits.len() != 12 {
+                return None;
+            }
+            let yy = number(0..2)?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (
+                year,
+                number(2..4)?,
+                number(4..6)?,
+                number(6..8)?,
+                number(8..10)?,
+                number(10..12)?,
+            )
+        }
+        ASN1_TAG_GENERALIZED_TIME => {
+            if digits.len() != 14 {
+                return None;
+            }
+            (
+                number(0..4)?,
+                number(4..6)?,
+                number(6..8)?,
+                number(8..10)?,
+                number(10..12)?,
+                number(12..14)?,
+            )
+        }
+        _ => return None,
+    };
+    if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// Extract `(notBefore, notAfter)` from the TBSCertificate's `Validity`, as
+/// seconds since the Unix epoch.
+fn parse_cert_validity(der: &[u8]) -> Option<(i64, i64)> {
+    let (cert_tag, cert_body, _) = der_tlv(der)?;
+    if cert_tag != ASN1_TAG_SEQUENCE {
+        return None;
+    }
+    let (tbs_tag, mut tbs, _) = der_tlv(cert_body)?;
+    if tbs_tag != ASN1_TAG_SEQUENCE {
+        return None;
+    }
+    // Optional explicit [0] version.
+    if tbs.first().copied() == Some(ASN1_TAG_CONTEXT_CONSTRUCTED_0) {
+        let (_, _, rest) = der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // serialNumber, signature AlgorithmIdentifier, issuer Name.
+    let (_, _, tbs) = der_tlv(tbs)?;
+    let (_, _, tbs) = der_tlv(tbs)?;
+    let (_, _, tbs) = der_tlv(tbs)?;
+    // validity SEQUENCE { notBefore, notAfter }.
+    let (validity_tag, validity_body, _) = der_tlv(tbs)?;
+    if validity_tag != ASN1_TAG_SEQUENCE {
+        return None;
+    }
+    let (nb_tag, nb_bytes, rest) = der_tlv(validity_body)?;
+    let (na_tag, na_bytes, _) = der_tlv(rest)?;
+    Some((
+        parse_asn1_time(nb_tag, nb_bytes)?,
+        parse_asn1_time(na_tag, na_bytes)?,
+    ))
+}
+
 fn cf_string(text: &str) -> CFTypeRef {
     corefoundation::string::from_bytes(text.as_bytes(), false)
 }
@@ -793,10 +913,33 @@ fn name_section_dict(section_oid: &str, rdns: &[(String, String)]) -> CFTypeRef 
     dict
 }
 
+/// One validity entry: `{type: date, label: oid, value: CFDate}`.
+fn date_value_dict(oid: &str, unix_seconds: i64) -> CFTypeRef {
+    let policy_k = corefoundation::callbacks::Policy::from_key_callbacks();
+    let policy_v = corefoundation::callbacks::Policy::from_type_callbacks();
+    let k_type = cf_string(PROPERTY_KEY_TYPE);
+    let v_type = cf_string("date");
+    let k_label = cf_string(PROPERTY_KEY_LABEL);
+    let v_label = cf_string(oid);
+    let k_value = cf_string(PROPERTY_KEY_VALUE);
+    let v_value = foundation::timer::create_date_since_1970(unix_seconds as f64) as CFTypeRef;
+    let dict = corefoundation::collections::new_dictionary(
+        &[(k_type, v_type), (k_label, v_label), (k_value, v_value)],
+        policy_k,
+        policy_v,
+        false,
+    );
+    for obj in [k_type, v_type, k_label, v_label, k_value, v_value] {
+        unsafe { corefoundation::api::CFRelease(obj) };
+    }
+    dict
+}
+
 /// `CFDictionaryRef SecCertificateCopyValues(SecCertificateRef, CFArrayRef, CFErrorRef *)`.
 ///
-/// FIXME (ACCURACY): Only X.509 issuer and subject name sections are populated;
-/// validity dates, serial number, public key, and extensions are omitted.
+/// FIXME (ACCURACY): Only the X.509 issuer and subject name sections and the
+/// validity dates are populated; serial number, public key, and extensions are
+/// omitted.
 ///
 /// # Safety
 ///
@@ -844,6 +987,21 @@ pub unsafe extern "C" fn SecCertificateCopyValues(
         pairs.push((key, value));
         owned.push(key);
         owned.push(value);
+    }
+    if let Some((not_before, not_after)) = parse_cert_validity(der) {
+        for (oid, seconds) in [
+            (OID_X509_V1_VALIDITY_NOT_BEFORE, not_before),
+            (OID_X509_V1_VALIDITY_NOT_AFTER, not_after),
+        ] {
+            if !want(oid) {
+                continue;
+            }
+            let key = cf_string(oid);
+            let value = date_value_dict(oid, seconds);
+            pairs.push((key, value));
+            owned.push(key);
+            owned.push(value);
+        }
     }
     let out = corefoundation::collections::new_dictionary(
         &pairs,
@@ -1472,6 +1630,64 @@ mod tests {
         assert_eq!(decode_attr_string(ASN1_TAG_UNIVERSAL_STRING, &bytes), "AΩ");
     }
 
+    #[test]
+    fn decodes_utc_and_generalized_validity_times() {
+        // UTCTime: two-digit year, 70 = 1970, 50 = 1950, 49 = 2049.
+        assert_eq!(
+            parse_asn1_time(ASN1_TAG_UTC_TIME, b"700101000000Z"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_asn1_time(ASN1_TAG_UTC_TIME, b"500101000000Z"),
+            Some(-631_152_000)
+        );
+        assert_eq!(
+            parse_asn1_time(ASN1_TAG_UTC_TIME, b"200101000000Z"),
+            Some(1_577_836_800)
+        );
+        assert_eq!(
+            parse_asn1_time(ASN1_TAG_UTC_TIME, b"490101000000Z"),
+            Some(2_493_072_000)
+        );
+        // GeneralizedTime: four-digit year; RFC 5280 forbids fractional seconds.
+        assert_eq!(
+            parse_asn1_time(ASN1_TAG_GENERALIZED_TIME, b"20500101000000Z"),
+            Some(2_524_608_000)
+        );
+        assert_eq!(
+            parse_asn1_time(ASN1_TAG_GENERALIZED_TIME, b"20500101000000.75Z"),
+            None
+        );
+        // A local-time suffix is not UTC and must be refused.
+        assert_eq!(
+            parse_asn1_time(ASN1_TAG_UTC_TIME, b"700101000000+0100"),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_range_and_malformed_validity_times() {
+        use ASN1_TAG_GENERALIZED_TIME as GT;
+        use ASN1_TAG_UTC_TIME as UT;
+        // Month outside 1..=12.
+        assert_eq!(parse_asn1_time(GT, b"20501301000000Z"), None);
+        assert_eq!(parse_asn1_time(GT, b"20500001000000Z"), None);
+        // 2023 is not a leap year: February 29 is invalid; 2024 is.
+        assert_eq!(parse_asn1_time(UT, b"230229000000Z"), None);
+        assert_eq!(parse_asn1_time(GT, b"20500229000000Z"), None);
+        assert!(parse_asn1_time(GT, b"20240229000000Z").is_some());
+        // Day beyond the month's length.
+        assert_eq!(parse_asn1_time(GT, b"20500132000000Z"), None);
+        assert_eq!(parse_asn1_time(GT, b"20500431000000Z"), None);
+        // Time fields out of range.
+        assert_eq!(parse_asn1_time(GT, b"20500101240000Z"), None);
+        assert_eq!(parse_asn1_time(GT, b"20500101006000Z"), None);
+        assert_eq!(parse_asn1_time(GT, b"20500101000060Z"), None);
+        // A fractional or otherwise malformed suffix is not silently dropped.
+        assert_eq!(parse_asn1_time(GT, b"20500101000000.junkZ"), None);
+        assert_eq!(parse_asn1_time(GT, b"20500101000000.Z"), None);
+    }
+
     /// Every anchor reads back as the bytes it was made from, through both
     /// spellings of the question.
     #[test]
@@ -1555,6 +1771,78 @@ mod tests {
                 corefoundation::api::CFRelease(obj);
             }
         }
+    }
+
+    #[test]
+    fn certificate_values_report_validity_dates() {
+        objc::bootstrap();
+        foundation::bootstrap();
+        let pool = objc::arc::pool_push();
+        let der = self_signed();
+        let data = data(&der);
+        // SAFETY: live CoreFoundation objects this test made.
+        unsafe {
+            let certificate = SecCertificateCreateWithData(std::ptr::null(), data);
+            assert!(!certificate.is_null());
+            let mut err = std::ptr::null();
+            let values = SecCertificateCopyValues(certificate, std::ptr::null(), &mut err);
+            assert!(!values.is_null());
+            assert!(err.is_null());
+            let mut bounds = [0f64; 2];
+            for (index, oid) in [
+                OID_X509_V1_VALIDITY_NOT_BEFORE,
+                OID_X509_V1_VALIDITY_NOT_AFTER,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let key = cf_string(oid);
+                let entry = corefoundation::api::CFDictionaryGetValue(values, key);
+                assert!(!entry.is_null(), "missing {oid}");
+                let type_key = cf_string(PROPERTY_KEY_TYPE);
+                let kind = corefoundation::api::CFDictionaryGetValue(entry, type_key);
+                assert_eq!(
+                    corefoundation::string::as_string(kind)
+                        .expect("type")
+                        .utf8(),
+                    b"date"
+                );
+                let val_key = cf_string(PROPERTY_KEY_VALUE);
+                let date = corefoundation::api::CFDictionaryGetValue(entry, val_key);
+                bounds[index] = foundation::timer::interval_since_1970(date as objc::object::Id)
+                    .expect("a CFDate");
+                corefoundation::api::CFRelease(key);
+                corefoundation::api::CFRelease(type_key);
+                corefoundation::api::CFRelease(val_key);
+            }
+            assert!(bounds[0] <= bounds[1], "notBefore must not follow notAfter");
+            // Filtering by keys keeps only the requested entry.
+            let only_before = cf_string(OID_X509_V1_VALIDITY_NOT_BEFORE);
+            let filter = corefoundation::collections::new_array(
+                &[only_before],
+                corefoundation::callbacks::Policy::from_type_callbacks(),
+                false,
+            );
+            let filtered = SecCertificateCopyValues(certificate, filter, std::ptr::null_mut());
+            assert!(!filtered.is_null());
+            let before_key = cf_string(OID_X509_V1_VALIDITY_NOT_BEFORE);
+            let after_key = cf_string(OID_X509_V1_VALIDITY_NOT_AFTER);
+            assert!(!corefoundation::api::CFDictionaryGetValue(filtered, before_key).is_null());
+            assert!(corefoundation::api::CFDictionaryGetValue(filtered, after_key).is_null());
+            for obj in [
+                before_key,
+                after_key,
+                only_before,
+                filter,
+                filtered,
+                values,
+                certificate,
+                data,
+            ] {
+                corefoundation::api::CFRelease(obj);
+            }
+        }
+        objc::arc::pool_pop(pool);
     }
 
     #[test]

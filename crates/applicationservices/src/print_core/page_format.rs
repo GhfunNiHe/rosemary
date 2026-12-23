@@ -1,9 +1,11 @@
 //! Page format and paper objects (`PMPageFormat.h`, `PMPaper.h`).
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 use corefoundation::base::CFTypeRef;
 use corefoundation::boxed;
+use corefoundation::plist::{self, Value};
 
 use crate::cf::{self, Retained};
 
@@ -15,8 +17,30 @@ use super::types::{
 };
 
 const K_CG_IMAGE_ALPHA_LAST: u32 = 3;
-const FORMAT_TAG: &str = "<PMPageFormat ";
-const FORMAT_END: &str = "/>";
+
+/// `PMDataFormat` values from `PMPageFormat.h`.
+const K_PM_DATA_FORMAT_XML_DEFAULT: u32 = 0;
+const K_PM_DATA_FORMAT_XML_MINIMAL: u32 = 1;
+const K_PM_DATA_FORMAT_XML_COMPRESSED: u32 = 2;
+
+/// `PMErrors.h` codes outside `types.rs`.
+const K_PM_NOT_IMPLEMENTED: OSStatus = -30883;
+const K_PM_VALUE_OUT_OF_RANGE: OSStatus = -30905;
+
+const PM_PAGE_FORMAT_VERSION: &str = "PMPageFormatVersion";
+const PM_ORIENTATION: &str = "PMOrientation";
+const PM_SCALE: &str = "PMScale";
+const PM_PAPER_WIDTH: &str = "PMPaperWidth";
+const PM_PAPER_HEIGHT: &str = "PMPaperHeight";
+const PM_PAPER_MARGINS: &str = "PMPaperMargins";
+const PM_PAPER_ID: &str = "PMPaperID";
+const PM_PAPER_NAME: &str = "PMPaperName";
+const PM_PRINTER_ID: &str = "PMPrinterID";
+const PM_EXTENDED_DATA: &str = "PMExtendedData";
+const PM_CREATOR: &str = "PMCreator";
+const PM_DATA: &str = "PMData";
+const PAGE_FORMAT_VERSION: i64 = 1;
+const MARGIN_COUNT: usize = 4;
 
 /// `OSStatus PMCreatePageFormat(PMPageFormat *pageFormat)`
 pub(crate) unsafe extern "C" fn PMCreatePageFormat(page_format_out: *mut CFTypeRef) -> OSStatus {
@@ -380,11 +404,7 @@ pub(crate) unsafe extern "C" fn PMPaperCreateLocalizedName(
     NO_ERR
 }
 
-fn format_number(value: f64) -> String {
-    value.to_string()
-}
-
-fn encode_page_format(format: &PageFormat, paper: &Paper) -> String {
+fn encode_page_format(format: &PageFormat, paper: &Paper) -> Value {
     let id = cf::string_utf8(paper.id.as_ptr()).unwrap_or_default();
     let name = cf::string_utf8(paper.name.as_ptr()).unwrap_or_default();
     let printer_id = cf::string_utf8(paper.printer_id.as_ptr()).unwrap_or_default();
@@ -394,67 +414,280 @@ fn encode_page_format(format: &PageFormat, paper: &Paper) -> String {
         .map(|(creator, data)| (*creator, data.as_slice()))
         .collect();
     extended.sort_by_key(|(creator, _)| *creator);
-    let extended = extended
-        .iter()
-        .map(|(creator, data)| format!("{creator}:{}", cf::hex_encode(data)))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{FORMAT_TAG}version=\"1\" width=\"{}\" height=\"{}\" top=\"{}\" bottom=\"{}\" left=\"{}\" right=\"{}\" orientation=\"{}\" scale=\"{}\" id=\"{}\" name=\"{}\" printer_id=\"{}\" extended=\"{}\"{FORMAT_END}",
-        format_number(paper.width),
-        format_number(paper.height),
-        format_number(paper.margins.top),
-        format_number(paper.margins.bottom),
-        format_number(paper.margins.left),
-        format_number(paper.margins.right),
-        format.orientation,
-        format_number(format.scale),
-        cf::hex_encode(id.as_bytes()),
-        cf::hex_encode(name.as_bytes()),
-        cf::hex_encode(printer_id.as_bytes()),
-        extended,
+    let mut dict = BTreeMap::new();
+    dict.insert(
+        PM_PAGE_FORMAT_VERSION.into(),
+        Value::Integer(PAGE_FORMAT_VERSION),
+    );
+    dict.insert(
+        PM_ORIENTATION.into(),
+        Value::Integer(i64::from(format.orientation)),
+    );
+    dict.insert(PM_SCALE.into(), Value::Real(format.scale));
+    dict.insert(PM_PAPER_WIDTH.into(), Value::Real(paper.width));
+    dict.insert(PM_PAPER_HEIGHT.into(), Value::Real(paper.height));
+    dict.insert(
+        PM_PAPER_MARGINS.into(),
+        Value::Array(vec![
+            Value::Real(paper.margins.top),
+            Value::Real(paper.margins.bottom),
+            Value::Real(paper.margins.left),
+            Value::Real(paper.margins.right),
+        ]),
+    );
+    dict.insert(PM_PAPER_ID.into(), Value::String(id));
+    dict.insert(PM_PAPER_NAME.into(), Value::String(name));
+    dict.insert(PM_PRINTER_ID.into(), Value::String(printer_id));
+    let entries: Vec<Value> = extended
+        .into_iter()
+        .map(|(creator, data)| {
+            let mut entry = BTreeMap::new();
+            entry.insert(PM_CREATOR.into(), Value::Integer(i64::from(creator)));
+            entry.insert(
+                PM_DATA.into(),
+                Value::Array(
+                    data.iter()
+                        .map(|&byte| Value::Integer(i64::from(byte)))
+                        .collect(),
+                ),
+            );
+            Value::Dictionary(entry)
+        })
+        .collect();
+    if !entries.is_empty() {
+        dict.insert(PM_EXTENDED_DATA.into(), Value::Array(entries));
+    }
+    Value::Dictionary(dict)
+}
+
+/// Characters XML 1.0 permits anywhere in text.
+fn is_xml_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}' | '\u{A}' | '\u{D}'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
     )
 }
 
-fn parse_attrs(input: &str) -> Option<Vec<(&str, &str)>> {
-    let mut attrs = Vec::new();
-    let mut rest = input;
-    while !rest.is_empty() {
-        let equals = rest.find("=\"")?;
-        let key = rest[..equals].trim();
-        if key.is_empty() {
-            return None;
-        }
-        rest = &rest[equals + 2..];
-        let end = rest.find('"')?;
-        let value = &rest[..end];
-        attrs.push((key, value));
-        rest = &rest[end + 1..];
-        if rest.is_empty() {
-            break;
-        }
-        rest = rest.strip_prefix(' ')?;
+fn has_illegal_xml_char(text: &str) -> bool {
+    text.chars().any(|c| !is_xml_char(c))
+}
+
+/// Whether any string or key in `value` carries a character XML cannot represent.
+///
+/// Both plist spellings validate with this, so neither emits invalid XML nor
+/// drops the offending character silently.
+fn value_has_illegal_xml_char(value: &Value) -> bool {
+    match value {
+        Value::String(text) => has_illegal_xml_char(text),
+        Value::Dictionary(dict) => dict
+            .iter()
+            .any(|(key, item)| has_illegal_xml_char(key) || value_has_illegal_xml_char(item)),
+        Value::Array(items) => items.iter().any(value_has_illegal_xml_char),
+        _ => false,
     }
-    Some(attrs)
+}
+
+fn escape_xml(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn write_minimal_xml(value: &Value, out: &mut String) {
+    match value {
+        Value::Dictionary(dict) => {
+            out.push_str("<dict>");
+            for (key, item) in dict {
+                out.push_str("<key>");
+                escape_xml(key, out);
+                out.push_str("</key>");
+                write_minimal_xml(item, out);
+            }
+            out.push_str("</dict>");
+        }
+        Value::Array(items) => {
+            out.push_str("<array>");
+            for item in items {
+                write_minimal_xml(item, out);
+            }
+            out.push_str("</array>");
+        }
+        Value::String(text) => {
+            out.push_str("<string>");
+            escape_xml(text, out);
+            out.push_str("</string>");
+        }
+        Value::Integer(number) => out.push_str(&format!("<integer>{number}</integer>")),
+        Value::Real(number) => out.push_str(&format!("<real>{number:?}</real>")),
+        _ => {}
+    }
+}
+
+fn encode_page_format_bytes(
+    format: &PageFormat,
+    paper: &Paper,
+    data_format: u32,
+) -> Option<Vec<u8>> {
+    let value = encode_page_format(format, paper);
+    if value_has_illegal_xml_char(&value) {
+        return None;
+    }
+    if data_format == K_PM_DATA_FORMAT_XML_MINIMAL {
+        // Minimal omits the DOCTYPE and indentation, keeping every key.
+        let mut out = String::from("<plist version=\"1.0\">");
+        write_minimal_xml(&value, &mut out);
+        out.push_str("</plist>");
+        Some(out.into_bytes())
+    } else {
+        Some(plist::write_xml(&value))
+    }
+}
+
+fn plist_get<'a>(dict: &'a BTreeMap<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| dict.get(*key))
+}
+
+fn plist_real(value: &Value) -> Option<f64> {
+    match value {
+        Value::Real(number) => Some(*number),
+        Value::Integer(number) => Some(*number as f64),
+        _ => None,
+    }
+}
+
+fn plist_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn decode_margins(value: &Value) -> Option<PMPaperMargins> {
+    match value {
+        Value::Array(items) if items.len() == MARGIN_COUNT => Some(PMPaperMargins {
+            top: plist_real(&items[0])?,
+            bottom: plist_real(&items[1])?,
+            left: plist_real(&items[2])?,
+            right: plist_real(&items[3])?,
+        }),
+        Value::Dictionary(dict) => Some(PMPaperMargins {
+            top: plist_real(plist_get(dict, &["Top", "top"])?)?,
+            bottom: plist_real(plist_get(dict, &["Bottom", "bottom"])?)?,
+            left: plist_real(plist_get(dict, &["Left", "left"])?)?,
+            right: plist_real(plist_get(dict, &["Right", "right"])?)?,
+        }),
+        _ => None,
+    }
+}
+
+fn decode_extended_data(value: &Value) -> Option<Vec<(u32, Vec<u8>)>> {
+    let mut entries = Vec::new();
+    for item in value.as_array()? {
+        let dict = item.as_dictionary()?;
+        let creator = plist_get(dict, &[PM_CREATOR, "Creator"])?.as_i64()?;
+        let creator = u32::try_from(creator).ok()?;
+        let bytes = plist_get(dict, &[PM_DATA, "Data"])?.as_array()?;
+        let mut data = Vec::with_capacity(bytes.len());
+        for byte in bytes {
+            data.push(u8::try_from(byte.as_i64()?).ok()?);
+        }
+        entries.push((creator, data));
+    }
+    Some(entries)
+}
+
+/// Reject textual numbers the plist reader would silently coerce to zero or drop.
+///
+/// `corefoundation::plist` falls back to `0`/`0.0` for an `<integer>` or
+/// `<real>` whose body does not parse, and silently ignores self-closing or
+/// non-canonical numeric tags (`<integer/>`, `<integer >...`). Binary plists
+/// carry numbers as fixed-width fields, not text.
+fn numeric_texts_are_well_formed(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"bplist00") {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let Some(close_rel) = rest[open..].find('>') else {
+            return false;
+        };
+        let close = open + close_rel;
+        let raw_tag = &rest[open + 1..close];
+        let trimmed = raw_tag.trim();
+        let after_tag = &rest[close + 1..];
+
+        let numeric_name = ["integer", "real"].into_iter().find(|&name| {
+            trimmed.strip_prefix(name).is_some_and(|tail| {
+                tail.is_empty()
+                    || tail.starts_with('/')
+                    || tail.starts_with(|c: char| c.is_ascii_whitespace())
+            })
+        });
+
+        let Some(name) = numeric_name else {
+            rest = after_tag;
+            continue;
+        };
+
+        // `corefoundation::plist` only recognizes exact `<integer>` / `<real>`;
+        // self-closing tags and tags with spaces or attributes would be dropped.
+        if raw_tag != name {
+            return false;
+        }
+
+        let Some(body_len) = after_tag.find('<') else {
+            return false;
+        };
+        let body = after_tag[..body_len].trim();
+        let after_body = &after_tag[body_len..];
+        let Some(close_end) = after_body.find('>') else {
+            return false;
+        };
+        if after_body[1..close_end].trim().strip_prefix('/') != Some(name) {
+            return false;
+        }
+        let well_formed = if name == "real" {
+            body.parse::<f64>().is_ok()
+        } else {
+            body.parse::<i64>().is_ok()
+        };
+        if !well_formed {
+            return false;
+        }
+        rest = &after_body[close_end + 1..];
+    }
+    true
 }
 
 fn decode_page_format(bytes: &[u8]) -> Option<PageFormat> {
-    let text = std::str::from_utf8(bytes).ok()?.trim();
-    let rest = text.strip_prefix(FORMAT_TAG)?.strip_suffix(FORMAT_END)?;
-    let attrs = parse_attrs(rest)?;
-    let value = |key: &str| {
-        attrs
-            .iter()
-            .find_map(|(name, value)| (*name == key).then_some(*value))
-    };
-    let width: f64 = value("width")?.parse().ok()?;
-    let height: f64 = value("height")?.parse().ok()?;
-    let top: f64 = value("top")?.parse().ok()?;
-    let bottom: f64 = value("bottom")?.parse().ok()?;
-    let left: f64 = value("left")?.parse().ok()?;
-    let right: f64 = value("right")?.parse().ok()?;
-    let orientation: u16 = value("orientation")?.parse().ok()?;
-    let scale: f64 = value("scale")?.parse().ok()?;
+    if !numeric_texts_are_well_formed(bytes) {
+        return None;
+    }
+    let root = plist::parse(bytes).ok()?;
+    let dict = root.as_dictionary()?;
+    let orientation = plist_get(dict, &[PM_ORIENTATION, "Orientation"])?.as_i64()?;
+    let orientation = u16::try_from(orientation).ok()?;
+    let scale = plist_real(plist_get(dict, &[PM_SCALE, "Scale"])?)?;
+    let width = plist_real(plist_get(dict, &[PM_PAPER_WIDTH, "PaperWidth", "Width"])?)?;
+    let height = plist_real(plist_get(
+        dict,
+        &[PM_PAPER_HEIGHT, "PaperHeight", "Height"],
+    )?)?;
+    let margins = decode_margins(plist_get(
+        dict,
+        &[PM_PAPER_MARGINS, "PaperMargins", "Margins"],
+    )?)?;
     if !width.is_finite()
         || !height.is_finite()
         || width <= 0.0
@@ -462,44 +695,26 @@ fn decode_page_format(bytes: &[u8]) -> Option<PageFormat> {
         || !valid_orientation(orientation)
         || !scale.is_finite()
         || scale <= 0.0
+        || !margins.is_valid()
     {
         return None;
     }
-    let margins = PMPaperMargins {
-        top,
-        bottom,
-        left,
-        right,
-    };
-    if !margins.is_valid() {
-        return None;
-    }
-    let decode_text = |key: &str| -> Option<String> {
-        let raw = cf::hex_decode(value(key)?)?;
-        String::from_utf8(raw).ok()
-    };
-    let id = cf::cf_string(&decode_text("id")?);
-    let name = cf::cf_string(&decode_text("name")?);
-    let printer_id_text = decode_text("printer_id")?;
+    let id = plist_string(plist_get(dict, &[PM_PAPER_ID, "PaperID", "ID"])?)?;
+    let name = plist_string(plist_get(dict, &[PM_PAPER_NAME, "PaperName", "Name"])?)?;
+    let printer_id_text = plist_string(plist_get(dict, &[PM_PRINTER_ID, "PrinterID"])?)?;
     let printer_id = if printer_id_text.is_empty() {
         Retained::null()
     } else {
         cf::cf_string(&printer_id_text)
     };
-    let mut extended_data = Vec::new();
-    let extended_text = value("extended")?;
-    if !extended_text.is_empty() {
-        for entry in extended_text.split(',') {
-            let (creator, data) = entry.split_once(':')?;
-            let creator: u32 = creator.parse().ok()?;
-            let data = cf::hex_decode(data)?;
-            extended_data.push((creator, data));
-        }
-    }
+    let extended_data = match plist_get(dict, &[PM_EXTENDED_DATA, "ExtendedData"]) {
+        Some(value) => decode_extended_data(value)?,
+        None => Vec::new(),
+    };
     let paper = Paper {
         printer_id,
-        id,
-        name,
+        id: cf::cf_string(&id),
+        name: cf::cf_string(&name),
         width,
         height,
         margins,
@@ -524,8 +739,10 @@ pub(crate) unsafe extern "C" fn PMPageFormatCreateDataRepresentation(
     }
     // SAFETY: always publish a defined null on error.
     unsafe { *data_out = std::ptr::null() };
-    if format > 3 {
-        return K_PM_INVALID_DATA_FORMAT;
+    match format {
+        K_PM_DATA_FORMAT_XML_DEFAULT | K_PM_DATA_FORMAT_XML_MINIMAL => {}
+        K_PM_DATA_FORMAT_XML_COMPRESSED => return K_PM_NOT_IMPLEMENTED,
+        _ => return K_PM_VALUE_OUT_OF_RANGE,
     }
     let Some(page_format) = (unsafe { objects::page_format(page_format) }) else {
         return K_PM_INVALID_PAGE_FORMAT;
@@ -533,8 +750,9 @@ pub(crate) unsafe extern "C" fn PMPageFormatCreateDataRepresentation(
     let Some(paper) = (unsafe { objects::paper(page_format.paper.as_ptr()) }) else {
         return K_PM_INVALID_PAPER;
     };
-    let encoded = encode_page_format(page_format, paper);
-    let bytes = encoded.as_bytes();
+    let Some(bytes) = encode_page_format_bytes(page_format, paper, format) else {
+        return K_PM_GENERAL_ERROR;
+    };
     corefoundation::bootstrap();
     // SAFETY: `bytes` is valid for `bytes.len()` bytes, and CFDataCreate copies it.
     let data = unsafe {
@@ -593,7 +811,9 @@ impl PMRect {
 mod tests {
     use super::*;
     use crate::print_core::objects::{PMRelease, PMRetain};
-    use crate::print_core::types::{K_PM_LANDSCAPE, K_PM_PORTRAIT};
+    use crate::print_core::types::{
+        K_PM_LANDSCAPE, K_PM_PORTRAIT, K_PM_REVERSE_LANDSCAPE, K_PM_REVERSE_PORTRAIT,
+    };
 
     fn make_format() -> CFTypeRef {
         let mut format = std::ptr::null();
@@ -776,7 +996,7 @@ mod tests {
                 right: 460.0
             }
         );
-        // Landscape swaps paper axes and swaps the corresponding margins.
+        // Landscape rotates the margins along with the paper axes.
         assert_eq!(
             unsafe { PMSetOrientation(format, K_PM_LANDSCAPE, 0) },
             NO_ERR
@@ -788,9 +1008,9 @@ mod tests {
         assert_eq!(
             page_rect,
             PMRect {
-                top: 30.0,
+                top: 40.0,
                 left: 10.0,
-                bottom: 460.0,
+                bottom: 470.0,
                 right: 680.0
             }
         );
@@ -910,11 +1130,23 @@ mod tests {
         let mut data_one = std::ptr::null();
         let mut data_two = std::ptr::null();
         assert_eq!(
-            unsafe { PMPageFormatCreateDataRepresentation(format, &mut data_one, 1) },
+            unsafe {
+                PMPageFormatCreateDataRepresentation(
+                    format,
+                    &mut data_one,
+                    K_PM_DATA_FORMAT_XML_DEFAULT,
+                )
+            },
             NO_ERR
         );
         assert_eq!(
-            unsafe { PMPageFormatCreateDataRepresentation(format, &mut data_two, 1) },
+            unsafe {
+                PMPageFormatCreateDataRepresentation(
+                    format,
+                    &mut data_two,
+                    K_PM_DATA_FORMAT_XML_DEFAULT,
+                )
+            },
             NO_ERR
         );
         let bytes_one = cf::data_bytes(data_one).expect("CFData");
@@ -924,7 +1156,13 @@ mod tests {
         let other = make_format();
         let mut data_other = std::ptr::null();
         assert_eq!(
-            unsafe { PMPageFormatCreateDataRepresentation(other, &mut data_other, 1) },
+            unsafe {
+                PMPageFormatCreateDataRepresentation(
+                    other,
+                    &mut data_other,
+                    K_PM_DATA_FORMAT_XML_DEFAULT,
+                )
+            },
             NO_ERR
         );
         assert_ne!(bytes_one, cf::data_bytes(data_other).expect("CFData"));
@@ -954,15 +1192,44 @@ mod tests {
 
         let mut reencoded = std::ptr::null();
         assert_eq!(
-            unsafe { PMPageFormatCreateDataRepresentation(restored, &mut reencoded, 1) },
+            unsafe {
+                PMPageFormatCreateDataRepresentation(
+                    restored,
+                    &mut reencoded,
+                    K_PM_DATA_FORMAT_XML_DEFAULT,
+                )
+            },
             NO_ERR
         );
         assert_eq!(cf::data_bytes(reencoded).expect("CFData"), bytes_one);
 
+        let text = std::str::from_utf8(&bytes_one).expect("plist XML");
+        assert!(text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(text.contains("<!DOCTYPE plist PUBLIC"));
+        assert!(text.contains("<plist version=\"1.0\">"));
+        assert!(text.contains("<key>PMOrientation</key>"));
+        assert!(!text.contains("<PMPageFormat "));
+
         let mut rejected = 1usize as CFTypeRef;
-        assert_ne!(
+        assert_eq!(
             unsafe { PMPageFormatCreateDataRepresentation(format, &mut rejected, 99) },
-            NO_ERR
+            K_PM_VALUE_OUT_OF_RANGE
+        );
+        assert!(rejected.is_null());
+        assert_eq!(
+            unsafe { PMPageFormatCreateDataRepresentation(format, &mut rejected, 3) },
+            K_PM_VALUE_OUT_OF_RANGE
+        );
+        assert!(rejected.is_null());
+        assert_eq!(
+            unsafe {
+                PMPageFormatCreateDataRepresentation(
+                    format,
+                    &mut rejected,
+                    K_PM_DATA_FORMAT_XML_COMPRESSED,
+                )
+            },
+            K_PM_NOT_IMPLEMENTED
         );
         assert!(rejected.is_null());
 
@@ -986,5 +1253,336 @@ mod tests {
         }
         assert_eq!(unsafe { PMRelease(format) }, NO_ERR);
         assert_eq!(unsafe { PMRelease(other) }, NO_ERR);
+    }
+
+    #[test]
+    fn xml_default_and_minimal_are_standard_plists_with_extended_data() {
+        let format = make_format();
+        assert_eq!(
+            unsafe { PMSetOrientation(format, K_PM_REVERSE_LANDSCAPE, 0) },
+            NO_ERR
+        );
+        assert_eq!(unsafe { PMSetScale(format, 72.0) }, NO_ERR);
+        let ext = [0x10_u8, 0x20, 0x30, 0xff];
+        assert_eq!(
+            unsafe {
+                PMSetPageFormatExtendedData(
+                    format,
+                    0x4d53_5744,
+                    ext.len() as u32,
+                    ext.as_ptr().cast(),
+                )
+            },
+            NO_ERR
+        );
+
+        for data_format in [K_PM_DATA_FORMAT_XML_DEFAULT, K_PM_DATA_FORMAT_XML_MINIMAL] {
+            let mut data = std::ptr::null();
+            assert_eq!(
+                unsafe { PMPageFormatCreateDataRepresentation(format, &mut data, data_format) },
+                NO_ERR
+            );
+            let bytes = cf::data_bytes(data).expect("CFData");
+            let text = std::str::from_utf8(&bytes).expect("UTF-8 plist");
+            assert!(text.starts_with("<plist version=\"1.0\">") || text.starts_with("<?xml "));
+            assert!(text.contains("</plist>"));
+            assert_eq!(
+                text.contains("<!DOCTYPE plist PUBLIC"),
+                data_format == K_PM_DATA_FORMAT_XML_DEFAULT
+            );
+            let root = plist::parse(&bytes).expect("a standard Apple plist");
+            assert_eq!(root.get(PM_ORIENTATION).and_then(Value::as_i64), Some(4));
+            assert_eq!(root.get(PM_SCALE), Some(&Value::Real(72.0)));
+            assert_eq!(root.get(PM_PAPER_WIDTH), Some(&Value::Real(612.0)));
+            assert_eq!(root.get(PM_PAPER_HEIGHT), Some(&Value::Real(792.0)));
+            let entries = root
+                .get(PM_EXTENDED_DATA)
+                .and_then(Value::as_array)
+                .expect("extended data");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                entries[0].get(PM_CREATOR).and_then(Value::as_i64),
+                Some(i64::from(0x4d53_5744_u32))
+            );
+            assert_eq!(
+                entries[0]
+                    .get(PM_DATA)
+                    .and_then(Value::as_array)
+                    .map(<[_]>::len),
+                Some(ext.len())
+            );
+
+            let mut restored = std::ptr::null();
+            assert_eq!(
+                unsafe { PMPageFormatCreateWithDataRepresentation(data, &mut restored) },
+                NO_ERR
+            );
+            let mut orientation = 0;
+            let mut scale = 0.0;
+            assert_eq!(
+                unsafe { PMGetOrientation(restored, &mut orientation) },
+                NO_ERR
+            );
+            assert_eq!(unsafe { PMGetScale(restored, &mut scale) }, NO_ERR);
+            assert_eq!(orientation, K_PM_REVERSE_LANDSCAPE);
+            assert_eq!(scale, 72.0);
+            let mut paper = std::ptr::null();
+            assert_eq!(
+                unsafe { PMGetPageFormatPaper(restored, &mut paper) },
+                NO_ERR
+            );
+            let mut margins = PMPaperMargins::ZERO;
+            assert_eq!(unsafe { PMPaperGetMargins(paper, &mut margins) }, NO_ERR);
+            assert_eq!(margins, PMPaperMargins::ZERO);
+
+            let mut reencoded = std::ptr::null();
+            assert_eq!(
+                unsafe {
+                    PMPageFormatCreateDataRepresentation(restored, &mut reencoded, data_format)
+                },
+                NO_ERR
+            );
+            assert_eq!(cf::data_bytes(reencoded).expect("CFData"), bytes);
+
+            // SAFETY: +1 objects created above.
+            unsafe {
+                corefoundation::api::CFRelease(reencoded);
+                corefoundation::api::CFRelease(restored);
+                corefoundation::api::CFRelease(data);
+            }
+        }
+        assert_eq!(unsafe { PMRelease(format) }, NO_ERR);
+    }
+
+    #[test]
+    fn parses_a_hand_written_apple_plist_page_format() {
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PMPageFormatVersion</key>
+	<integer>1</integer>
+	<key>PMOrientation</key>
+	<integer>3</integer>
+	<key>PMScale</key>
+	<real>125.5</real>
+	<key>PMPaperWidth</key>
+	<real>500</real>
+	<key>PMPaperHeight</key>
+	<real>700</real>
+	<key>PMPaperMargins</key>
+	<array>
+		<real>10</real>
+		<real>20</real>
+		<real>30</real>
+		<real>40</real>
+	</array>
+	<key>PMPaperID</key>
+	<string>com.example.custom</string>
+	<key>PMPaperName</key>
+	<string>Custom</string>
+	<key>PMPrinterID</key>
+	<string>com.example.printer</string>
+</dict>
+</plist>"#;
+        let data = cf::Retained::new(corefoundation::collections::new_data(
+            plist.as_bytes().to_vec(),
+        ));
+        let mut restored = std::ptr::null();
+        assert_eq!(
+            unsafe { PMPageFormatCreateWithDataRepresentation(data.as_ptr(), &mut restored) },
+            NO_ERR
+        );
+        let mut orientation = 0;
+        let mut scale = 0.0;
+        assert_eq!(
+            unsafe { PMGetOrientation(restored, &mut orientation) },
+            NO_ERR
+        );
+        assert_eq!(unsafe { PMGetScale(restored, &mut scale) }, NO_ERR);
+        assert_eq!(orientation, K_PM_REVERSE_PORTRAIT);
+        assert_eq!(scale, 125.5);
+        let mut paper = std::ptr::null();
+        assert_eq!(
+            unsafe { PMGetPageFormatPaper(restored, &mut paper) },
+            NO_ERR
+        );
+        let mut margins = PMPaperMargins::ZERO;
+        assert_eq!(unsafe { PMPaperGetMargins(paper, &mut margins) }, NO_ERR);
+        assert_eq!(
+            margins,
+            PMPaperMargins {
+                top: 10.0,
+                bottom: 20.0,
+                left: 30.0,
+                right: 40.0,
+            }
+        );
+        let mut page_rect = PMRect::default_for_test();
+        assert_eq!(
+            unsafe { PMGetAdjustedPageRect(restored, &mut page_rect) },
+            NO_ERR
+        );
+        assert_eq!(
+            page_rect,
+            PMRect {
+                top: 20.0,
+                left: 40.0,
+                bottom: 690.0,
+                right: 470.0,
+            }
+        );
+        assert_eq!(unsafe { PMRelease(restored) }, NO_ERR);
+    }
+
+    #[test]
+    fn rejects_illegal_xml_control_characters_in_both_formats() {
+        let margins = PMPaperMargins::ZERO;
+        let id = cf::cf_string("com.example.paper");
+        let name = cf::cf_string("bad\u{1}name");
+        let mut paper = std::ptr::null();
+        // SAFETY: valid output, margins and CFStrings.
+        assert_eq!(
+            unsafe {
+                PMPaperCreateCustom(
+                    std::ptr::null(),
+                    id.as_ptr(),
+                    name.as_ptr(),
+                    100.0,
+                    100.0,
+                    &margins,
+                    &mut paper,
+                )
+            },
+            NO_ERR
+        );
+        let mut format = std::ptr::null();
+        assert_eq!(
+            unsafe { PMCreatePageFormatWithPMPaper(&mut format, paper) },
+            NO_ERR
+        );
+        assert_eq!(unsafe { PMRelease(paper) }, NO_ERR);
+        for data_format in [K_PM_DATA_FORMAT_XML_DEFAULT, K_PM_DATA_FORMAT_XML_MINIMAL] {
+            let mut data = 0x1 as CFTypeRef;
+            assert_eq!(
+                unsafe { PMPageFormatCreateDataRepresentation(format, &mut data, data_format) },
+                K_PM_GENERAL_ERROR,
+                "format {data_format} must reject an illegal control character"
+            );
+            assert!(data.is_null(), "no data is published on failure");
+        }
+        assert_eq!(unsafe { PMRelease(format) }, NO_ERR);
+    }
+
+    #[test]
+    fn rejects_malformed_numeric_plist_fields() {
+        // `0` is a valid margin, so without strict parsing these would silently
+        // decode to zero instead of being refused.
+        for bad in ["<real>oops</real>", "<integer>oops</integer>"] {
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PMPageFormatVersion</key>
+    <integer>1</integer>
+    <key>PMOrientation</key>
+    <integer>1</integer>
+    <key>PMScale</key>
+    <real>100</real>
+    <key>PMPaperWidth</key>
+    <real>500</real>
+    <key>PMPaperHeight</key>
+    <real>700</real>
+    <key>PMPaperMargins</key>
+    <array>
+        {bad}
+        <real>20</real>
+        <real>30</real>
+        <real>40</real>
+    </array>
+    <key>PMPaperID</key>
+    <string>com.example.custom</string>
+    <key>PMPaperName</key>
+    <string>Custom</string>
+    <key>PMPrinterID</key>
+    <string>com.example.printer</string>
+</dict>
+</plist>"#
+            );
+            let data = cf::Retained::new(corefoundation::collections::new_data(plist.into_bytes()));
+            let mut restored = 0x1 as CFTypeRef;
+            assert_eq!(
+                unsafe { PMPageFormatCreateWithDataRepresentation(data.as_ptr(), &mut restored) },
+                K_PM_INVALID_DATA_FORMAT,
+                "{bad} must be refused"
+            );
+            assert!(restored.is_null());
+        }
+    }
+
+    #[test]
+    fn rejects_self_closing_and_non_canonical_numeric_tags_in_extended_data() {
+        for bad in [
+            "<integer/>",
+            "<integer />",
+            "<real/>",
+            "<integer >oops</integer>",
+            "<integer >42</integer>",
+            "<real >oops</real>",
+        ] {
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PMPageFormatVersion</key>
+    <integer>1</integer>
+    <key>PMOrientation</key>
+    <integer>1</integer>
+    <key>PMScale</key>
+    <real>100</real>
+    <key>PMPaperWidth</key>
+    <real>500</real>
+    <key>PMPaperHeight</key>
+    <real>700</real>
+    <key>PMPaperMargins</key>
+    <array>
+        <real>10</real>
+        <real>20</real>
+        <real>30</real>
+        <real>40</real>
+    </array>
+    <key>PMPaperID</key>
+    <string>com.example.custom</string>
+    <key>PMPaperName</key>
+    <string>Custom</string>
+    <key>PMPrinterID</key>
+    <string>com.example.printer</string>
+    <key>PMExtendedData</key>
+    <array>
+        <dict>
+            <key>PMCreator</key>
+            <integer>1</integer>
+            <key>PMData</key>
+            <array>
+                <integer>1</integer>
+                {bad}
+                <integer>2</integer>
+            </array>
+        </dict>
+    </array>
+</dict>
+</plist>"#
+            );
+            let data = cf::Retained::new(corefoundation::collections::new_data(plist.into_bytes()));
+            let mut restored = 0x1 as CFTypeRef;
+            assert_eq!(
+                unsafe { PMPageFormatCreateWithDataRepresentation(data.as_ptr(), &mut restored) },
+                K_PM_INVALID_DATA_FORMAT,
+                "{bad} in PMData must be refused rather than silently dropped"
+            );
+            assert!(restored.is_null());
+        }
     }
 }

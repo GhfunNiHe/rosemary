@@ -20,8 +20,38 @@ fn current_token_range(
     Ok(())
 }
 
+fn dynamic_store_key_create(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    _mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    if !crate::frameworks::using_builtin() {
+        // A host format could consume floating-point or stack arguments.
+        return Err(crate::abi::AbiError::Refused {
+            symbol: symbol.to_owned(),
+            reason: "emulated SCDynamicStoreKeyCreate requires the built-in format parser",
+        });
+    }
+    // SAFETY: the guest passes two named pointers. The parser only consumes
+    // supported pointer conversions from the four remaining SysV GP registers.
+    ctx.rax = unsafe {
+        corefoundation::sysconfig::SCDynamicStoreKeyCreate(
+            ctx.rdi as _,
+            ctx.rsi as _,
+            ctx.rdx as _,
+            ctx.rcx as _,
+            ctx.r8 as _,
+            ctx.r9 as _,
+        ) as u64
+    };
+    Ok(())
+}
+
 pub(super) fn plain_shim_for(name: &str) -> Option<super::Shim> {
     match name {
+        "SCDynamicStoreKeyCreate" => {
+            Some(bind!("SCDynamicStoreKeyCreate" => dynamic_store_key_create))
+        }
         "CFStringTokenizerGetCurrentTokenRange" => {
             Some(bind!("CFStringTokenizerGetCurrentTokenRange" => current_token_range))
         }
@@ -361,6 +391,46 @@ mod tests {
                 addr: va,
                 len: data.len(),
             })
+        }
+    }
+
+    #[test]
+    fn emulated_store_key_uses_the_four_sysv_tail_registers() {
+        let symbol = "_SCDynamicStoreKeyCreate";
+        assert_eq!(
+            crate::abi::classify(0, symbol),
+            crate::abi::Classification::Slow
+        );
+        let Some(crate::shims::Resolved::Plain(call)) = crate::shims::resolve(symbol) else {
+            panic!("missing store key shim");
+        };
+        let mut ctx = RegisterContext::new();
+        if !crate::frameworks::using_builtin() {
+            assert!(matches!(
+                call(&mut ctx, &mut Identity),
+                Err(crate::abi::AbiError::Refused { .. })
+            ));
+            return;
+        }
+        foundation::bootstrap();
+        let format = corefoundation::string::from_bytes(b"%@/%s/%s/%s", false);
+        let domain = corefoundation::string::from_bytes(b"State:", false);
+        ctx.rsi = format as u64;
+        ctx.rdx = domain as u64;
+        ctx.rcx = c"Network".as_ptr() as u64;
+        ctx.r8 = c"Global".as_ptr() as u64;
+        ctx.r9 = c"IPv4".as_ptr() as u64;
+        call(&mut ctx, &mut Identity).unwrap();
+        // SAFETY: this test owns the format, domain and returned key.
+        unsafe {
+            let key = ctx.rax as *const c_void;
+            assert_eq!(
+                corefoundation::string::as_string(key).unwrap().utf8(),
+                b"State:/Network/Global/IPv4"
+            );
+            corefoundation::api::CFRelease(key);
+            corefoundation::api::CFRelease(domain);
+            corefoundation::api::CFRelease(format);
         }
     }
 

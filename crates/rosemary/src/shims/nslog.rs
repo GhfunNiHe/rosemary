@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CString, c_char, c_void};
 use std::sync::OnceLock;
 
 use microlift::arch::x86_64::context::RegisterContext;
@@ -153,6 +153,14 @@ pub fn cfstring_format(
     ctx: &mut RegisterContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
+    // FIXME (ACCURACY): locale-specific format options are unsupported.
+    // Reject them before reading a va_list or modifying the target.
+    if ctx.rsi != 0 {
+        if !symbol.starts_with("CFStringAppend") {
+            ctx.rax = 0;
+        }
+        return Ok(());
+    }
     let args = if symbol.ends_with("AndArguments") {
         VarArgs::from_va_list(symbol, mem, ctx.rcx)?
     } else {
@@ -209,28 +217,12 @@ fn create_string(allocator: u64, bytes: &[u8]) -> Option<u64> {
 }
 
 /// Service `CFStringCreateWithFormat(allocator, formatOptions, format, ...)`.
-///
-/// FIXME (ACCURACY): the options' locale is not consulted, as `NSLog`'s is not.
 pub fn cfstring_create_with_format(
     symbol: &str,
     ctx: &mut RegisterContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let allocator = ctx.rdi;
-    let text = render_format(symbol, ctx, &*mem, ctx.rdx, 3)?;
-    ctx.rax = match (text, dlsym("CFStringCreateWithBytes")) {
-        (Some(text), Some(create)) => {
-            // SAFETY: CoreFoundation's own, called with its declared signature;
-            // it copies the bytes.
-            unsafe {
-                let f: unsafe extern "C" fn(u64, *const u8, isize, u32, u8) -> u64 =
-                    core::mem::transmute(create);
-                f(allocator, text.as_ptr(), text.len() as isize, UTF8, 0)
-            }
-        }
-        _ => 0,
-    };
-    Ok(())
+    cfstring_format(symbol, ctx, mem)
 }
 
 /// `bytes` as an autoreleased `NSString`, with every `%` doubled.
@@ -327,8 +319,8 @@ fn cf_string_bytes(obj: u64) -> Option<Vec<u8>> {
     if !is_kind_of(obj, "NSString") {
         return None;
     }
-    let get = dlsym("CFStringGetCString")?;
     let length = dlsym("CFStringGetLength")?;
+    let characters = dlsym("CFStringGetCharacters")?;
     // SAFETY: both are CoreFoundation's own, called with their declared
     // signatures. `obj` is a `CFStringRef` - either the host's, or a constant
     // `@"..."` in the guest's `__cfstring` whose `isa` is a bind of
@@ -337,29 +329,18 @@ fn cf_string_bytes(obj: u64) -> Option<Vec<u8>> {
     unsafe {
         let len_fn: unsafe extern "C" fn(*const c_void) -> isize = core::mem::transmute(length);
         let n = len_fn(obj as usize as *const c_void);
-        if n < 0 {
+        let count = usize::try_from(n).ok()?;
+        if count > MAX_TEXT {
             return None;
         }
-        // Four bytes per UTF-16 unit is the worst case UTF-8 needs, plus the
-        // NUL. Capped, because the string may be a guest object's own.
-        let cap = (n as usize)
-            .saturating_mul(4)
-            .saturating_add(1)
-            .min(MAX_TEXT);
-        let mut buf = vec![0u8; cap];
-        let get_fn: unsafe extern "C" fn(*const c_void, *mut c_char, isize, u32) -> u8 =
-            core::mem::transmute(get);
-        let ok = get_fn(
-            obj as usize as *const c_void,
-            buf.as_mut_ptr().cast(),
-            cap as isize,
-            UTF8,
-        );
-        if ok == 0 {
-            return None;
-        }
-        let s = CStr::from_bytes_until_nul(&buf).ok()?;
-        Some(s.to_bytes().to_vec())
+        // CFRange is passed as two CFIndex words. Reading the entire range
+        // keeps conversions following embedded U+0000 in the format.
+        let mut units = vec![0u16; count];
+        let get_chars: unsafe extern "C" fn(*const c_void, isize, isize, *mut u16) =
+            core::mem::transmute(characters);
+        get_chars(obj as usize as *const c_void, 0, n, units.as_mut_ptr());
+        let bytes = String::from_utf16_lossy(&units).into_bytes();
+        (bytes.len() <= MAX_TEXT).then_some(bytes)
     }
 }
 
@@ -403,6 +384,45 @@ fn responds_to(obj: u64, selector: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf16_format_keeps_text_after_an_embedded_nul() {
+        if !crate::frameworks::using_builtin() {
+            return;
+        }
+        foundation::bootstrap();
+        let format =
+            corefoundation::string::from_utf16(&"a\0%d".encode_utf16().collect::<Vec<_>>());
+        let mut ctx = RegisterContext::new();
+        ctx.rdx = format as u64;
+        ctx.rcx = 42;
+        cfstring_format(
+            "CFStringCreateWithFormat",
+            &mut ctx,
+            &mut native::ProcessMemory,
+        )
+        .unwrap();
+        assert_eq!(cf_string_bytes(ctx.rax).unwrap(), b"a\x0042");
+        // SAFETY: the format and created result are both owned by this test.
+        unsafe {
+            corefoundation::api::CFRelease(ctx.rax as _);
+            corefoundation::api::CFRelease(format);
+        }
+    }
+
+    #[test]
+    fn options_are_refused_before_reading_the_argument_list() {
+        let mut ctx = RegisterContext::new();
+        ctx.rax = u64::MAX;
+        ctx.rsi = std::ptr::dangling::<c_void>() as u64;
+        cfstring_format(
+            "CFStringCreateWithFormatAndArguments",
+            &mut ctx,
+            &mut native::ProcessMemory,
+        )
+        .unwrap();
+        assert_eq!(ctx.rax, 0);
+    }
 
     #[test]
     fn cfstring_append_formats_both_registers_and_a_guest_va_list() {
@@ -660,21 +680,25 @@ pub mod native {
     /// CFDictionaryRef formatOptions, CFStringRef format, va_list)`, which is
     /// also where [`cfstring_trampoline`] lands with the tail it captured.
     ///
-    /// The result follows the create rule, and the options - a locale
-    /// dictionary - are not consulted, as `NSLog` does not consult one either.
+    /// FIXME (ACCURACY): reject locale options as in the register shim.
     unsafe extern "C" fn render_cfstring(
         allocator: u64,
-        _options: u64,
+        options: u64,
         format: u64,
         tail: u64,
     ) -> u64 {
+        if options != 0 {
+            return 0;
+        }
         render_tail("CFStringCreateWithFormat", format, tail)
             .and_then(|text| create_string(allocator, &text))
             .unwrap_or(0)
     }
 
-    unsafe extern "C" fn append_cfstring(target: u64, _options: u64, format: u64, tail: u64) {
-        if let Some(text) = render_tail("CFStringAppendFormat", format, tail) {
+    unsafe extern "C" fn append_cfstring(target: u64, options: u64, format: u64, tail: u64) {
+        if options == 0
+            && let Some(text) = render_tail("CFStringAppendFormat", format, tail)
+        {
             append_string(target, &text);
         }
     }

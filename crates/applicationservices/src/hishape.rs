@@ -34,35 +34,10 @@ fn shape_class() -> &'static Class {
     unsafe { &*(pointer as *const Class) }
 }
 
-/// The header `corefoundation::boxed::make` gives every boxed object.
-///
-/// Mirrored here because the shared accessor in `corefoundation` is crate
-/// private, and a read-only shape must not create an exclusive `&mut` borrow.
-#[repr(C)]
-struct BoxedShape {
-    isa: *const Class,
-    contents: *mut HIShape,
-}
-
 fn shape_of(shape: CFTypeRef) -> Option<HIShape> {
-    if shape.is_null() {
-        return None;
-    }
-    // SAFETY: null or a live CoreFoundation object; wrong types answer None.
-    if !unsafe { corefoundation::base::is_kind_of(shape, shape_class()) } {
-        return None;
-    }
-    let body = shape as *const BoxedShape;
-    // SAFETY: an instance of `shape_class` is a `boxed::Body<HIShape>`: `isa`
-    // first and the boxed contents second. `addr_of!` reads the pointer
-    // without making a reference to a value another caller may be reading.
-    let contents = unsafe { std::ptr::addr_of!((*body).contents).read() };
-    if contents.is_null() {
-        return None;
-    }
-    // SAFETY: the contents of a live boxed shape, shared rather than mutably
-    // borrowed, and copied out so no reference outlives this call.
-    unsafe { contents.as_ref() }.copied()
+    // SAFETY: `shape` is null or a live object, and `shape_class` is the class
+    // used to allocate the boxed HIShape value.
+    unsafe { boxed::contents_ref::<HIShape>(shape, shape_class()) }.copied()
 }
 
 /// `HIShapeRef HIShapeCreateWithRect(const CGRect *inRect)`

@@ -76,6 +76,7 @@ struct DataConsumer {
 struct ImageSource {
     isa: *const c_void,
     data: CFTypeRef,
+    is_final: bool,
 }
 
 pub fn install() {
@@ -199,6 +200,7 @@ pub unsafe extern "C" fn CGImageSourceCreateWithData(
     let source = unsafe { corefoundation::base::allocate::<ImageSource>(class) };
     unsafe {
         (*source).data = corefoundation::api::CFRetain(data);
+        (*source).is_final = true;
     }
     source as CFTypeRef
 }
@@ -1361,8 +1363,14 @@ pub unsafe extern "C" fn CGDataConsumerRelease(consumer: CFTypeRef) {
 
 /// `kCGImageStatusComplete`.
 const STATUS_COMPLETE: i32 = 0;
+/// `kCGImageStatusIncomplete`.
+const STATUS_INCOMPLETE: i32 = -1;
+/// `kCGImageStatusReadingHeader`.
+const STATUS_READING_HEADER: i32 = -2;
 /// `kCGImageStatusInvalidData`.
 const STATUS_INVALID_DATA: i32 = -4;
+/// `kCGImageStatusUnexpectedEOF`.
+const STATUS_UNEXPECTED_EOF: i32 = -5;
 
 /// `kCFNumberDoubleType`.
 const NUMBER_DOUBLE: isize = 13;
@@ -1383,31 +1391,27 @@ const TYPE_IDENTIFIERS: &[(&str, &str)] = &[
 /// getter never observes a half-replaced CFData or a dangling byte pointer.
 static SOURCE_DATA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// A snapshot (owned copy) of the encoded bytes a source holds, or `None` for
-/// an incremental one that has not been given any. The copy is taken under
-/// [`SOURCE_DATA_LOCK`], so it cannot be invalidated by a concurrent update.
 fn source_bytes(source: CFTypeRef) -> Option<Vec<u8>> {
+    source_snapshot(source).map(|(bytes, _)| bytes)
+}
+
+/// The bytes and final flag must come from the same update.
+fn source_snapshot(source: CFTypeRef) -> Option<(Vec<u8>, bool)> {
     let class = objc::class::lookup(c"__CGImageSource").expect("installed during bootstrap");
     // SAFETY: null or an object a guest received from this runtime.
     if source.is_null() || !unsafe { corefoundation::base::is_kind_of(source, class) } {
         return None;
     }
     let _guard = SOURCE_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: type-checked above, and every access to `data` is under this lock
-    // so the read cannot race an update that would replace it.
-    let data = unsafe { (*(source as *const ImageSource)).data };
+    let source = source.cast::<ImageSource>();
+    // SAFETY: the source was checked above and both fields are locked.
+    let (data, is_final) = unsafe { ((*source).data, (*source).is_final) };
     if data.is_null() {
-        return None;
+        return Some((Vec::new(), is_final));
     }
-    // SAFETY: the source holds a CFData.
-    let length = usize::try_from(unsafe { corefoundation::api::CFDataGetLength(data) }).ok()?;
-    let bytes = unsafe { corefoundation::api::CFDataGetBytePtr(data) };
-    if bytes.is_null() {
-        return None;
-    }
-    // SAFETY: the data owns `length` readable bytes, retained by the source for
-    // as long as the lock is held.
-    Some(unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec())
+    // SAFETY: the source retains the data until the snapshot is complete.
+    let bytes = unsafe { corefoundation::collections::data_ref(data) }?;
+    Some((bytes.to_vec(), is_final))
 }
 
 /// A source over a file URL's bytes.
@@ -1465,19 +1469,16 @@ pub unsafe extern "C" fn CGImageSourceCreateIncremental(_options: CFTypeRef) -> 
     // SAFETY: `ImageSource` is the registered class layout.
     let source = unsafe { corefoundation::base::allocate::<ImageSource>(class) };
     // SAFETY: a fresh allocation; `data` is null until it is updated.
-    unsafe { (*source).data = std::ptr::null() };
+    unsafe {
+        (*source).data = std::ptr::null();
+        (*source).is_final = false;
+    }
     source as CFTypeRef
 }
 
 /// `void CGImageSourceUpdateData(CGImageSourceRef, CFDataRef data, bool final)`.
-///
-/// The whole data is replaced rather than appended: a source here is always
-/// asked for its first image complete, and `final` changes nothing.
-pub unsafe extern "C" fn CGImageSourceUpdateData(
-    source: CFTypeRef,
-    data: CFTypeRef,
-    _is_final: u8,
-) {
+/// Each update supplies the entire prefix, not just the newest bytes.
+pub unsafe extern "C" fn CGImageSourceUpdateData(source: CFTypeRef, data: CFTypeRef, is_final: u8) {
     let class = objc::class::lookup(c"__CGImageSource").expect("installed during bootstrap");
     // SAFETY: null or an object a guest received from this runtime.
     if source.is_null() || !unsafe { corefoundation::base::is_kind_of(source, class) } {
@@ -1492,18 +1493,20 @@ pub unsafe extern "C" fn CGImageSourceUpdateData(
     if !is_data {
         return;
     }
-    // Serialise against the getters, which snapshot `data` under the same lock.
-    let _guard = SOURCE_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: the source is this module's; the old data is replaced under a new
-    // retain and released once nothing points at it, all under the lock.
-    unsafe {
-        let old = std::mem::replace(
-            &mut (*(source as *mut ImageSource)).data,
-            corefoundation::api::CFRetain(data),
-        );
-        if !old.is_null() {
-            corefoundation::api::CFRelease(old);
+    // SAFETY: the caller owns the validated data through this call.
+    let data = unsafe { corefoundation::api::CFRetain(data) };
+    let old = {
+        let _guard = SOURCE_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let source = source.cast_mut().cast::<ImageSource>();
+        // SAFETY: only these fields are locked; isa can be read concurrently.
+        unsafe {
+            (&raw mut (*source).is_final).write(is_final != 0);
+            (&raw mut (*source).data).replace(data)
         }
+    };
+    if !old.is_null() {
+        // Deallocating associated objects can reenter the source getters.
+        unsafe { corefoundation::api::CFRelease(old) };
     }
 }
 
@@ -1516,15 +1519,295 @@ pub unsafe extern "C" fn CGImageSourceGetCount(source: CFTypeRef) -> usize {
     }
 }
 
-/// `CGImageSourceStatus CGImageSourceGetStatusAtIndex(CGImageSourceRef,
-/// size_t)`. There is no incremental decode, so the first index is complete as
-/// soon as its container is recognised.
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+// The raster decoder can recover pixels before the final IEND and its CRC.
+fn final_png_status(bytes: &[u8]) -> i32 {
+    const CHUNK_CRC: usize = size_of::<u32>();
+    const IHDR_SIZE: usize = 13;
+    let mut chunks = &bytes[PNG_SIGNATURE.len()..];
+    let mut first = true;
+    let mut has_data = false;
+    loop {
+        let Some((length, rest)) = chunks.split_first_chunk::<4>() else {
+            return STATUS_UNEXPECTED_EOF;
+        };
+        let Some((kind, rest)) = rest.split_first_chunk::<4>() else {
+            return STATUS_UNEXPECTED_EOF;
+        };
+        let length = u32::from_be_bytes(*length) as usize;
+        let Some(next) = rest.get(length..).and_then(|tail| tail.get(CHUNK_CRC..)) else {
+            return STATUS_UNEXPECTED_EOF;
+        };
+        match kind {
+            b"IHDR" if first && length == IHDR_SIZE => {}
+            b"IHDR" => return STATUS_INVALID_DATA,
+            _ if first => return STATUS_INVALID_DATA,
+            b"IDAT" => has_data |= length != 0,
+            b"IEND" if length == 0 && has_data => return STATUS_COMPLETE,
+            b"IEND" => return STATUS_INVALID_DATA,
+            _ => {}
+        }
+        first = false;
+        chunks = next;
+    }
+}
+
+const JPEG_BASELINE: u8 = 0xc0;
+const JPEG_PROGRESSIVE: u8 = 0xc2;
+const JPEG_LOSSLESS: u8 = 0xc3;
+const JPEG_ARITHMETIC_EXTENDED: u8 = 0xc9;
+const JPEG_ARITHMETIC_PROGRESSIVE: u8 = 0xca;
+const JPEG_ARITHMETIC_LOSSLESS: u8 = 0xcb;
+const JPEG_SOS: u8 = 0xda;
+const JPEG_EOI: u8 = 0xd9;
+
+struct JpegFrame {
+    kind: u8,
+    precision: u8,
+    components: [bool; 256],
+    scanned: [bool; 256],
+}
+
+impl JpegFrame {
+    fn parse(kind: u8, segment: &[u8]) -> Option<Self> {
+        let (&[precision, yh, yl, xh, xl, count], entries) = segment.split_first_chunk::<6>()?;
+        let valid_precision = match kind {
+            JPEG_BASELINE => precision == 8,
+            JPEG_LOSSLESS | JPEG_ARITHMETIC_LOSSLESS => (2..=16).contains(&precision),
+            _ => matches!(precision, 8 | 12),
+        };
+        if !valid_precision
+            || [yh, yl] == [0, 0]
+            || [xh, xl] == [0, 0]
+            || count == 0
+            || entries.len() != usize::from(count) * 3
+        {
+            return None;
+        }
+        let mut components = [false; 256];
+        for &[id, sampling, table] in entries.as_chunks::<3>().0 {
+            if components[id as usize]
+                || !(1..=4).contains(&(sampling >> 4))
+                || !(1..=4).contains(&(sampling & 15))
+                || table > 3
+            {
+                return None;
+            }
+            components[id as usize] = true;
+        }
+        Some(Self {
+            kind,
+            precision,
+            components,
+            scanned: [false; 256],
+        })
+    }
+
+    fn scan(&mut self, segment: &[u8]) -> bool {
+        let Some((&count, rest)) = segment.split_first() else {
+            return false;
+        };
+        let Some((entries, &[start, end, approx])) = rest.split_last_chunk::<3>() else {
+            return false;
+        };
+        if !(1..=4).contains(&count) || entries.len() != usize::from(count) * 2 {
+            return false;
+        }
+        for (index, &[id, tables]) in entries.as_chunks::<2>().0.iter().enumerate() {
+            if !self.components[id as usize]
+                || tables >> 4 > 3
+                || tables & 15 > 3
+                || entries[..index * 2]
+                    .iter()
+                    .step_by(2)
+                    .any(|&prev| prev == id)
+            {
+                return false;
+            }
+            self.scanned[id as usize] = true;
+        }
+        match self.kind {
+            JPEG_LOSSLESS | JPEG_ARITHMETIC_LOSSLESS => {
+                (1..=7).contains(&start) && end == 0 && approx < self.precision
+            }
+            JPEG_PROGRESSIVE | JPEG_ARITHMETIC_PROGRESSIVE => {
+                let (high, low) = (approx >> 4, approx & 15);
+                start <= end
+                    && end <= 63
+                    && (if start == 0 { end == 0 } else { count == 1 })
+                    && high <= 13
+                    && low <= 13
+                    && (high == 0 || high == low + 1)
+            }
+            _ => [start, end, approx] == [0, 63, 0],
+        }
+    }
+}
+
+fn final_jpeg_status(bytes: &[u8]) -> i32 {
+    let Some(mut rest) = bytes.strip_prefix(b"\xff\xd8") else {
+        return STATUS_INVALID_DATA;
+    };
+    let mut frame: Option<JpegFrame> = None;
+    let mut in_scan = false;
+    let mut has_data = false;
+    loop {
+        if in_scan {
+            let Some(next) = rest.iter().position(|&byte| byte == 0xff) else {
+                return STATUS_UNEXPECTED_EOF;
+            };
+            has_data |= next != 0;
+            rest = &rest[next..];
+        }
+        if rest.is_empty() {
+            return STATUS_UNEXPECTED_EOF;
+        }
+        if rest[0] != 0xff {
+            return STATUS_INVALID_DATA;
+        }
+        while let Some(tail) = rest.strip_prefix(&[0xff]) {
+            rest = tail;
+        }
+        let Some((&marker, tail)) = rest.split_first() else {
+            return STATUS_UNEXPECTED_EOF;
+        };
+        rest = tail;
+        if in_scan {
+            match marker {
+                // Byte stuffing and restart markers do not end the scan.
+                0 => {
+                    has_data = true;
+                    continue;
+                }
+                0xd0..=0xd7 if has_data => {
+                    has_data = false;
+                    continue;
+                }
+                _ if !has_data => return STATUS_INVALID_DATA,
+                _ => in_scan = false,
+            }
+        }
+        match marker {
+            JPEG_EOI => {
+                return if frame.is_some_and(|f| f.scanned == f.components) {
+                    STATUS_COMPLETE
+                } else {
+                    STATUS_INVALID_DATA
+                };
+            }
+            JPEG_SOS if frame.is_none() => return STATUS_INVALID_DATA,
+            0..=0xbf | 0xd0..=0xd8 => return STATUS_INVALID_DATA,
+            _ => {}
+        }
+        // Segment lengths include the length word, not the marker.
+        let Some((length, tail)) = rest.split_first_chunk::<2>() else {
+            return STATUS_UNEXPECTED_EOF;
+        };
+        let Some(length) = usize::from(u16::from_be_bytes(*length)).checked_sub(2) else {
+            return STATUS_INVALID_DATA;
+        };
+        let Some((segment, tail)) = tail.split_at_checked(length) else {
+            return STATUS_UNEXPECTED_EOF;
+        };
+        rest = tail;
+        match marker {
+            JPEG_BASELINE..=JPEG_LOSSLESS | JPEG_ARITHMETIC_EXTENDED..=JPEG_ARITHMETIC_LOSSLESS => {
+                if frame.is_some() {
+                    return STATUS_INVALID_DATA;
+                }
+                frame = JpegFrame::parse(marker, segment);
+                if frame.is_none() {
+                    return STATUS_INVALID_DATA;
+                }
+            }
+            JPEG_SOS => {
+                if !frame.as_mut().is_some_and(|frame| frame.scan(segment)) {
+                    return STATUS_INVALID_DATA;
+                }
+                in_scan = true;
+                has_data = false;
+            }
+            // Huffman, arithmetic, quantization, restart interval, APP and COM.
+            0xc4 | 0xcc | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => {}
+            _ => return STATUS_INVALID_DATA,
+        }
+    }
+}
+
+fn source_status(bytes: &[u8], is_final: bool) -> i32 {
+    let Some(header) = crate::image::recognise(bytes) else {
+        if !is_final {
+            return STATUS_READING_HEADER;
+        }
+        let signatures: &[&[u8]] = &[
+            PNG_SIGNATURE,
+            b"BM",
+            b"GIF8",
+            b"icns",
+            b"\xff\xd8\xff",
+            b"%PDF-",
+        ];
+        return if signatures
+            .iter()
+            .any(|sig| sig.starts_with(bytes) || bytes.starts_with(sig))
+        {
+            STATUS_UNEXPECTED_EOF
+        } else {
+            STATUS_INVALID_DATA
+        };
+    };
+    if !is_final {
+        return STATUS_INCOMPLETE;
+    }
+    // FIXME (ACCURACY): validate framing, not compressed pixel data or CRCs.
+    // A status query must not allocate a bitmap from untrusted dimensions.
+    let complete = match header.format {
+        "PNG" => return final_png_status(bytes),
+        "BMP" => {
+            let Some((length, _)) = bytes[b"BM".len()..].split_first_chunk::<4>() else {
+                return STATUS_UNEXPECTED_EOF;
+            };
+            let length = u32::from_le_bytes(*length) as usize;
+            const BMP_FILE_HEADER: usize = 14;
+            const BITMAP_INFO_HEADER: usize = 40;
+            length > BMP_FILE_HEADER + BITMAP_INFO_HEADER && length <= bytes.len()
+        }
+        "ICNS" => {
+            let Some((length, _)) = bytes[b"icns".len()..].split_first_chunk::<4>() else {
+                return STATUS_UNEXPECTED_EOF;
+            };
+            let length = u32::from_be_bytes(*length) as usize;
+            let header_size = b"icns".len() + size_of::<u32>();
+            length > header_size && length <= bytes.len()
+        }
+        "GIF" => {
+            const GIF_HEADER_AND_SCREEN: usize = 13;
+            const IMAGE_SEPARATOR: u8 = 0x2c;
+            const TRAILER: u8 = 0x3b;
+            bytes.last() == Some(&TRAILER)
+                && bytes
+                    .get(GIF_HEADER_AND_SCREEN..)
+                    .is_some_and(|body| body.contains(&IMAGE_SEPARATOR))
+        }
+        "JPEG" => return final_jpeg_status(bytes),
+        "PDF" => bytes.trim_ascii_end().ends_with(b"%%EOF"),
+        _ => return STATUS_INVALID_DATA,
+    };
+    if complete {
+        STATUS_COMPLETE
+    } else {
+        STATUS_UNEXPECTED_EOF
+    }
+}
+
+/// `CGImageSourceStatus CGImageSourceGetStatusAtIndex(CGImageSourceRef, size_t)`.
 pub unsafe extern "C" fn CGImageSourceGetStatusAtIndex(source: CFTypeRef, index: usize) -> i32 {
     if index != 0 {
         return STATUS_INVALID_DATA;
     }
-    match source_bytes(source).and_then(|bytes| crate::image::recognise(&bytes)) {
-        Some(_) => STATUS_COMPLETE,
+    match source_snapshot(source) {
+        Some((bytes, is_final)) => source_status(&bytes, is_final),
         None => STATUS_INVALID_DATA,
     }
 }
@@ -1966,6 +2249,146 @@ mod tests {
             CGDataConsumerRelease(retained);
             assert_eq!(corefoundation::api::CFGetRetainCount(data), before);
             corefoundation::api::CFRelease(data);
+        }
+    }
+
+    #[test]
+    fn releasing_replaced_data_can_query_the_updated_source() {
+        struct Observer {
+            source: CFTypeRef,
+            status: Option<i32>,
+        }
+        unsafe extern "C" fn release(info: *mut c_void, _: *const c_void, _: usize) {
+            // SAFETY: the test owns the observer and source throughout the update.
+            let observer = unsafe { &mut *info.cast::<Observer>() };
+            observer.status = Some(unsafe { CGImageSourceGetStatusAtIndex(observer.source, 0) });
+        }
+        crate::bootstrap();
+        // SAFETY: the association owns the provider until the old data deallocates.
+        unsafe {
+            let source = CGImageSourceCreateIncremental(std::ptr::null());
+            let mut observer = Observer {
+                source,
+                status: None,
+            };
+            let old = corefoundation::collections::new_data(PNG_SIGNATURE.to_vec());
+            let provider = CGDataProviderCreateWithData(
+                (&raw mut observer).cast(),
+                PNG_SIGNATURE.as_ptr().cast(),
+                PNG_SIGNATURE.len(),
+                Some(release),
+            );
+            objc::arc::set_associated_with_policy(
+                old.cast_mut(),
+                source,
+                provider.cast_mut(),
+                objc::arc::OBJC_ASSOCIATION_RETAIN,
+            );
+            CGDataProviderRelease(provider);
+            CGImageSourceUpdateData(source, old, 0);
+            corefoundation::api::CFRelease(old);
+            assert!(observer.status.is_none());
+            let new = corefoundation::collections::new_data(b"not an image".to_vec());
+            CGImageSourceUpdateData(source, new, 1);
+            assert_eq!(observer.status, Some(STATUS_INVALID_DATA));
+            corefoundation::api::CFRelease(new);
+            corefoundation::api::CFRelease(source);
+        }
+    }
+
+    #[test]
+    fn jpeg_status_requires_a_frame_scan_and_end_marker() {
+        const SOI: &[u8] = b"\xff\xd8";
+        const SOF: &[u8] = b"\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0";
+        const SOS: &[u8] = b"\xff\xda\0\x08\x01\x01\0\0\x3f\0";
+        const DATA: &[u8] = b"\x12\xff\0\x34";
+        const EOI: &[u8] = b"\xff\xd9";
+        let complete = [SOI, SOF, SOS, DATA, EOI].concat();
+        assert_eq!(source_status(&complete, true), STATUS_COMPLETE);
+        assert_eq!(source_status(&complete, false), STATUS_INCOMPLETE);
+        for end in 0..complete.len() {
+            assert_ne!(
+                source_status(&complete[..end], true),
+                STATUS_COMPLETE,
+                "{end}"
+            );
+        }
+        for invalid in [
+            b"\xff\xd8\xff\xda\xff\xd9".to_vec(),
+            [SOI, SOS, DATA, EOI].concat(),
+            [SOI, SOF, EOI].concat(),
+            [SOI, SOF, SOS, EOI].concat(),
+            [SOI, SOF, b"\xff\xda\0\x02", DATA, EOI].concat(),
+            [SOI, SOF, b"\xff\xda\0\x08\x01\x02\0\0\x3f\0", DATA, EOI].concat(),
+            [SOI, b"\xff\xc0\0\x01", SOS, DATA, EOI].concat(),
+            [
+                SOI,
+                b"\xff\xc0\0\x0b\x08\0\0\0\x01\x01\x01\x11\0",
+                SOS,
+                DATA,
+                EOI,
+            ]
+            .concat(),
+            // The APP segment contains an entire fake frame and scan.
+            [SOI, b"\xff\xe0\0\x19", SOF, SOS, EOI].concat(),
+        ] {
+            assert_ne!(source_status(&invalid, true), STATUS_COMPLETE);
+        }
+    }
+
+    #[test]
+    fn progressive_jpeg_status_skips_restart_markers_and_walks_each_scan() {
+        let jpeg = b"\xff\xd8\xff\xc2\0\x0b\x08\0\x08\0\x10\x01\x01\x11\0\
+            \xff\xdd\0\x04\0\x01\
+            \xff\xda\0\x08\x01\x01\0\0\0\0\x12\xff\xd0\x34\
+            \xff\xda\0\x08\x01\x01\0\x01\x3f\0\x56\xff\xd0\x78\xff\xd9";
+        assert_eq!(source_status(jpeg, true), STATUS_COMPLETE);
+    }
+
+    #[test]
+    fn incremental_png_status_distinguishes_header_pixels_and_final_data() {
+        crate::bootstrap();
+        // One grayscale pixel with alpha.
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\
+            \x08\x04\0\0\0\xb5\x1c\x0c\x02\0\0\0\x0bIDAT\x78\xda\x63\x64\xf8\x0f\
+            \0\x01\x05\x01\x01\x27\x18\xe3\x66\0\0\0\0IEND\xae\x42\x60\x82";
+        const DIMENSIONS_END: usize = 24;
+        // SAFETY: every update retains the supplied CFData until replacement.
+        unsafe {
+            let update = |source, length: usize, is_final| {
+                let bytes = &PNG[..length];
+                let data = corefoundation::api::CFDataCreate(
+                    std::ptr::null(),
+                    bytes.as_ptr(),
+                    bytes.len() as isize,
+                );
+                CGImageSourceUpdateData(source, data, is_final);
+                corefoundation::api::CFRelease(data);
+                CGImageSourceGetStatusAtIndex(source, 0)
+            };
+            let source = CGImageSourceCreateIncremental(std::ptr::null());
+            assert_eq!(
+                CGImageSourceGetStatusAtIndex(source, 0),
+                STATUS_READING_HEADER
+            );
+            assert_eq!(
+                update(source, PNG_SIGNATURE.len(), 0),
+                STATUS_READING_HEADER
+            );
+            assert_eq!(update(source, DIMENSIONS_END, 0), STATUS_INCOMPLETE);
+            assert_eq!(CGImageSourceGetCount(source), 1);
+            assert_eq!(update(source, PNG.len(), 0), STATUS_INCOMPLETE);
+            assert_eq!(update(source, PNG.len(), 1), STATUS_COMPLETE);
+            assert_eq!(
+                CGImageSourceGetStatusAtIndex(source, 1),
+                STATUS_INVALID_DATA
+            );
+            corefoundation::api::CFRelease(source);
+            for length in [PNG_SIGNATURE.len(), DIMENSIONS_END, PNG.len() - 1] {
+                let truncated = CGImageSourceCreateIncremental(std::ptr::null());
+                assert_eq!(update(truncated, length, 1), STATUS_UNEXPECTED_EOF);
+                corefoundation::api::CFRelease(truncated);
+            }
         }
     }
 
