@@ -98,6 +98,10 @@ struct ByrefHelpers {
 fn latching_incr(flags: &AtomicI32) {
     let mut current = flags.load(Ordering::Relaxed);
     loop {
+        // A dying block is never resurrected by a late copy.
+        if current & flag::DEALLOCATING != 0 {
+            return;
+        }
         if current & flag::REFCOUNT_MASK == flag::REFCOUNT_MASK {
             return;
         }
@@ -271,6 +275,8 @@ pub fn release(block: Id) {
         return;
     }
     crate::debug::begin_deallocation(block as Id);
+    // The latch is set, so no weak load can retain the block from here on.
+    crate::arc::clear_weak_references(block as Id);
     // SAFETY: nothing holds a reference; the dispose helper is the compiler's
     // and undoes exactly what the copy helper did.
     unsafe {
@@ -485,6 +491,57 @@ pub unsafe fn is_block(object: Id) -> bool {
     [&STACK_CLASS, &GLOBAL_CLASS, &MALLOC_CLASS]
         .iter()
         .any(|cell| cell.load(Ordering::Relaxed) == isa)
+}
+
+/// Whether a weak slot may hold `block`: a heap block, whose last release clears
+/// the slots, or a global one, which never dies. A stack block dies with its
+/// frame, silently.
+///
+/// # Safety
+///
+/// `block` must be a block literal.
+pub(crate) unsafe fn is_weak_target(block: Id) -> bool {
+    // SAFETY: the header is the first words of every block.
+    let flags = unsafe { (*(block as *const Block)).flags.load(Ordering::Relaxed) };
+    flags & (flag::NEEDS_FREE | flag::IS_GLOBAL) != 0
+}
+
+/// Add a reference to `block` unless its last release has happened, for a
+/// caller holding none of its own. Global blocks are not counted.
+///
+/// # Safety
+///
+/// `block` must be a block literal whose storage is kept allocated, as the weak
+/// table does until `clear_weak_references`.
+pub(crate) unsafe fn try_retain(block: Id) -> bool {
+    // SAFETY: the caller's obligation.
+    let flags = unsafe { &(*(block as *const Block)).flags };
+    if flags.load(Ordering::Relaxed) & flag::NEEDS_FREE == 0 {
+        return true;
+    }
+    flags
+        .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+            if current & flag::DEALLOCATING != 0 {
+                return None;
+            }
+            // Saturated: the count stops moving, as in `latching_incr`.
+            match current & flag::REFCOUNT_MASK == flag::REFCOUNT_MASK {
+                true => Some(current),
+                false => Some(current + 2),
+            }
+        })
+        .is_ok()
+}
+
+/// Whether a heap block's last release has happened.
+///
+/// # Safety
+///
+/// As [`try_retain`].
+pub(crate) unsafe fn is_deallocating(block: Id) -> bool {
+    // SAFETY: the caller's obligation.
+    let flags = unsafe { (*(block as *const Block)).flags.load(Ordering::Acquire) };
+    flags & flag::NEEDS_FREE != 0 && flags & flag::DEALLOCATING != 0
 }
 
 unsafe extern "C" fn block_copy_message(receiver: Id, _sel: Sel) -> Id {
@@ -758,6 +815,21 @@ mod tests {
         release(first);
         assert_eq!(disposals(), 1);
         crate::arc::release(captured);
+    }
+
+    #[test]
+    fn weak_heap_block_is_zeroed_on_its_last_release() {
+        let (descriptor, _, _) = descriptor!();
+        let stack = stack_block(std::ptr::null_mut(), descriptor);
+        let heap = copy(&stack as *const Literal as Id);
+        let mut weak: Id = std::ptr::null_mut();
+        assert_eq!(crate::arc::store_weak(&mut weak, heap), heap);
+
+        release(heap);
+
+        assert!(weak.is_null());
+        assert!(crate::arc::load_weak_retained(&mut weak).is_null());
+        crate::arc::destroy_weak(&mut weak);
     }
 
     /// A global block is itself, copied or not, and releasing one does nothing -

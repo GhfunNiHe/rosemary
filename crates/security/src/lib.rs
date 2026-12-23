@@ -4,6 +4,7 @@ pub mod cssm;
 pub mod keychain;
 pub mod legacy;
 mod requirement;
+pub mod ssl;
 pub mod status;
 pub mod task;
 pub mod trust;
@@ -13,6 +14,7 @@ exports::group! {
     cssm,
     keychain,
     legacy,
+    ssl,
     status,
     task,
     trust,

@@ -1,14 +1,17 @@
-use std::sync::OnceLock;
+use corefoundation::runloop::{self, RunLoop, Source};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use objc::class::Class;
 use objc::object::Id;
 use objc::sel::Sel;
 
 use corefoundation::base::CFTypeRef;
+use std::io::Read;
 
 use crate::block;
-use crate::boxed::{Body, contents, make, register};
+use crate::boxed::{Body, contents_ref, make, register};
 use crate::define::{class_methods, methods};
 
 /// How long a request waits when nothing said otherwise. Apple's default.
@@ -59,13 +62,8 @@ fn request_class() -> &'static Class {
     let ptr = *CLASS.get_or_init(|| {
         // The mutable class descends from the immutable one, which is what a
         // guest's `isKindOfClass:` asks about either way.
-        let base = register::<Request>(c"NSURLRequest", None);
-        let mutable = corefoundation::base::register(
-            c"NSMutableURLRequest",
-            Some(base),
-            size_of::<Body<Request>>(),
-            false,
-        );
+        let base = register::<Mutex<Request>>(c"NSURLRequest", None);
+        let mutable = register::<Mutex<Request>>(c"NSMutableURLRequest", Some(base));
         objc::class::ptr(mutable) as usize
     });
     // SAFETY: the cell holds a class this function registered.
@@ -79,9 +77,15 @@ fn immutable_request_class() -> &'static Class {
 
 /// # Safety
 ///
-/// `receiver` must be null or an object this runtime allocated.
-unsafe fn request_of<'a>(receiver: Id) -> Option<&'a mut Request> {
-    unsafe { contents(receiver, immutable_request_class()) }
+/// `receiver` must be nil or held alive until the returned guard drops.
+unsafe fn request_of<'a>(receiver: Id) -> Option<MutexGuard<'a, Request>> {
+    let request = unsafe { contents_ref::<Mutex<Request>>(receiver, immutable_request_class()) }?;
+    Some(request.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+// Do not hold the request lock across transport or delegate calls.
+unsafe fn snapshot(receiver: Id) -> Option<Request> {
+    Some(unsafe { request_of(receiver) }?.clone())
 }
 
 /// `+requestWithURL:`, and the two-and-three-argument forms.
@@ -118,7 +122,10 @@ fn autoreleased_request(url: Id, timeout: f64) -> Id {
         true => timeout,
         false => DEFAULT_TIMEOUT_SECONDS,
     };
-    objc::arc::autorelease(make(request_class(), Request::new(text, timeout)))
+    objc::arc::autorelease(make(
+        request_class(),
+        Mutex::new(Request::new(text, timeout)),
+    ))
 }
 
 /// `-initWithURL:cachePolicy:timeoutInterval:`, for a request a guest
@@ -139,7 +146,7 @@ unsafe extern "C" fn init_with_url_policy_timeout(
     let mut request = Request::new(text, timeout);
     request.cache_policy = policy;
     // SAFETY: an instance of a request class, allocated and still empty.
-    unsafe { crate::boxed::fill(receiver, request) };
+    unsafe { crate::boxed::fill(receiver, Mutex::new(request)) };
     receiver
 }
 
@@ -158,7 +165,7 @@ unsafe extern "C" fn init_request(receiver: Id, sel: Sel) -> Id {
 pub fn request_for(url: &str) -> Id {
     objc::arc::autorelease(make(
         request_class(),
-        Request::new(url.to_string(), DEFAULT_TIMEOUT_SECONDS),
+        Mutex::new(Request::new(url.to_string(), DEFAULT_TIMEOUT_SECONDS)),
     ))
 }
 
@@ -202,7 +209,7 @@ unsafe extern "C" fn set_url(receiver: Id, _sel: Sel, url: Id) {
         return;
     };
     // SAFETY: the receiver is a request this module made.
-    if let Some(request) = unsafe { request_of(receiver) } {
+    if let Some(mut request) = unsafe { request_of(receiver) } {
         request.url = text;
     }
 }
@@ -220,7 +227,7 @@ unsafe extern "C" fn set_http_method(receiver: Id, _sel: Sel, method: Id) {
     // SAFETY: an `NSString`, or nil.
     let method = unsafe { text(method) };
     // SAFETY: the receiver is a request this module made.
-    if let Some(request) = unsafe { request_of(receiver) } {
+    if let Some(mut request) = unsafe { request_of(receiver) } {
         request.method = method.to_ascii_uppercase();
     }
 }
@@ -239,7 +246,7 @@ unsafe extern "C" fn set_value_for_header(receiver: Id, _sel: Sel, value: Id, fi
     // SAFETY: both are `NSString`s, or nil.
     let (value, field) = unsafe { (text(value), text(field)) };
     // SAFETY: the receiver is a request this module made.
-    let Some(request) = (unsafe { request_of(receiver) }) else {
+    let Some(mut request) = (unsafe { request_of(receiver) }) else {
         return;
     };
     request
@@ -254,7 +261,7 @@ unsafe extern "C" fn add_value_for_header(receiver: Id, _sel: Sel, value: Id, fi
     // SAFETY: both are `NSString`s, or nil.
     let (value, field) = unsafe { (text(value), text(field)) };
     // SAFETY: the receiver is a request this module made.
-    if let Some(request) = unsafe { request_of(receiver) }
+    if let Some(mut request) = unsafe { request_of(receiver) }
         && !field.is_empty()
     {
         request.headers.push((field, value));
@@ -292,7 +299,7 @@ unsafe extern "C" fn set_http_body(receiver: Id, _sel: Sel, data: Id) {
         .map(|d| d.clone())
         .unwrap_or_default();
     // SAFETY: the receiver is a request this module made.
-    if let Some(request) = unsafe { request_of(receiver) } {
+    if let Some(mut request) = unsafe { request_of(receiver) } {
         request.body = bytes;
     }
 }
@@ -312,7 +319,7 @@ unsafe extern "C" fn http_body(receiver: Id, _sel: Sel) -> Id {
 
 unsafe extern "C" fn set_timeout_interval(receiver: Id, _sel: Sel, timeout: f64) {
     // SAFETY: the receiver is a request this module made.
-    if let Some(request) = unsafe { request_of(receiver) }
+    if let Some(mut request) = unsafe { request_of(receiver) }
         && timeout > 0.0
     {
         request.timeout = timeout;
@@ -321,7 +328,7 @@ unsafe extern "C" fn set_timeout_interval(receiver: Id, _sel: Sel, timeout: f64)
 
 unsafe extern "C" fn set_cache_policy(receiver: Id, _sel: Sel, policy: usize) {
     // SAFETY: the receiver is a request this module made.
-    if let Some(request) = unsafe { request_of(receiver) } {
+    if let Some(mut request) = unsafe { request_of(receiver) } {
         request.cache_policy = policy;
     }
 }
@@ -333,7 +340,7 @@ unsafe extern "C" fn cache_policy(receiver: Id, _sel: Sel) -> usize {
 
 unsafe extern "C" fn set_network_service_type(receiver: Id, _sel: Sel, kind: usize) {
     // SAFETY: the receiver is a request this module made.
-    if let Some(request) = unsafe { request_of(receiver) } {
+    if let Some(mut request) = unsafe { request_of(receiver) } {
         request.service_type = kind;
     }
 }
@@ -369,9 +376,9 @@ fn response_class() -> &'static Class {
 /// # Safety
 ///
 /// `receiver` must be null or an object this runtime allocated.
-unsafe fn response_of<'a>(receiver: Id) -> Option<&'a mut Response> {
+unsafe fn response_of<'a>(receiver: Id) -> Option<&'a Response> {
     let base = objc::class::lookup(c"NSURLResponse").expect("registered by `response_class`");
-    unsafe { contents(receiver, base) }
+    unsafe { contents_ref(receiver, base) }
 }
 
 unsafe extern "C" fn status_code(receiver: Id, _sel: Sel) -> i64 {
@@ -592,24 +599,72 @@ impl Failure {
     }
 }
 
-/// Perform `request`, returning the response and its body or a message.
-fn perform(request: &Request) -> Result<(Response, Vec<u8>), String> {
-    let preferring_ipv4 = IPV6_UNROUTED.load(Ordering::Relaxed);
-    let agent = match preferring_ipv4 {
-        true => ipv4_agent(),
-        false => agent(),
+#[derive(Default)]
+struct TransportCancel {
+    cancelled: Arc<AtomicBool>,
+    active: Mutex<Option<ureq::Agent>>,
+}
+
+impl TransportCancel {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let agent = self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(agent) = agent {
+            // Wake blocked reads and writes, including those inside TLS.
+            agent.shutdown();
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<(), Failure> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(Failure::Other("cancelled".into()));
+    }
+    Ok(())
+}
+
+fn perform(request: &Request) -> TransportResult {
+    perform_request(request, None)
+}
+
+fn perform_request(request: &Request, control: Option<&TransportCancel>) -> TransportResult {
+    let attempt = |base: &ureq::Agent| {
+        let Some(control) = control else {
+            return send(request, base, None);
+        };
+        // Shutdown must not affect another request using the shared pool.
+        let private = base.config().new_agent();
+        {
+            let mut active = control.active.lock().unwrap_or_else(|e| e.into_inner());
+            check_cancelled(Some(&control.cancelled))?;
+            *active = Some(private.clone());
+        }
+        let result = send(request, &private, Some(&control.cancelled));
+        control
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        check_cancelled(Some(&control.cancelled))?;
+        result
     };
-    match send(request, agent) {
-        // A host that publishes both families is asked for its IPv6 addresses
-        // first. On a machine that has an IPv6 address but no route to the
-        // wider IPv6 internet those fail with "network unreachable", and that
-        // is not "connection refused", so `ureq` gives up on the whole list
-        // instead of trying the IPv4 addresses the host also published. The
-        // same request, made over IPv4 only, then has somewhere to go.
+    let preferring_ipv4 = IPV6_UNROUTED.load(Ordering::Relaxed);
+    let selected = if preferring_ipv4 {
+        ipv4_agent()
+    } else {
+        agent()
+    };
+    match attempt(selected) {
+        // An unreachable IPv6 address can mask a working IPv4 route.
         Err(Failure::Unreachable(_)) if !preferring_ipv4 => {
-            let retried = send(request, ipv4_agent());
-            // An IPv4 address that is unreachable too says nothing about IPv6.
-            if !matches!(retried, Err(Failure::Unreachable(_))) {
+            let retried = attempt(ipv4_agent());
+            if !matches!(retried, Err(Failure::Unreachable(_)))
+                && !control.is_some_and(TransportCancel::is_cancelled)
+            {
                 IPV6_UNROUTED.store(true, Ordering::Relaxed);
             }
             retried.map_err(Failure::message)
@@ -618,33 +673,36 @@ fn perform(request: &Request) -> Result<(Response, Vec<u8>), String> {
     }
 }
 
-/// One attempt at `request`, over `agent`.
-fn send(request: &Request, agent: &ureq::Agent) -> Result<(Response, Vec<u8>), Failure> {
+fn send(
+    request: &Request,
+    agent: &ureq::Agent,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(Response, Vec<u8>), Failure> {
     let mut builder = ureq::http::Request::builder()
         .method(request.method.as_str())
         .uri(request.url.as_str());
     for (name, value) in &request.headers {
         builder = builder.header(name.as_str(), value.as_str());
     }
-    let timeout = std::time::Duration::from_secs_f64(request.timeout);
+    let timeout = std::time::Duration::try_from_secs_f64(request.timeout)
+        .map_err(|e| Failure::Other(e.to_string()))?;
     let built = builder
         .body(())
         .map_err(|e| Failure::Other(format!("the request could not be built: {e}")))?;
-    let (mut parts, ()) = built.into_parts();
-    parts.extensions.insert(
-        ureq::config::Config::builder()
-            .timeout_global(Some(timeout))
-            .build(),
-    );
+    let (parts, ()) = built.into_parts();
     // A body is sent for every method that has one; `SendBody::none()` is what
     // makes a GET a GET rather than a POST with nothing in it.
     let body = match request.body.is_empty() {
         true => ureq::SendBody::none(),
         false => ureq::SendBody::from_owned_reader(std::io::Cursor::new(request.body.clone())),
     };
-    let mut response = agent
-        .run(ureq::http::Request::from_parts(parts, body))
-        .map_err(Failure::of)?;
+    let outgoing = agent
+        .configure_request(ureq::http::Request::from_parts(parts, body))
+        .timeout_global(Some(timeout))
+        .build();
+    check_cancelled(cancelled)?;
+    let response = agent.run(outgoing).map_err(Failure::of)?;
+    check_cancelled(cancelled)?;
 
     let status = response.status().as_u16();
     let headers = response
@@ -657,14 +715,22 @@ fn send(request: &Request, agent: &ureq::Agent) -> Result<(Response, Vec<u8>), F
             )
         })
         .collect();
-    // No cap on the body: a caller asked for the whole resource, and a limit
-    // here would hand it a truncated one it had no way to notice.
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(u64::MAX)
-        .read_to_vec()
-        .map_err(|e| Failure::Other(format!("the response body could not be read: {e}")))?;
+    const READ_CHUNK: usize = 8 * 1024;
+    let mut reader = response.into_body().into_reader();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; READ_CHUNK];
+    loop {
+        check_cancelled(cancelled)?;
+        let count = reader
+            .read(&mut chunk)
+            .map_err(|e| Failure::Other(format!("the response body could not be read: {e}")))?;
+        // Shutdown of a close-delimited body can look like EOF.
+        check_cancelled(cancelled)?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
     Ok((
         Response {
             url: request.url.clone(),
@@ -716,11 +782,84 @@ unsafe fn call_completion(block: Id, data: Id, response: Id, error: Id) {
             return;
         }
         let f: unsafe extern "C" fn(Id, Id, Id, Id) = std::mem::transmute(invoke);
-        f(block, data, response, error);
+        darwin::call_as_darwin!(f(block, data, response, error));
     }
 }
 
 //
+
+fn in_pool(work: impl FnOnce()) {
+    darwin::call_as_darwin!({
+        let pool = objc::arc::pool_push();
+        work();
+        objc::arc::pool_pop(pool);
+    });
+}
+
+// A cancelled operation drops its closure without invoking it.
+struct OwnedObject(usize);
+
+impl OwnedObject {
+    fn retain(object: Id) -> Self {
+        Self(darwin::call_as_darwin!(objc::arc::retain(object)) as usize)
+    }
+
+    fn id(&self) -> Id {
+        self.0 as Id
+    }
+}
+
+impl Drop for OwnedObject {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            in_pool(|| objc::arc::release(self.id()));
+        }
+    }
+}
+
+struct OwnedBlock(usize);
+
+impl OwnedBlock {
+    fn id(&self) -> Id {
+        self.0 as Id
+    }
+}
+
+impl Drop for OwnedBlock {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            in_pool(|| objc::block::release(self.id()));
+        }
+    }
+}
+
+type TransportResult = Result<(Response, Vec<u8>), String>;
+
+fn spawn_transport(
+    name: &str,
+    perform: impl FnOnce() -> TransportResult + Send + 'static,
+    finish: impl FnOnce(TransportResult) + Send + 'static,
+) {
+    // Keep the completion available if the OS rejects the thread.
+    let finish = Arc::new(Mutex::new(Some(finish)));
+    let worker = Arc::clone(&finish);
+    let spawned = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _darwin = darwin::tls::DarwinThread::enter();
+            let finish = worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(finish) = finish {
+                let result = perform();
+                in_pool(|| finish(result));
+            }
+        });
+    if let Err(error) = spawned {
+        let finish = finish.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(finish) = finish {
+            in_pool(|| finish(Err(error.to_string())));
+        }
+    }
+}
 
 /// A data task: the request it will make, and the handler it will call.
 struct Task {
@@ -731,29 +870,30 @@ struct Task {
     delegate: usize,
     session: usize,
     download: bool,
-    description: usize,
+    description: Mutex<usize>,
     response: std::sync::atomic::AtomicUsize,
     /// Whether `-resume` has already been sent, so a second one does nothing -
     /// which is what Apple's does for a task that is no longer suspended.
-    started: bool,
-    canceled: bool,
+    started: AtomicBool,
+    canceled: AtomicBool,
 }
 
 impl Drop for Task {
     fn drop(&mut self) {
-        objc::arc::release(self.description as Id);
-        objc::arc::release(self.response.load(std::sync::atomic::Ordering::Relaxed) as Id);
-        if !self.started {
-            objc::block::release(self.completion as Id);
-            objc::arc::release(self.delegate as Id);
-            objc::arc::release(self.session as Id);
+        drop(OwnedObject(
+            *self
+                .description
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner()),
+        ));
+        drop(OwnedObject(self.response.load(Ordering::Relaxed)));
+        if !*self.started.get_mut() {
+            drop(OwnedBlock(self.completion));
+            drop(OwnedObject(self.delegate));
+            drop(OwnedObject(self.session));
         }
     }
 }
-
-// SAFETY: the block is a heap copy the task owns until its handler has run, and
-// the runtime it belongs to is shared across threads already.
-unsafe impl Send for Task {}
 
 fn task_class() -> &'static Class {
     static CLASS: OnceLock<usize> = OnceLock::new();
@@ -781,125 +921,123 @@ fn download_task_class() -> &'static Class {
 /// asynchronous API is entitled to.
 unsafe extern "C" fn resume(receiver: Id, _sel: Sel) {
     // SAFETY: the receiver is a task this module made.
-    let Some(task) = (unsafe { contents::<Task>(receiver, task_class()) }) else {
+    let Some(task) = (unsafe { contents_ref::<Task>(receiver, task_class()) }) else {
         return;
     };
-    if task.started || task.canceled {
+    if task.canceled.load(Ordering::Acquire) || task.started.swap(true, Ordering::AcqRel) {
         return;
     }
-    task.started = true;
     let request = task.request.clone();
-    let completion = task.completion;
-    let delegate = task.delegate;
-    let session = task.session;
+    let completion_owner = OwnedBlock(task.completion);
+    let delegate_owner = OwnedObject(task.delegate);
+    let session_owner = OwnedObject(task.session);
     let download = task.download;
-    let task_id = objc::arc::retain(receiver) as usize;
-    std::thread::spawn(move || {
-        // A thread of this runtime's making needs a pool of its own: everything
-        // handed to the completion handler is autoreleased into it.
-        let pool = objc::arc::pool_push();
-        if download {
-            let result = perform(&request).and_then(|(response, bytes)| {
-                // SAFETY: the task is retained for the duration of this worker.
-                if let Some(task) = unsafe { contents::<Task>(task_id as Id, task_class()) } {
-                    let object = make(response_class(), response);
-                    task.response
-                        .store(object as usize, std::sync::atomic::Ordering::Release);
-                }
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let path = format!(
-                    "/tmp/rosemary-download-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                );
-                let host = prefix::ns::host_path(&path);
-                std::fs::write(host, bytes).map_err(|e| e.to_string())?;
-                Ok(path)
-            });
-            if completion != 0 {
-                // The handler form: no delegate callbacks. Apple removes the
-                // file once the handler returns, so the handler must move it.
-                let response = unsafe { contents::<Task>(task_id as Id, task_class()) }
-                    .map_or(0, |t| t.response.load(std::sync::atomic::Ordering::Acquire));
-                let (url, error) = match &result {
-                    Ok(path) => (
-                        objc::arc::autorelease(corefoundation::url::new_file_url(path, false) as Id),
-                        std::ptr::null_mut(),
-                    ),
-                    Err(message) => (
-                        std::ptr::null_mut(),
-                        crate::error::make(
+    let task_owner = OwnedObject::retain(receiver);
+    spawn_transport(
+        "NSURLSessionTask",
+        move || perform(&request),
+        move |result| {
+            let task_id = task_owner.id() as usize;
+            let completion = completion_owner.id() as usize;
+            let delegate = delegate_owner.id() as usize;
+            let session = session_owner.id() as usize;
+            if download {
+                let result = result.and_then(|(response, bytes)| {
+                    // SAFETY: the task is retained for the duration of this worker.
+                    if let Some(task) = unsafe { contents_ref::<Task>(task_id as Id, task_class()) }
+                    {
+                        let object = make(response_class(), response);
+                        task.response
+                            .store(object as usize, std::sync::atomic::Ordering::Release);
+                    }
+                    static NEXT: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let path = format!(
+                        "/tmp/rosemary-download-{}-{}",
+                        std::process::id(),
+                        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    );
+                    let host = prefix::ns::host_path(&path);
+                    std::fs::write(host, bytes).map_err(|e| e.to_string())?;
+                    Ok(path)
+                });
+                if completion != 0 {
+                    // The handler form: no delegate callbacks. Apple removes the
+                    // file once the handler returns, so the handler must move it.
+                    let response = unsafe { contents_ref::<Task>(task_id as Id, task_class()) }
+                        .map_or(0, |t| t.response.load(std::sync::atomic::Ordering::Acquire));
+                    let (url, error) = match &result {
+                        Ok(path) => (
+                            objc::arc::autorelease(
+                                corefoundation::url::new_file_url(path, false) as Id
+                            ),
+                            std::ptr::null_mut(),
+                        ),
+                        Err(message) => (
+                            std::ptr::null_mut(),
+                            crate::error::make(
+                                crate::error::NSURL_ERROR_DOMAIN,
+                                crate::error::NSURL_ERROR_UNKNOWN,
+                                message,
+                            ),
+                        ),
+                    };
+                    // SAFETY: the block was retained when the task was made, and
+                    // takes (NSURL *, NSURLResponse *, NSError *) like the data one.
+                    unsafe { call_completion(completion as Id, url, response as Id, error) };
+                    if let Ok(path) = &result {
+                        let _ = std::fs::remove_file(prefix::ns::host_path(path));
+                    }
+                } else {
+                    let error = match result {
+                        Ok(path) => {
+                            let url = corefoundation::url::new_file_url(&path, false) as Id;
+                            // SAFETY: the delegate implements this optional method, and
+                            // the task retains it until the callback returns.
+                            unsafe {
+                                let f: unsafe extern "C" fn(Id, Sel, Id, Id, Id) =
+                                    std::mem::transmute(objc::msg::entry());
+                                f(
+                                    delegate as Id,
+                                    objc::sel::get(
+                                        "URLSession:downloadTask:didFinishDownloadingToURL:",
+                                    ),
+                                    session as Id,
+                                    task_id as Id,
+                                    url,
+                                );
+                                corefoundation::api::CFRelease(url as CFTypeRef);
+                            }
+                            std::ptr::null_mut()
+                        }
+                        Err(message) => crate::error::make(
                             crate::error::NSURL_ERROR_DOMAIN,
                             crate::error::NSURL_ERROR_UNKNOWN,
-                            message,
+                            &message,
                         ),
-                    ),
-                };
-                // SAFETY: the block was retained when the task was made, and
-                // takes (NSURL *, NSURLResponse *, NSError *) like the data one.
-                unsafe { call_completion(completion as Id, url, response as Id, error) };
-                if let Ok(path) = &result {
-                    let _ = std::fs::remove_file(prefix::ns::host_path(path));
-                }
-            } else {
-                let error = match result {
-                    Ok(path) => {
-                        let url = corefoundation::url::new_file_url(&path, false) as Id;
-                        // SAFETY: the delegate implements this optional method, and
-                        // the task retains it until the callback returns.
-                        unsafe {
-                            let f: unsafe extern "C" fn(Id, Sel, Id, Id, Id) =
-                                std::mem::transmute(objc::msg::entry());
-                            f(
-                                delegate as Id,
-                                objc::sel::get(
-                                    "URLSession:downloadTask:didFinishDownloadingToURL:",
-                                ),
-                                session as Id,
-                                task_id as Id,
-                                url,
-                            );
-                            corefoundation::api::CFRelease(url as CFTypeRef);
-                        }
-                        std::ptr::null_mut()
+                    };
+                    // SAFETY: the delegate and session are retained by this task.
+                    unsafe {
+                        let f: unsafe extern "C" fn(Id, Sel, Id, Id, Id) =
+                            std::mem::transmute(objc::msg::entry());
+                        f(
+                            delegate as Id,
+                            objc::sel::get("URLSession:task:didCompleteWithError:"),
+                            session as Id,
+                            task_id as Id,
+                            error,
+                        );
                     }
-                    Err(message) => crate::error::make(
-                        crate::error::NSURL_ERROR_DOMAIN,
-                        crate::error::NSURL_ERROR_UNKNOWN,
-                        &message,
-                    ),
-                };
-                // SAFETY: the delegate and session are retained by this task.
-                unsafe {
-                    let f: unsafe extern "C" fn(Id, Sel, Id, Id, Id) =
-                        std::mem::transmute(objc::msg::entry());
-                    f(
-                        delegate as Id,
-                        objc::sel::get("URLSession:task:didCompleteWithError:"),
-                        session as Id,
-                        task_id as Id,
-                        error,
-                    );
                 }
+            } else if completion == 0 && delegate != 0 {
+                deliver(delegate as Id, session as Id, task_id as Id, result);
+            } else {
+                let (data, response, error) = objects(result);
+                // SAFETY: the block was retained when the task was made.
+                unsafe { call_completion(completion as Id, data, response, error) };
             }
-        } else if completion == 0 && delegate != 0 {
-            deliver(
-                delegate as Id,
-                session as Id,
-                task_id as Id,
-                perform(&request),
-            );
-        } else {
-            let (data, response, error) = objects(perform(&request));
-            // SAFETY: the block was retained when the task was made.
-            unsafe { call_completion(completion as Id, data, response, error) };
-        }
-        objc::arc::pool_pop(pool);
-        objc::block::release(completion as Id);
-        objc::arc::release(delegate as Id);
-        objc::arc::release(session as Id);
-        objc::arc::release(task_id as Id);
-    });
+        },
+    );
 }
 
 /// `NSURLSessionResponseDisposition`.
@@ -931,7 +1069,7 @@ fn deliver(delegate: Id, session: Id, task: Id, result: Result<(Response, Vec<u8
         Ok((response, bytes)) => {
             let response = make(response_class(), response);
             // SAFETY: the task is retained for the duration of this worker.
-            if let Some(state) = unsafe { contents::<Task>(task, task_class()) } {
+            if let Some(state) = unsafe { contents_ref::<Task>(task, task_class()) } {
                 let old = state
                     .response
                     .swap(response as usize, std::sync::atomic::Ordering::AcqRel);
@@ -1033,17 +1171,22 @@ impl Drop for Configuration {
 }
 
 fn configuration_class() -> &'static Class {
-    register::<Configuration>(c"NSURLSessionConfiguration", None)
+    register::<Mutex<Configuration>>(c"NSURLSessionConfiguration", None)
 }
 
-fn configuration_of<'a>(receiver: Id) -> Option<&'a mut Configuration> {
-    // SAFETY: a configuration this module made, or anything else.
-    unsafe { contents::<Configuration>(receiver, configuration_class()) }
+fn configuration_of<'a>(receiver: Id) -> Option<MutexGuard<'a, Configuration>> {
+    // SAFETY: a live object held by the caller throughout the access.
+    let configuration =
+        unsafe { contents_ref::<Mutex<Configuration>>(receiver, configuration_class()) }?;
+    Some(configuration.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The configuration a session made without one has.
 fn default_configuration() -> Id {
-    objc::arc::autorelease(make(configuration_class(), Configuration::new()))
+    objc::arc::autorelease(make(
+        configuration_class(),
+        Mutex::new(Configuration::new()),
+    ))
 }
 
 /// `+defaultSessionConfiguration`, and `+ephemeralSessionConfiguration`.
@@ -1060,23 +1203,28 @@ unsafe extern "C" fn configuration_copy(
     _zone: *mut std::ffi::c_void,
 ) -> Id {
     match configuration_of(receiver) {
-        Some(configuration) => make(configuration_class(), configuration.clone()),
+        Some(configuration) => make(configuration_class(), Mutex::new(configuration.clone())),
         None => std::ptr::null_mut(),
     }
 }
 
 unsafe extern "C" fn additional_headers(receiver: Id, _sel: Sel) -> Id {
-    configuration_of(receiver).map_or(std::ptr::null_mut(), |c| c.additional_headers as Id)
+    let held = configuration_of(receiver).map_or(std::ptr::null_mut(), |c| {
+        objc::arc::retain(c.additional_headers as Id)
+    });
+    objc::arc::autorelease(held)
 }
 
 unsafe extern "C" fn set_additional_headers(receiver: Id, _sel: Sel, headers: Id) {
-    if let Some(configuration) = configuration_of(receiver) {
-        let copy = match headers.is_null() {
-            true => 0,
-            false => send_copy(headers) as usize,
-        };
-        objc::arc::release(std::mem::replace(&mut configuration.additional_headers, copy) as Id);
+    let mut copy = if headers.is_null() {
+        0
+    } else {
+        send_copy(headers) as usize
+    };
+    if let Some(mut state) = configuration_of(receiver) {
+        std::mem::swap(&mut state.additional_headers, &mut copy);
     }
+    drop(OwnedObject(copy));
 }
 
 unsafe extern "C" fn request_timeout(receiver: Id, _sel: Sel) -> f64 {
@@ -1084,7 +1232,7 @@ unsafe extern "C" fn request_timeout(receiver: Id, _sel: Sel) -> f64 {
 }
 
 unsafe extern "C" fn set_request_timeout(receiver: Id, _sel: Sel, seconds: f64) {
-    if let Some(configuration) = configuration_of(receiver) {
+    if let Some(mut configuration) = configuration_of(receiver) {
         configuration.request_timeout = seconds;
     }
 }
@@ -1094,21 +1242,25 @@ unsafe extern "C" fn resource_timeout(receiver: Id, _sel: Sel) -> f64 {
 }
 
 unsafe extern "C" fn set_resource_timeout(receiver: Id, _sel: Sel, seconds: f64) {
-    if let Some(configuration) = configuration_of(receiver) {
+    if let Some(mut configuration) = configuration_of(receiver) {
         configuration.resource_timeout = seconds;
     }
 }
 
 unsafe extern "C" fn cookie_storage(receiver: Id, _sel: Sel) -> Id {
-    configuration_of(receiver).map_or(std::ptr::null_mut(), |c| c.cookie_storage as Id)
+    let held = configuration_of(receiver).map_or(std::ptr::null_mut(), |c| {
+        objc::arc::retain(c.cookie_storage as Id)
+    });
+    objc::arc::autorelease(held)
 }
 
 /// FIXME (ACCURACY): kept only: no cookie is sent from or saved to it.
 unsafe extern "C" fn set_cookie_storage(receiver: Id, _sel: Sel, storage: Id) {
-    if let Some(configuration) = configuration_of(receiver) {
-        let kept = objc::arc::retain(storage) as usize;
-        objc::arc::release(std::mem::replace(&mut configuration.cookie_storage, kept) as Id);
+    let mut kept = objc::arc::retain(storage) as usize;
+    if let Some(mut state) = configuration_of(receiver) {
+        std::mem::swap(&mut state.cookie_storage, &mut kept);
     }
+    drop(OwnedObject(kept));
 }
 
 unsafe extern "C" fn should_set_cookies(receiver: Id, _sel: Sel) -> u8 {
@@ -1116,7 +1268,7 @@ unsafe extern "C" fn should_set_cookies(receiver: Id, _sel: Sel) -> u8 {
 }
 
 unsafe extern "C" fn set_should_set_cookies(receiver: Id, _sel: Sel, flag: u8) {
-    if let Some(configuration) = configuration_of(receiver) {
+    if let Some(mut configuration) = configuration_of(receiver) {
         configuration.should_set_cookies = flag != 0;
     }
 }
@@ -1127,7 +1279,7 @@ unsafe extern "C" fn configuration_cache_policy(receiver: Id, _sel: Sel) -> usiz
 
 /// FIXME (ACCURACY): kept only; nothing here caches.
 unsafe extern "C" fn set_configuration_cache_policy(receiver: Id, _sel: Sel, policy: usize) {
-    if let Some(configuration) = configuration_of(receiver) {
+    if let Some(mut configuration) = configuration_of(receiver) {
         configuration.cache_policy = policy;
     }
 }
@@ -1251,40 +1403,47 @@ fn disposition(delegate: Id, session: Id, task: Id, response: Id) -> isize {
 /// here.
 unsafe extern "C" fn cancel(receiver: Id, _sel: Sel) {
     // SAFETY: the receiver is a task this module made.
-    if let Some(task) = unsafe { contents::<Task>(receiver, task_class()) } {
-        task.canceled = true;
+    if let Some(task) = unsafe { contents_ref::<Task>(receiver, task_class()) } {
+        task.canceled.store(true, Ordering::Release);
     }
 }
 
 unsafe extern "C" fn set_task_description(receiver: Id, _sel: Sel, description: Id) {
     // SAFETY: the receiver is a task this module made.
-    let Some(task) = (unsafe { contents::<Task>(receiver, task_class()) }) else {
+    let Some(task) = (unsafe { contents_ref::<Task>(receiver, task_class()) }) else {
         return;
     };
+    let held = objc::arc::retain(description) as usize;
     let old = std::mem::replace(
-        &mut task.description,
-        objc::arc::retain(description) as usize,
+        &mut *task.description.lock().unwrap_or_else(|e| e.into_inner()),
+        held,
     );
-    objc::arc::release(old as Id);
+    drop(OwnedObject(old));
 }
 
 unsafe extern "C" fn task_description(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: the receiver is a task this module made.
-    unsafe { contents::<Task>(receiver, task_class()) }
-        .map_or(std::ptr::null_mut(), |task| task.description as Id)
+    unsafe { contents_ref::<Task>(receiver, task_class()) }.map_or(std::ptr::null_mut(), |task| {
+        let held =
+            objc::arc::retain(*task.description.lock().unwrap_or_else(|e| e.into_inner()) as Id);
+        objc::arc::autorelease(held)
+    })
 }
 
 unsafe extern "C" fn task_current_request(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: the receiver is a task this module made.
-    let Some(task) = (unsafe { contents::<Task>(receiver, task_class()) }) else {
+    let Some(task) = (unsafe { contents_ref::<Task>(receiver, task_class()) }) else {
         return std::ptr::null_mut();
     };
-    objc::arc::autorelease(make(immutable_request_class(), task.request.clone()))
+    objc::arc::autorelease(make(
+        immutable_request_class(),
+        Mutex::new(task.request.clone()),
+    ))
 }
 
 unsafe extern "C" fn task_response(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: the receiver is a task this module made.
-    unsafe { contents::<Task>(receiver, task_class()) }.map_or(std::ptr::null_mut(), |task| {
+    unsafe { contents_ref::<Task>(receiver, task_class()) }.map_or(std::ptr::null_mut(), |task| {
         task.response.load(std::sync::atomic::Ordering::Acquire) as Id
     })
 }
@@ -1363,12 +1522,12 @@ fn new_session(configuration: Id, delegate: Id) -> Id {
 
 fn send_copy(object: Id) -> Id {
     // SAFETY: `id (id, SEL)`.
-    unsafe { objc::msg_send!(object, objc::sel::get("copy"); Id) }
+    unsafe { darwin::call_as_darwin!(objc::msg_send!(object, objc::sel::get("copy"); Id)) }
 }
 
 unsafe extern "C" fn session_configuration(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a session this module made.
-    let Some(session) = (unsafe { contents::<Session>(receiver, session_class()) }) else {
+    let Some(session) = (unsafe { contents_ref::<Session>(receiver, session_class()) }) else {
         return std::ptr::null_mut();
     };
     let configuration = match session.configuration {
@@ -1380,7 +1539,7 @@ unsafe extern "C" fn session_configuration(receiver: Id, _sel: Sel) -> Id {
 
 unsafe extern "C" fn session_delegate(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a session this module made.
-    unsafe { contents::<Session>(receiver, session_class()) }
+    unsafe { contents_ref::<Session>(receiver, session_class()) }
         .map_or(std::ptr::null_mut(), |s| s.delegate as Id)
 }
 
@@ -1388,12 +1547,11 @@ unsafe extern "C" fn session_delegate(receiver: Id, _sel: Sel) -> Id {
 /// where the request has none of that name, and its resource timeout.
 fn prepared(session: Id, mut request: Request) -> Request {
     // SAFETY: a session this module made, or nil.
-    let Some(session) = (unsafe { contents::<Session>(session, session_class()) }) else {
+    let Some(session) = (unsafe { contents_ref::<Session>(session, session_class()) }) else {
         return request;
     };
     // SAFETY: a configuration this module made, or zero.
-    let Some(configuration) =
-        (unsafe { contents::<Configuration>(session.configuration as Id, configuration_class()) })
+    let Some(configuration) = configuration_of(session.configuration as Id).map(|c| c.clone())
     else {
         return request;
     };
@@ -1444,10 +1602,10 @@ unsafe extern "C" fn data_task_with_request(
     completion: Id,
 ) -> Id {
     // SAFETY: a request this module made, or nil.
-    let Some(request) = (unsafe { request_of(request) }) else {
+    let Some(request) = (unsafe { snapshot(request) }) else {
         return std::ptr::null_mut();
     };
-    data_task(receiver, request.clone(), completion)
+    data_task(receiver, request, completion)
 }
 
 unsafe extern "C" fn data_task_with_request_alone(receiver: Id, sel: Sel, request: Id) -> Id {
@@ -1475,7 +1633,7 @@ unsafe extern "C" fn data_task_with_url_alone(receiver: Id, sel: Sel, url: Id) -
 fn data_task(session: Id, request: Request, completion: Id) -> Id {
     // SAFETY: a session this module made, or nil.
     let delegate =
-        unsafe { contents::<Session>(session, session_class()) }.map_or(0, |s| s.delegate);
+        unsafe { contents_ref::<Session>(session, session_class()) }.map_or(0, |s| s.delegate);
     let task = Task {
         request: prepared(session, request),
         // Copied here and released once the handler has run, because the block
@@ -1485,10 +1643,10 @@ fn data_task(session: Id, request: Request, completion: Id) -> Id {
         delegate: objc::arc::retain(delegate as Id) as usize,
         session: objc::arc::retain(session) as usize,
         download: false,
-        description: 0,
+        description: Mutex::new(0),
         response: std::sync::atomic::AtomicUsize::new(0),
-        started: false,
-        canceled: false,
+        started: AtomicBool::new(false),
+        canceled: AtomicBool::new(false),
     };
     objc::arc::autorelease(make(task_class(), task))
 }
@@ -1508,24 +1666,24 @@ unsafe extern "C" fn download_task_with_request_handler(
 
 fn download_task(receiver: Id, request: Id, completion: Id) -> Id {
     // SAFETY: a request and a session this module made.
-    let Some(request) = (unsafe { request_of(request) }) else {
+    let Some(request) = (unsafe { snapshot(request) }) else {
         return std::ptr::null_mut();
     };
-    let Some(session) = (unsafe { contents::<Session>(receiver, session_class()) }) else {
+    let Some(session) = (unsafe { contents_ref::<Session>(receiver, session_class()) }) else {
         return std::ptr::null_mut();
     };
     objc::arc::autorelease(make(
         download_task_class(),
         Task {
-            request: prepared(receiver, request.clone()),
+            request: prepared(receiver, request),
             completion: objc::block::copy(completion) as usize,
             delegate: objc::arc::retain(session.delegate as Id) as usize,
             session: objc::arc::retain(receiver) as usize,
             download: true,
-            description: 0,
+            description: Mutex::new(0),
             response: std::sync::atomic::AtomicUsize::new(0),
-            started: false,
-            canceled: false,
+            started: AtomicBool::new(false),
+            canceled: AtomicBool::new(false),
         },
     ))
 }
@@ -1533,7 +1691,7 @@ fn download_task(receiver: Id, request: Id, completion: Id) -> Id {
 //
 
 /// `+[NSURLConnection sendSynchronousRequest:returningResponse:error:]`, which
-/// is the whole of `NSURLConnection` a program still uses.
+/// blocks until the request finishes.
 unsafe extern "C" fn send_synchronous_request(
     _class: Id,
     _sel: Sel,
@@ -1542,10 +1700,10 @@ unsafe extern "C" fn send_synchronous_request(
     error_out: *mut Id,
 ) -> Id {
     // SAFETY: a request this module made, or nil.
-    let Some(request) = (unsafe { request_of(request) }) else {
+    let Some(request) = (unsafe { snapshot(request) }) else {
         return std::ptr::null_mut();
     };
-    let (data, response, error) = objects(perform(&request.clone()));
+    let (data, response, error) = objects(perform(&request));
     // Both out-parameters are optional, which is why each is checked: a caller
     // that wants only the data passes NULL for the others.
     // SAFETY: each is null or a writable `NSURLResponse *` / `NSError *` the
@@ -1559,6 +1717,585 @@ unsafe extern "C" fn send_synchronous_request(
         }
     }
     data
+}
+
+struct UrlConnection(Arc<ConnectionState>);
+
+struct ConnectionState {
+    request: Request,
+    transport: TransportCancel,
+    inner: Mutex<ConnectionInner>,
+}
+
+type Schedule = (Arc<RunLoop>, String);
+
+struct ConnectionInner {
+    delegate: Option<OwnedObject>,
+    queue: Option<OwnedObject>,
+    schedules: Vec<Schedule>,
+    started: bool,
+    registration: Option<Registration>,
+    pending: Option<DeliveryPayload>,
+}
+
+struct DeliveryPayload {
+    connection: OwnedObject,
+    delegate: OwnedObject,
+    result: TransportResult,
+}
+
+struct Registration {
+    serial: usize,
+    source: Arc<Source>,
+    schedules: Vec<Schedule>,
+}
+
+// A loop can have copied the callback just before invalidation. Its info must
+// never be a pointer into reclaimable storage.
+static DELIVERIES: Mutex<BTreeMap<usize, Weak<ConnectionState>>> = Mutex::new(BTreeMap::new());
+
+/// A delivery serial no other registration, live or retired, can be using.
+fn next_delivery_serial() -> usize {
+    use std::sync::atomic::AtomicUsize;
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn register_delivery(state: &Arc<ConnectionState>, serial: usize) {
+    DELIVERIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(serial, Arc::downgrade(state));
+}
+
+impl Registration {
+    fn new(state: &Arc<ConnectionState>, schedules: Vec<Schedule>) -> Self {
+        let serial = next_delivery_serial();
+        let source = runloop::new_private_source(Some(perform_connection_delivery), serial);
+        register_delivery(state, serial);
+        for (run_loop, mode) in &schedules {
+            run_loop.add_source(&source, mode);
+        }
+        Self {
+            serial,
+            source,
+            schedules,
+        }
+    }
+
+    /// Swap in a fresh source and serial once the scheduled pairs changed.
+    ///
+    /// A loop snapshots its sources *before* firing its `BeforeSources`
+    /// observers, so an observer that unschedules this connection and reschedules
+    /// it onto another loop would otherwise leave a still-valid, still-signalled
+    /// source in the old snapshot's hands - and the old loop would deliver the
+    /// response that now belongs to the new one. Invalidate the old source and
+    /// advance the serial so the stale snapshot cannot pass the delivery guard in
+    /// [`perform_connection_delivery`].
+    ///
+    /// `previous` is every pair the old source was attached to; `self` keeps the
+    /// pairs that remain, which the fresh source is attached to.
+    fn rotate(&mut self, state: &Arc<ConnectionState>, previous: &[Schedule]) {
+        self.source.invalidate();
+        for (run_loop, mode) in previous {
+            run_loop.remove_source(&self.source, mode);
+            run_loop.wake();
+        }
+        DELIVERIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.serial);
+        self.serial = next_delivery_serial();
+        self.source = runloop::new_private_source(Some(perform_connection_delivery), self.serial);
+        register_delivery(state, self.serial);
+        for (run_loop, mode) in &self.schedules {
+            run_loop.add_source(&self.source, mode);
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.source.invalidate();
+        DELIVERIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.serial);
+        for (run_loop, mode) in &self.schedules {
+            run_loop.remove_source(&self.source, mode);
+            run_loop.wake();
+        }
+    }
+}
+
+impl ConnectionInner {
+    fn take_payload(&mut self) -> Option<DeliveryPayload> {
+        self.registration = None;
+        self.pending.take()
+    }
+}
+
+fn connection_class() -> &'static Class {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    let ptr = *CLASS.get_or_init(|| {
+        let class = register::<UrlConnection>(c"NSURLConnection", None);
+        objc::class::ptr(class) as usize
+    });
+    // SAFETY: the cell holds a class this function registered.
+    unsafe { objc::class::from_ptr(ptr as *const Class).expect("a class") }
+}
+
+/// Read `Arc<ConnectionState>` without constructing an aliasing `&mut` across
+/// concurrent `-start`, `-cancel`, or worker threads.
+///
+/// # Safety
+///
+/// `object` must be null or an object this runtime allocated.
+unsafe fn connection_state(object: Id) -> Option<std::sync::Arc<ConnectionState>> {
+    // SAFETY: `object` is null or a live runtime object; `contents_ref` avoids
+    // creating an aliasing `&mut` across concurrent callers and worker threads.
+    unsafe { crate::boxed::contents_ref::<UrlConnection>(object, connection_class()) }
+        .map(|connection| std::sync::Arc::clone(&connection.0))
+}
+
+fn is_http_or_https(url: &str) -> bool {
+    let prefix = url.as_bytes();
+    (prefix.len() >= 7 && prefix[..7].eq_ignore_ascii_case(b"http://"))
+        || (prefix.len() >= 8 && prefix[..8].eq_ignore_ascii_case(b"https://"))
+}
+
+unsafe extern "C" fn can_handle_request(_class: Id, _sel: Sel, request: Id) -> u8 {
+    // SAFETY: a request this module made, or nil.
+    let Some(request) = (unsafe { snapshot(request) }) else {
+        return 0;
+    };
+    is_http_or_https(&request.url) as u8
+}
+
+unsafe extern "C" fn connection_with_request_delegate(
+    _class: Id,
+    _sel: Sel,
+    request: Id,
+    delegate: Id,
+) -> Id {
+    // SAFETY: allocating an instance of `connection_class()`.
+    let object: Id = unsafe { corefoundation::base::allocate(connection_class()) };
+    if object.is_null() {
+        return std::ptr::null_mut();
+    }
+    let initialized = unsafe {
+        init_connection_with_request_delegate_start(
+            object,
+            objc::sel::get("initWithRequest:delegate:startImmediately:"),
+            request,
+            delegate,
+            1,
+        )
+    };
+    if initialized.is_null() {
+        std::ptr::null_mut()
+    } else {
+        objc::arc::autorelease(initialized)
+    }
+}
+
+unsafe extern "C" fn send_asynchronous_request(
+    _class: Id,
+    _sel: Sel,
+    request: Id,
+    queue: Id,
+    completion: Id,
+) {
+    // SAFETY: a request this module made, or nil.
+    let Some(request) = (unsafe { snapshot(request) }) else {
+        return;
+    };
+    let completion = OwnedBlock(darwin::call_as_darwin!(objc::block::copy(completion)) as usize);
+    let queue = OwnedObject::retain(queue);
+    spawn_transport(
+        "NSURLConnection.async",
+        move || perform(&request),
+        move |result| {
+            let invoke = move || {
+                in_pool(|| {
+                    let (data, response, error) = objects(result);
+                    // NSURLConnection passes the response first, unlike NSURLSession.
+                    unsafe { call_completion(completion.id(), response, data, error) };
+                })
+            };
+            if queue.id().is_null() {
+                invoke();
+            } else {
+                enqueue_delivery(queue, invoke);
+            }
+        },
+    );
+}
+
+fn enqueue_delivery(queue: OwnedObject, work: impl FnOnce() + Send + 'static) {
+    let operation = OwnedObject(crate::operation::with_work(work) as usize);
+    crate::operation::add_to_queue(queue.id(), operation.id());
+}
+
+unsafe extern "C" fn init_connection_with_request_delegate(
+    receiver: Id,
+    sel: Sel,
+    request: Id,
+    delegate: Id,
+) -> Id {
+    unsafe { init_connection_with_request_delegate_start(receiver, sel, request, delegate, 1) }
+}
+
+unsafe extern "C" fn init_connection_with_request_delegate_start(
+    receiver: Id,
+    _sel: Sel,
+    request: Id,
+    delegate: Id,
+    start_immediately: i8,
+) -> Id {
+    // SAFETY: a request this module made, or nil.
+    let Some(request) = (unsafe { snapshot(request) }) else {
+        objc::arc::release(receiver);
+        return std::ptr::null_mut();
+    };
+    let state = Arc::new(ConnectionState {
+        request,
+        transport: TransportCancel::default(),
+        inner: Mutex::new(ConnectionInner {
+            delegate: Some(OwnedObject::retain(delegate)),
+            queue: None,
+            schedules: Vec::new(),
+            started: false,
+            registration: None,
+            pending: None,
+        }),
+    });
+    // SAFETY: `receiver` is an uninitialized instance of `connection_class()`.
+    unsafe { crate::boxed::fill(receiver, UrlConnection(state)) };
+    if start_immediately != 0 {
+        start_connection(receiver);
+    }
+    receiver
+}
+
+unsafe extern "C" fn perform_connection_delivery(info: *mut std::ffi::c_void) {
+    let serial = info as usize;
+    let state = DELIVERIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&serial)
+        .and_then(Weak::upgrade);
+    let Some(state) = state else { return };
+    let payload = {
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // An invalidated source may already have been copied by another loop.
+        if inner.pending.is_none()
+            || inner
+                .registration
+                .as_ref()
+                .is_none_or(|r| r.serial != serial)
+        {
+            return;
+        }
+        inner.take_payload()
+    };
+    if let Some(payload) = payload {
+        in_pool(|| deliver_connection_result(&state, payload));
+    }
+}
+
+struct QueuedDelivery(Arc<ConnectionState>);
+
+impl QueuedDelivery {
+    fn take(&self) -> Option<DeliveryPayload> {
+        self.0
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_payload()
+    }
+
+    fn run(self) {
+        if let Some(payload) = self.take() {
+            in_pool(|| deliver_connection_result(&self.0, payload));
+        }
+    }
+}
+
+impl Drop for QueuedDelivery {
+    fn drop(&mut self) {
+        // A cancelled operation never calls run().
+        drop(self.take());
+    }
+}
+
+fn deliver_connection_result(state: &ConnectionState, payload: DeliveryPayload) {
+    let connection = payload.connection.id();
+    let delegate = payload.delegate.id();
+    if !state.transport.is_cancelled() && !delegate.is_null() {
+        match payload.result {
+            Ok((response, bytes)) => {
+                if !state.transport.is_cancelled()
+                    && responds(delegate, "connection:didReceiveResponse:")
+                {
+                    let response_obj = objc::arc::autorelease(make(response_class(), response));
+                    // SAFETY: `void (id, SEL, NSURLConnection *, NSURLResponse *)`.
+                    unsafe {
+                        let f: unsafe extern "C" fn(Id, Sel, Id, Id) =
+                            std::mem::transmute(objc::msg::entry());
+                        darwin::call_as_darwin!(f(
+                            delegate,
+                            objc::sel::get("connection:didReceiveResponse:"),
+                            connection,
+                            response_obj,
+                        ));
+                    }
+                }
+                if !state.transport.is_cancelled()
+                    && !bytes.is_empty()
+                    && responds(delegate, "connection:didReceiveData:")
+                {
+                    let data = corefoundation::collections::new_data(bytes);
+                    // SAFETY: fresh CFData autoreleased into the delivery pool.
+                    let data = unsafe { corefoundation::api::CFAutorelease(data) as Id };
+                    // SAFETY: `void (id, SEL, NSURLConnection *, NSData *)`.
+                    unsafe {
+                        let f: unsafe extern "C" fn(Id, Sel, Id, Id) =
+                            std::mem::transmute(objc::msg::entry());
+                        darwin::call_as_darwin!(f(
+                            delegate,
+                            objc::sel::get("connection:didReceiveData:"),
+                            connection,
+                            data,
+                        ));
+                    }
+                }
+                if !state.transport.is_cancelled()
+                    && responds(delegate, "connectionDidFinishLoading:")
+                {
+                    // SAFETY: `void (id, SEL, NSURLConnection *)`.
+                    unsafe {
+                        let f: unsafe extern "C" fn(Id, Sel, Id) =
+                            std::mem::transmute(objc::msg::entry());
+                        darwin::call_as_darwin!(f(
+                            delegate,
+                            objc::sel::get("connectionDidFinishLoading:"),
+                            connection,
+                        ));
+                    }
+                }
+            }
+            Err(message) => {
+                if !state.transport.is_cancelled()
+                    && responds(delegate, "connection:didFailWithError:")
+                {
+                    let error = crate::error::make(
+                        crate::error::NSURL_ERROR_DOMAIN,
+                        crate::error::NSURL_ERROR_UNKNOWN,
+                        &message,
+                    );
+                    // SAFETY: `void (id, SEL, NSURLConnection *, NSError *)`.
+                    unsafe {
+                        let f: unsafe extern "C" fn(Id, Sel, Id, Id) =
+                            std::mem::transmute(objc::msg::entry());
+                        darwin::call_as_darwin!(f(
+                            delegate,
+                            objc::sel::get("connection:didFailWithError:"),
+                            connection,
+                            error,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn start_connection(receiver: Id) {
+    // SAFETY: a connection this module made, or nil.
+    let Some(state) = (unsafe { connection_state(receiver) }) else {
+        return;
+    };
+    {
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.started || state.transport.is_cancelled() {
+            return;
+        }
+        inner.started = true;
+        if inner.queue.is_none() {
+            let mut schedules = std::mem::take(&mut inner.schedules);
+            if schedules.is_empty() {
+                schedules.push((runloop::current(), runloop::DEFAULT_MODE.to_string()));
+            }
+            // An empty mode would finish before the worker could signal it.
+            inner.registration = Some(Registration::new(&state, schedules));
+        } else {
+            inner.schedules.clear();
+        }
+    }
+    let connection = OwnedObject::retain(receiver);
+    let worker = Arc::clone(&state);
+    spawn_transport(
+        "NSURLConnection",
+        move || perform_request(&worker.request, Some(&worker.transport)),
+        move |result| {
+            let queue = {
+                let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if state.transport.is_cancelled() {
+                    return;
+                }
+                let Some(delegate) = inner.delegate.take() else {
+                    return;
+                };
+                inner.pending = Some(DeliveryPayload {
+                    connection,
+                    delegate,
+                    result,
+                });
+                if let Some(registration) = &inner.registration {
+                    registration.source.deliver();
+                    return;
+                }
+                inner.queue.take().expect("started with a delegate queue")
+            };
+            if !state.transport.is_cancelled() {
+                let delivery = QueuedDelivery(state);
+                enqueue_delivery(queue, move || delivery.run());
+            }
+        },
+    );
+}
+
+unsafe extern "C" fn start_url_connection(receiver: Id, _sel: Sel) {
+    start_connection(receiver);
+}
+
+unsafe extern "C" fn cancel_url_connection(receiver: Id, _sel: Sel) {
+    // SAFETY: a connection this module made, or nil.
+    let Some(state) = (unsafe { connection_state(receiver) }) else {
+        return;
+    };
+    state.transport.cancel();
+    let discarded = {
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.schedules.clear();
+        (
+            inner.take_payload(),
+            inner.delegate.take(),
+            inner.queue.take(),
+        )
+    };
+    // Dealloc can reenter the connection.
+    in_pool(|| drop(discarded));
+}
+
+unsafe extern "C" fn schedule_in_run_loop(receiver: Id, _sel: Sel, loop_object: Id, mode: Id) {
+    update_schedule(receiver, loop_object, mode, true);
+}
+
+unsafe extern "C" fn unschedule_from_run_loop(receiver: Id, _sel: Sel, loop_object: Id, mode: Id) {
+    update_schedule(receiver, loop_object, mode, false);
+}
+
+fn update_schedule(receiver: Id, loop_object: Id, mode: Id, add: bool) {
+    // SAFETY: live method arguments, or nil.
+    let Some(state) = (unsafe { connection_state(receiver) }) else {
+        return;
+    };
+    let mode = unsafe { text(mode) };
+    if mode.is_empty() {
+        return;
+    }
+    let run_loop = if loop_object.is_null() {
+        runloop::current()
+    } else {
+        // SAFETY: -getCFRunLoop returns a borrowed loop held by loop_object.
+        let handle = unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(loop_object, objc::sel::get("getCFRunLoop"); CFTypeRef)
+            )
+        };
+        let Some(run_loop) = (unsafe { runloop::from_handle(handle) }) else {
+            return;
+        };
+        run_loop
+    };
+    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if state.transport.is_cancelled() {
+        return;
+    }
+    let inner = &mut *guard;
+    // A response that arrived while unscheduled must be signalled to whichever
+    // loop next picks the connection up, or it is never delivered.
+    let pending = inner.pending.is_some();
+    if !inner.started {
+        let index = inner
+            .schedules
+            .iter()
+            .position(|(existing, name)| Arc::ptr_eq(existing, &run_loop) && *name == mode);
+        match (index, add) {
+            (None, true) => inner.schedules.push((run_loop, mode)),
+            (Some(index), false) => {
+                inner.schedules.remove(index);
+            }
+            _ => {}
+        }
+        return;
+    }
+    let Some(registration) = inner.registration.as_mut() else {
+        return;
+    };
+    let index = registration
+        .schedules
+        .iter()
+        .position(|(existing, name)| Arc::ptr_eq(existing, &run_loop) && *name == mode);
+    match (index, add) {
+        (None, true) => {
+            run_loop.add_source(&registration.source, &mode);
+            registration.schedules.push((run_loop, mode));
+            if pending {
+                registration.source.deliver();
+            }
+        }
+        (Some(index), false) => {
+            // Rotate rather than reuse the source: a loop that snapshotted it
+            // before this ran must not be able to deliver the pending response.
+            let previous: Vec<Schedule> = registration.schedules.clone();
+            registration.schedules.remove(index);
+            registration.rotate(&state, &previous);
+            if pending {
+                registration.source.deliver();
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn set_delegate_queue(receiver: Id, _sel: Sel, queue: Id) {
+    // SAFETY: a connection this module made, or nil.
+    let Some(state) = (unsafe { connection_state(receiver) }) else {
+        return;
+    };
+    let new_queue = (!queue.is_null()).then(|| OwnedObject::retain(queue));
+    let old_queue = {
+        let mut inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.started || state.transport.is_cancelled() {
+            return;
+        }
+        std::mem::replace(&mut inner.queue, new_queue)
+    };
+    drop(old_queue);
+}
+
+unsafe extern "C" fn connection_request(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a connection this module made, or nil.
+    let Some(state) = (unsafe { connection_state(receiver) }) else {
+        return std::ptr::null_mut();
+    };
+    objc::arc::autorelease(make(
+        immutable_request_class(),
+        Mutex::new(state.request.clone()),
+    ))
 }
 
 //
@@ -1680,9 +2417,23 @@ pub(crate) fn install() {
         "finishTasksAndInvalidate" => invalidate_session, c"v16@0:8";
     });
 
-    let connection = corefoundation::base::abstract_class(c"NSURLConnection", None);
+    let connection = connection_class();
     class_methods!(connection, {
         "sendSynchronousRequest:returningResponse:error:" => send_synchronous_request, c"@40@0:8@16^@24^@32";
+        "connectionWithRequest:delegate:" => connection_with_request_delegate, c"@32@0:8@16@24";
+        "sendAsynchronousRequest:queue:completionHandler:" => send_asynchronous_request, c"v40@0:8@16@24@?32";
+        "canHandleRequest:" => can_handle_request, c"c24@0:8@16";
+    });
+    methods!(connection, {
+        "initWithRequest:delegate:" => init_connection_with_request_delegate, c"@32@0:8@16@24";
+        "initWithRequest:delegate:startImmediately:" => init_connection_with_request_delegate_start, c"@36@0:8@16@24c32";
+        "start" => start_url_connection, c"v16@0:8";
+        "cancel" => cancel_url_connection, c"v16@0:8";
+        "scheduleInRunLoop:forMode:" => schedule_in_run_loop, c"v32@0:8@16@24";
+        "unscheduleFromRunLoop:forMode:" => unschedule_from_run_loop, c"v32@0:8@16@24";
+        "setDelegateQueue:" => set_delegate_queue, c"v24@0:8@16";
+        "originalRequest" => connection_request, c"@16@0:8";
+        "currentRequest" => connection_request, c"@16@0:8";
     });
 
     crate::error::install();
@@ -1821,5 +2572,761 @@ mod tests {
             matches!(failure, Failure::Other(_)),
             "a refusal is ureq's own business to retry"
         );
+    }
+
+    #[derive(Default)]
+    struct DelegateLog {
+        events: Vec<&'static str>,
+        status: i64,
+        data: Vec<u8>,
+        failed: bool,
+        cancel_on_response: bool,
+        thread: Option<std::thread::ThreadId>,
+    }
+
+    struct TestDelegate(std::sync::Arc<std::sync::Mutex<DelegateLog>>);
+
+    fn test_delegate_class() -> &'static Class {
+        static CLASS: OnceLock<usize> = OnceLock::new();
+        let ptr = *CLASS.get_or_init(|| {
+            let class = register::<TestDelegate>(c"RosemaryTestURLConnectionDelegate", None);
+            methods!(class, {
+                "connection:didReceiveResponse:" => test_did_receive_response, c"v32@0:8@16@24";
+                "connection:didReceiveData:" => test_did_receive_data, c"v32@0:8@16@24";
+                "connectionDidFinishLoading:" => test_did_finish_loading, c"v24@0:8@16";
+                "connection:didFailWithError:" => test_did_fail_with_error, c"v32@0:8@16@24";
+            });
+            objc::class::ptr(class) as usize
+        });
+        // SAFETY: the cell holds a class this function registered.
+        unsafe { objc::class::from_ptr(ptr as *const Class).expect("a class") }
+    }
+
+    unsafe extern "C" fn test_did_receive_response(
+        receiver: Id,
+        _sel: Sel,
+        connection: Id,
+        response: Id,
+    ) {
+        let Some(delegate) =
+            (unsafe { contents_ref::<TestDelegate>(receiver, test_delegate_class()) })
+        else {
+            return;
+        };
+        let code = unsafe { status_code(response, objc::sel::get("statusCode")) };
+        let mut log = delegate.0.lock().unwrap_or_else(|e| e.into_inner());
+        log.events.push("response");
+        log.status = code;
+        log.thread = Some(std::thread::current().id());
+        if log.cancel_on_response {
+            drop(log);
+            unsafe { cancel_url_connection(connection, objc::sel::get("cancel")) };
+        }
+    }
+
+    unsafe extern "C" fn test_did_receive_data(receiver: Id, _sel: Sel, _connection: Id, data: Id) {
+        let Some(delegate) =
+            (unsafe { contents_ref::<TestDelegate>(receiver, test_delegate_class()) })
+        else {
+            return;
+        };
+        let bytes = unsafe { corefoundation::collections::data(data as CFTypeRef) }
+            .cloned()
+            .unwrap_or_default();
+        let mut log = delegate.0.lock().unwrap_or_else(|e| e.into_inner());
+        log.events.push("data");
+        log.data.extend_from_slice(&bytes);
+    }
+
+    unsafe extern "C" fn test_did_finish_loading(receiver: Id, _sel: Sel, _connection: Id) {
+        let Some(delegate) =
+            (unsafe { contents_ref::<TestDelegate>(receiver, test_delegate_class()) })
+        else {
+            return;
+        };
+        let mut log = delegate.0.lock().unwrap_or_else(|e| e.into_inner());
+        log.events.push("finish");
+    }
+
+    unsafe extern "C" fn test_did_fail_with_error(
+        receiver: Id,
+        _sel: Sel,
+        _connection: Id,
+        _error: Id,
+    ) {
+        let Some(delegate) =
+            (unsafe { contents_ref::<TestDelegate>(receiver, test_delegate_class()) })
+        else {
+            return;
+        };
+        let mut log = delegate.0.lock().unwrap_or_else(|e| e.into_inner());
+        log.events.push("error");
+        log.failed = true;
+    }
+
+    fn spawn_hello_server() -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind localhost");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::Builder::new()
+            .name("hello-server".into())
+            .spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                    );
+                }
+            })
+            .expect("start localhost server");
+        (format!("http://{addr}/hello"), handle)
+    }
+
+    #[test]
+    fn url_connection_can_handle_http_and_https_only() {
+        crate::bootstrap();
+        let sel = objc::sel::get("canHandleRequest:");
+        assert_eq!(
+            unsafe { can_handle_request(std::ptr::null_mut(), sel, std::ptr::null_mut()) },
+            0
+        );
+        for (url, expected) in [
+            ("http://example.com/a", 1),
+            ("HTTPS://example.com/b", 1),
+            ("ftp://example.com/c", 0),
+            ("file:///tmp/x", 0),
+            ("", 0),
+        ] {
+            let req = make(
+                request_class(),
+                Mutex::new(Request::new(url.to_string(), DEFAULT_TIMEOUT_SECONDS)),
+            );
+            let actual = unsafe { can_handle_request(std::ptr::null_mut(), sel, req) };
+            objc::arc::release(req);
+            assert_eq!(actual, expected, "url={url}");
+        }
+    }
+
+    #[test]
+    fn url_connection_async_delivers_response_data_and_finish_on_run_loop() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let (url, server) = spawn_hello_server();
+        let req = make(request_class(), Mutex::new(Request::new(url, 5.0)));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(DelegateLog::default()));
+        let delegate = make(
+            test_delegate_class(),
+            TestDelegate(std::sync::Arc::clone(&log)),
+        );
+        let conn: Id = unsafe { corefoundation::base::allocate(connection_class()) };
+        let conn = unsafe {
+            init_connection_with_request_delegate_start(
+                conn,
+                objc::sel::get("initWithRequest:delegate:startImmediately:"),
+                req,
+                delegate,
+                1,
+            )
+        };
+        assert!(!conn.is_null());
+        let main_loop = runloop::current();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            main_loop.run_in_mode(corefoundation::runloop::DEFAULT_MODE, 0.05, true);
+            let guard = log.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.events.contains(&"finish") || guard.failed {
+                break;
+            }
+        }
+        let _ = server.join();
+        let guard = log.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.events, ["response", "data", "finish"]);
+        assert_eq!(guard.status, 200);
+        assert_eq!(guard.data, b"hello");
+        drop(guard);
+        objc::arc::release(conn);
+        objc::arc::release(delegate);
+        objc::arc::release(req);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn url_connection_cancel_before_start_prevents_callbacks() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let req = make(
+            request_class(),
+            Mutex::new(Request::new("http://127.0.0.1:1/never".to_string(), 1.0)),
+        );
+        let log = std::sync::Arc::new(std::sync::Mutex::new(DelegateLog::default()));
+        let delegate = make(
+            test_delegate_class(),
+            TestDelegate(std::sync::Arc::clone(&log)),
+        );
+        let conn: Id = unsafe { corefoundation::base::allocate(connection_class()) };
+        let conn = unsafe {
+            init_connection_with_request_delegate_start(
+                conn,
+                objc::sel::get("initWithRequest:delegate:startImmediately:"),
+                req,
+                delegate,
+                0,
+            )
+        };
+        assert!(!conn.is_null());
+        unsafe {
+            cancel_url_connection(conn, objc::sel::get("cancel"));
+            start_url_connection(conn, objc::sel::get("start"));
+        }
+        let main_loop = runloop::current();
+        main_loop.run_in_mode(corefoundation::runloop::DEFAULT_MODE, 0.05, true);
+        let guard = log.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.events.is_empty(), "got events: {:?}", guard.events);
+        drop(guard);
+        objc::arc::release(conn);
+        objc::arc::release(delegate);
+        objc::arc::release(req);
+        objc::arc::pool_pop(pool);
+    }
+
+    fn test_connection(url: String) -> (OwnedObject, Arc<Mutex<DelegateLog>>) {
+        let request =
+            OwnedObject(make(request_class(), Mutex::new(Request::new(url, 5.0))) as usize);
+        let log = Arc::new(Mutex::new(DelegateLog::default()));
+        let delegate =
+            OwnedObject(make(test_delegate_class(), TestDelegate(Arc::clone(&log))) as usize);
+        let object = unsafe { corefoundation::base::allocate(connection_class()) };
+        let connection = unsafe {
+            init_connection_with_request_delegate_start(
+                object,
+                objc::sel::get("initWithRequest:delegate:startImmediately:"),
+                request.id(),
+                delegate.id(),
+                0,
+            )
+        };
+        assert!(!connection.is_null());
+        (OwnedObject(connection as usize), log)
+    }
+
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for delivery state"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn pending_source(connection: Id) -> Arc<Source> {
+        let state = unsafe { connection_state(connection) }.unwrap();
+        let source = || {
+            let inner = state.inner.lock().unwrap();
+            inner.pending.as_ref()?;
+            inner.registration.as_ref().map(|r| Arc::clone(&r.source))
+        };
+        wait_for(|| source().is_some());
+        source().unwrap()
+    }
+
+    #[test]
+    fn url_connection_cancel_after_start_prevents_callbacks() {
+        crate::bootstrap();
+        let (connection, log) = test_connection("http://127.0.0.1:1/cancel".into());
+        start_connection(connection.id());
+        unsafe { cancel_url_connection(connection.id(), objc::sel::get("cancel")) };
+        wait_for(|| objc::arc::retain_count(connection.id()) == 1);
+        runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.01, true);
+        assert!(log.lock().unwrap().events.is_empty());
+        assert_eq!(Arc::strong_count(&log), 1);
+    }
+
+    #[test]
+    fn url_connection_cancel_interrupts_a_stalled_body() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::time::{Duration, Instant};
+
+        const CANCEL_LIMIT: Duration = Duration::from_secs(1);
+        const REQUEST_LIMIT: Duration = Duration::from_secs(5);
+        crate::bootstrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/stall", listener.local_addr().unwrap());
+        let (ready, receive) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(REQUEST_LIMIT)).unwrap();
+            for line in BufReader::new(&peer).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\nx")
+                .unwrap();
+            // Keep the socket open in the test until the worker has exited.
+            ready.send(peer).unwrap();
+        });
+        let (connection, log) = test_connection(url);
+        let state = unsafe { connection_state(connection.id()) }.unwrap();
+        start_connection(connection.id());
+        let mut peer = receive.recv_timeout(REQUEST_LIMIT).unwrap();
+        server.join().unwrap();
+        let source = {
+            let inner = state.inner.lock().unwrap();
+            assert!(inner.pending.is_none());
+            Arc::clone(&inner.registration.as_ref().unwrap().source)
+        };
+        assert_eq!(objc::arc::retain_count(connection.id()), 2);
+        let start = Instant::now();
+        // SAFETY: a live NSURLConnection and its zero-argument cancel method.
+        unsafe {
+            darwin::call_as_darwin!(objc::msg_send!(connection.id(), objc::sel::get("cancel"); ()));
+        }
+        // Only the test and the connection should still own the state.
+        while Arc::strong_count(&state) != 2 || objc::arc::retain_count(connection.id()) != 1 {
+            assert!(start.elapsed() < CANCEL_LIMIT, "transport did not stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        peer.set_read_timeout(Some(CANCEL_LIMIT)).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        assert!(start.elapsed() < CANCEL_LIMIT);
+        assert!(!source.is_valid());
+        assert!(!runloop::current().contains_source(&source, runloop::DEFAULT_MODE));
+        assert_eq!(Arc::strong_count(&log), 1);
+        assert!(log.lock().unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn url_connection_cancel_inside_delegate_stops_subsequent_callbacks() {
+        crate::bootstrap();
+        let (url, server) = spawn_hello_server();
+        let (connection, log) = test_connection(url);
+        log.lock().unwrap().cancel_on_response = true;
+        start_connection(connection.id());
+        let source = pending_source(connection.id());
+        server.join().unwrap();
+        runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.1, true);
+        assert!(!source.is_valid());
+        assert_eq!(log.lock().unwrap().events, ["response"]);
+        assert_eq!(Arc::strong_count(&log), 1);
+    }
+
+    #[test]
+    fn url_connection_unpumped_mode_cancel_reclaims_payload_and_suppresses_delivery() {
+        crate::bootstrap();
+        let (url, server) = spawn_hello_server();
+        let (connection, log) = test_connection(url);
+        let name = "RosemaryUnpumpedConnectionMode";
+        let mode = OwnedObject(crate::string::from_str(name) as usize);
+        unsafe {
+            schedule_in_run_loop(
+                connection.id(),
+                objc::sel::get("scheduleInRunLoop:forMode:"),
+                std::ptr::null_mut(),
+                mode.id(),
+            )
+        };
+        start_connection(connection.id());
+        let source = pending_source(connection.id());
+        server.join().unwrap();
+        let run_loop = runloop::current();
+        assert!(run_loop.contains_source(&source, name));
+        assert_eq!(objc::arc::retain_count(connection.id()), 2);
+        unsafe { cancel_url_connection(connection.id(), objc::sel::get("cancel")) };
+        assert!(!source.is_valid());
+        assert!(!run_loop.contains_source(&source, name));
+        assert_eq!(objc::arc::retain_count(connection.id()), 1);
+        assert_eq!(Arc::strong_count(&log), 1);
+        run_loop.run_in_mode(name, 0.01, true);
+        assert!(log.lock().unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn url_connection_cancelled_operation_queue_releases_retained_objects_without_running() {
+        crate::bootstrap();
+        let (url, server) = spawn_hello_server();
+        let (connection, log) = test_connection(url);
+        let class = objc::class::lookup(c"NSOperationQueue").unwrap();
+        let queue = OwnedObject(unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("new"); Id)
+            )
+        } as usize);
+        let suspend = objc::sel::get("setSuspended:");
+        unsafe {
+            darwin::call_as_darwin!(objc::msg_send!(queue.id(), suspend, 1 => u8; ()));
+            set_delegate_queue(
+                connection.id(),
+                objc::sel::get("setDelegateQueue:"),
+                queue.id(),
+            );
+        }
+        start_connection(connection.id());
+        wait_for(|| unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue.id(), objc::sel::get("operationCount"); usize)
+            ) == 1
+        });
+        server.join().unwrap();
+        assert_eq!(objc::arc::retain_count(connection.id()), 2);
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue.id(), objc::sel::get("cancelAllOperations"); ())
+            );
+        }
+        assert_eq!(objc::arc::retain_count(connection.id()), 1);
+        assert_eq!(Arc::strong_count(&log), 1);
+        unsafe {
+            darwin::call_as_darwin!(objc::msg_send!(queue.id(), suspend, 0 => u8; ()));
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue.id(), objc::sel::get("waitUntilAllOperationsAreFinished"); ())
+            );
+        }
+        assert!(log.lock().unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn url_connection_delivers_on_worker_thread_run_loop() {
+        crate::bootstrap();
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/hello", listener.local_addr().unwrap());
+        let main = runloop::main();
+        std::thread::spawn(move || {
+            let _darwin = darwin::tls::DarwinThread::enter();
+            let pool = objc::arc::pool_push();
+            let current = runloop::current();
+            assert!(!Arc::ptr_eq(&current, &main));
+            let target = Arc::clone(&current);
+            let server = std::thread::spawn(move || {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                assert!(client.read(&mut request).unwrap() > 0);
+                // No response until the caller is sleeping inside runMode:.
+                wait_for(|| target.is_waiting());
+                client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").unwrap();
+            });
+            let (connection, log) = test_connection(url);
+            let ns_loop = objc::class::ptr(objc::class::lookup(c"NSRunLoop").unwrap()) as Id;
+            let date = objc::class::ptr(objc::class::lookup(c"NSDate").unwrap()) as Id;
+            let mode_name = "RosemaryWorkerConnectionMode";
+            let mode = OwnedObject(crate::string::from_str(mode_name) as usize);
+            let schedule = objc::sel::get("scheduleInRunLoop:forMode:");
+            let unschedule = objc::sel::get("unscheduleFromRunLoop:forMode:");
+            let get_loop = objc::sel::get("getCFRunLoop");
+            let get_current = objc::sel::get("currentRunLoop");
+            // SAFETY: installed Foundation methods with their declared signatures.
+            unsafe {
+                let worker = darwin::call_as_darwin!(objc::msg_send!(ns_loop, get_current; Id));
+                let global = darwin::call_as_darwin!(objc::msg_send!(ns_loop, objc::sel::get("mainRunLoop"); Id));
+                assert_ne!(worker, global);
+                assert_eq!(worker, darwin::call_as_darwin!(objc::msg_send!(ns_loop, get_current; Id)));
+                assert_eq!(darwin::call_as_darwin!(objc::msg_send!(worker, get_loop; Id)), Arc::as_ptr(&current) as Id);
+                assert_eq!(darwin::call_as_darwin!(objc::msg_send!(global, get_loop; Id)), Arc::as_ptr(&main) as Id);
+                darwin::call_as_darwin!(objc::msg_send!(connection.id(), schedule, global => Id, mode.id() => Id; ()));
+                darwin::call_as_darwin!(objc::msg_send!(connection.id(), objc::sel::get("start"); ()));
+                assert!(!main.is_empty(mode_name));
+                darwin::call_as_darwin!(objc::msg_send!(connection.id(), unschedule, global => Id, mode.id() => Id; ()));
+                assert!(main.is_empty(mode_name));
+                darwin::call_as_darwin!(objc::msg_send!(connection.id(), schedule, worker => Id, mode.id() => Id; ()));
+                let deadline = darwin::call_as_darwin!(objc::msg_send!(date, objc::sel::get("dateWithTimeIntervalSinceNow:"), 5.0 => f64; Id));
+                let ran = darwin::call_as_darwin!(objc::msg_send!(worker, objc::sel::get("runMode:beforeDate:"), mode.id() => Id, deadline => Id; u8));
+                assert_ne!(ran, 0);
+            }
+            server.join().unwrap();
+            assert!(current.is_empty(mode_name));
+            assert_eq!(objc::arc::retain_count(connection.id()), 1);
+            assert_eq!(Arc::strong_count(&log), 1);
+            let guard = log.lock().unwrap();
+            assert_eq!(guard.thread, Some(std::thread::current().id()));
+            assert_eq!(guard.events, ["response", "data", "finish"]);
+            drop(guard);
+            objc::arc::pool_pop(pool);
+        }).join().unwrap();
+    }
+
+    /// A `BeforeSources` observer that unschedules the connection from its current
+    /// loop and reschedules it onto another once the response is pending. The loop
+    /// that snapshotted the source before the observer ran must not fire it: the
+    /// response now belongs to the loop it was moved onto.
+    struct RescheduleContext {
+        connection: Id,
+        loop_b: Id,
+        mode: Id,
+        done: AtomicBool,
+    }
+
+    unsafe extern "C" fn reschedule_on_before_sources(
+        _observer: CFTypeRef,
+        _activity: u32,
+        info: *mut std::ffi::c_void,
+    ) {
+        // SAFETY: the observer's info is the `RescheduleContext` the test keeps.
+        let ctx = unsafe { &*(info as *const RescheduleContext) };
+        // SAFETY: a connection this test made.
+        let Some(state) = (unsafe { connection_state(ctx.connection) }) else {
+            return;
+        };
+        let pending = {
+            let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.pending.is_some()
+        };
+        // Move only once, and only after the response arrived but before any loop
+        // has fired the source that carries it.
+        if !pending || ctx.done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: live method arguments; a null loop means the running one (A).
+        unsafe {
+            unschedule_from_run_loop(
+                ctx.connection,
+                objc::sel::get("unscheduleFromRunLoop:forMode:"),
+                std::ptr::null_mut(),
+                ctx.mode,
+            );
+            schedule_in_run_loop(
+                ctx.connection,
+                objc::sel::get("scheduleInRunLoop:forMode:"),
+                ctx.loop_b,
+                ctx.mode,
+            );
+        }
+    }
+
+    #[test]
+    fn url_connection_reschedule_from_before_sources_delivers_only_on_new_loop() {
+        use std::time::{Duration, Instant};
+
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let (url, server) = spawn_hello_server();
+        let (connection, log) = test_connection(url);
+
+        let mode_name = "RosemaryRescheduleConnectionMode";
+        let mode = OwnedObject(crate::string::from_str(mode_name) as usize);
+
+        // A loop distinct from the one the connection starts on, reached through an
+        // `NSRunLoop` object so `-scheduleInRunLoop:forMode:` can resolve it.
+        let loop_b = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _darwin = darwin::tls::DarwinThread::enter();
+                let pool = objc::arc::pool_push();
+                tx.send(runloop::current()).unwrap();
+                objc::arc::pool_pop(pool);
+            });
+            rx.recv().unwrap()
+        };
+        let ns_run_loop = objc::class::lookup(c"NSRunLoop").unwrap();
+        let loop_b_object =
+            OwnedObject(crate::boxed::make(ns_run_loop, Arc::clone(&loop_b)) as usize);
+        assert!(!loop_b_object.id().is_null());
+
+        // Start the connection on this thread's loop (A), in `mode`.
+        let loop_a = runloop::current();
+        unsafe {
+            schedule_in_run_loop(
+                connection.id(),
+                objc::sel::get("scheduleInRunLoop:forMode:"),
+                std::ptr::null_mut(),
+                mode.id(),
+            );
+        }
+
+        let ctx = Box::new(RescheduleContext {
+            connection: connection.id(),
+            loop_b: loop_b_object.id(),
+            mode: mode.id(),
+            done: AtomicBool::new(false),
+        });
+        let observer = corefoundation::runloop::new_observer(
+            corefoundation::runloop::activity::BEFORE_SOURCES,
+            true,
+            0,
+            Some(reschedule_on_before_sources),
+            ctx.as_ref() as *const RescheduleContext as usize,
+        );
+        loop_a.add_observer(&observer, mode_name);
+
+        start_connection(connection.id());
+        // The response arrives (pending) but no loop has fired the source yet.
+        let old_source = pending_source(connection.id());
+        server.join().unwrap();
+
+        // Pumping A must not deliver: the observer moved the connection to B, so
+        // the source A snapshotted is stale and can only be inert.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ctx.done.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the observer never rescheduled");
+            loop_a.run_in_mode(mode_name, 0.01, true);
+        }
+        {
+            let guard = log.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                guard.events.is_empty(),
+                "loop A delivered: {:?}",
+                guard.events
+            );
+        }
+        assert!(!old_source.is_valid(), "the old source was not invalidated");
+        assert!(
+            !loop_a.contains_source(&old_source, mode_name),
+            "the old source was not detached from A"
+        );
+
+        // B holds the fresh source, already signalled with the pending response,
+        // so pumping it delivers everything there.
+        let deadline_b = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline_b {
+            loop_b.run_in_mode(mode_name, 0.05, true);
+            let guard = log.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.events.contains(&"finish") || guard.failed {
+                break;
+            }
+        }
+        loop_a.remove_observer(&observer, mode_name);
+        observer.invalidate();
+
+        let guard = log.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.events, ["response", "data", "finish"]);
+        assert_eq!(guard.status, 200);
+        assert_eq!(guard.data, b"hello");
+        drop(guard);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn url_connection_send_asynchronous_request_passes_response_data_error_order() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let (url, server) = spawn_hello_server();
+        let req = make(request_class(), Mutex::new(Request::new(url, 5.0)));
+
+        #[derive(Default)]
+        struct AsyncOutcome {
+            done: bool,
+            disposed: bool,
+            is_response: bool,
+            status: i64,
+            bytes: Vec<u8>,
+            error_is_null: bool,
+        }
+
+        #[repr(C)]
+        struct TestAsyncBlock {
+            isa: *const std::ffi::c_void,
+            flags: i32,
+            reserved: i32,
+            invoke: unsafe extern "C" fn(*const TestAsyncBlock, Id, Id, Id),
+            descriptor: &'static TestDescriptor,
+            outcome: *const Outcome,
+        }
+
+        type Outcome = (Mutex<AsyncOutcome>, std::sync::Condvar);
+
+        #[repr(C)]
+        struct TestDescriptor {
+            reserved: usize,
+            size: usize,
+            copy: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void),
+            dispose: unsafe extern "C" fn(*mut std::ffi::c_void),
+        }
+
+        unsafe extern "C" fn copy_outcome(_: *mut std::ffi::c_void, src: *const std::ffi::c_void) {
+            // The heap copy owns its capture independently of the test frame.
+            unsafe { Arc::increment_strong_count((*src.cast::<TestAsyncBlock>()).outcome) };
+        }
+
+        unsafe extern "C" fn dispose_outcome(ptr: *mut std::ffi::c_void) {
+            let shared = unsafe { Arc::from_raw((*ptr.cast::<TestAsyncBlock>()).outcome) };
+            let (lock, ready) = &*shared;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).disposed = true;
+            ready.notify_all();
+        }
+
+        static ASYNC_DESCRIPTOR: TestDescriptor = TestDescriptor {
+            reserved: 0,
+            size: size_of::<TestAsyncBlock>(),
+            copy: copy_outcome,
+            dispose: dispose_outcome,
+        };
+
+        unsafe extern "C" fn record_outcome(
+            block: *const TestAsyncBlock,
+            response: Id,
+            data: Id,
+            error: Id,
+        ) {
+            let response_base = objc::class::lookup(c"NSURLResponse").expect("NSURLResponse");
+            let is_response =
+                unsafe { corefoundation::base::is_kind_of(response as CFTypeRef, response_base) };
+            let status = if is_response {
+                unsafe { status_code(response, objc::sel::get("statusCode")) }
+            } else {
+                0
+            };
+            let bytes = unsafe { corefoundation::collections::data(data as CFTypeRef) }
+                .cloned()
+                .unwrap_or_default();
+            let (lock, ready) = unsafe { &*(*block).outcome };
+            let mut outcome = lock.lock().unwrap_or_else(|e| e.into_inner());
+            outcome.done = true;
+            outcome.is_response = is_response;
+            outcome.status = status;
+            outcome.bytes = bytes;
+            outcome.error_is_null = error.is_null();
+            ready.notify_all();
+        }
+
+        let isa = objc::class::lookup(c"__NSStackBlock__")
+            .map(|class| objc::class::ptr(class) as *const std::ffi::c_void)
+            .expect("registered by objc::block");
+        const HAS_COPY_DISPOSE: i32 = 1 << 25;
+        let shared = Arc::new(Outcome::default());
+        let block = TestAsyncBlock {
+            isa,
+            flags: HAS_COPY_DISPOSE,
+            reserved: 0,
+            invoke: record_outcome,
+            descriptor: &ASYNC_DESCRIPTOR,
+            outcome: Arc::into_raw(Arc::clone(&shared)),
+        };
+
+        unsafe {
+            send_asynchronous_request(
+                std::ptr::null_mut(),
+                objc::sel::get("sendAsynchronousRequest:queue:completionHandler:"),
+                req,
+                std::ptr::null_mut(),
+                &block as *const TestAsyncBlock as Id,
+            );
+            // The stack capture is no longer needed after synchronous _Block_copy.
+            drop(Arc::from_raw(block.outcome));
+        }
+
+        let (lock, ready) = &*shared;
+        let mut outcome = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !outcome.done || !outcome.disposed {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for async completion"
+            );
+            let (next, _) = ready
+                .wait_timeout(outcome, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            outcome = next;
+        }
+        assert!(outcome.is_response, "first argument must be NSURLResponse");
+        assert_eq!(outcome.status, 200);
+        assert_eq!(outcome.bytes, b"hello");
+        assert!(outcome.error_is_null, "expected nil error");
+        drop(outcome);
+        let _ = server.join();
+        objc::arc::release(req);
+        objc::arc::pool_pop(pool);
     }
 }

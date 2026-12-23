@@ -1545,15 +1545,15 @@ pub unsafe extern "C" fn objc_copyWeak(to: *mut Id, from: *mut Id) {
     if to.is_null() || from.is_null() {
         return;
     }
-    crate::debug::weak_load(from, "objc_copyWeak");
-    // SAFETY: the caller owns both slots and `to` is uninitialized.
-    crate::arc::init_weak(to, unsafe { *from });
+    // `from` is read under the weak lock: a deallocation clears it there.
+    crate::arc::copy_weak(to, from);
 }
 
 pub unsafe extern "C" fn objc_moveWeak(to: *mut Id, from: *mut Id) {
-    // SAFETY: the caller owns both slots.
-    unsafe { objc_copyWeak(to, from) };
-    unsafe { objc_destroyWeak(from) };
+    if to.is_null() || from.is_null() {
+        return;
+    }
+    crate::arc::move_weak(to, from);
 }
 
 pub unsafe extern "C" fn objc_sync_enter(object: Id) -> i32 {

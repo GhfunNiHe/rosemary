@@ -1914,15 +1914,15 @@ pub mod video {
     }
 
     /// Cocoa can recognize a zoomed frame even without SDL's maximize flag.
+    #[cfg(target_os = "macos")]
     pub fn window_is_zoomed(window: Window) -> bool {
-        if window_flags(window) & flags::MAXIMIZED != 0 {
-            return true;
-        }
-        #[cfg(target_os = "macos")]
-        if crate::cocoa::is_zoomed(window) {
-            return true;
-        }
-        false
+        window_flags(window) & flags::MAXIMIZED != 0 || crate::cocoa::is_zoomed(window)
+    }
+
+    /// Cocoa can recognize a zoomed frame even without SDL's maximize flag.
+    #[cfg(not(target_os = "macos"))]
+    pub fn window_is_zoomed(window: Window) -> bool {
+        window_flags(window) & flags::MAXIMIZED != 0
     }
 
     /// `SDL_GLAttr`, in declaration order - the enum has no assigned values, so

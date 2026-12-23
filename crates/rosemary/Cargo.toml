@@ -29,6 +29,7 @@ contacts.workspace = true
 avfoundation.workspace = true
 security.workspace = true
 gamecontroller.workspace = true
+gamekit.workspace = true
 webkit.workspace = true
 swiftui.workspace = true
 coreanalytics.workspace = true

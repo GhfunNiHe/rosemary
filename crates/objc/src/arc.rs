@@ -1,12 +1,20 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::address::AddressMap;
 use crate::object::Id;
 
 const SHARDS: usize = 64;
+
+/// The extra-reference count of an object whose last release has happened.
+///
+/// Set before `-dealloc` runs and never left: nothing may retain the object
+/// again, and a weak load racing the release sees it and answers nil.
+///
+/// Lock order is `WEAK` then `COUNTS`; neither is held across `-dealloc`.
+const DEALLOCATING: usize = usize::MAX;
 
 static COUNTS: [Mutex<AddressMap<usize>>; SHARDS] =
     [const { Mutex::new(HashMap::with_hasher(std::hash::BuildHasherDefault::new())) }; SHARDS];
@@ -62,10 +70,14 @@ fn inline_count_in<'a>(object: Id, class: &crate::class::Class) -> Option<&'a At
     Some(unsafe { &*((object as *mut u8).add(offset) as *const AtomicUsize) })
 }
 
-/// Add a reference to an object counted in `word`.
+/// Add a reference to an object counted in `word`. A deallocating object
+/// ignores it, as the table does, so its sentinel survives.
 #[inline]
 fn retain_inline(object: Id, word: &AtomicUsize) {
-    if word.fetch_add(1, Ordering::Relaxed) == usize::MAX && crate::debug::enabled() {
+    if !try_retain_word(word)
+        && word.load(Ordering::Relaxed) != DEALLOCATING
+        && crate::debug::enabled()
+    {
         crate::fail!("objc debug: retain count overflow for {object:p}");
     }
 }
@@ -77,17 +89,34 @@ fn retain_inline(object: Id, word: &AtomicUsize) {
 /// The caller keeps the inline-counted object's storage allocated and its
 /// class stable through this call, even if deallocation has already begun.
 pub unsafe fn try_retain_inline(object: Id) -> bool {
-    inline_count(object).is_some_and(|word| {
-        word.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .is_ok()
-    })
+    inline_count(object).is_some_and(try_retain_word)
+}
+
+/// Add a reference to an object counted in `word`, unless it is deallocating.
+#[inline]
+fn try_retain_word(word: &AtomicUsize) -> bool {
+    word.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .is_ok()
 }
 
 /// Drop a reference from an object counted in `word`, saying whether it was
 /// the last. Zero extra references is a count of one, as in the table.
+///
+/// The last release leaves [`DEALLOCATING`] in the word, which is what makes
+/// the transition atomic with respect to [`try_retain_word`].
 #[inline]
 fn release_inline(word: &AtomicUsize) -> bool {
-    if word.fetch_sub(1, Ordering::Release) != 0 {
+    // The sentinel is never decremented: a second release racing the last one
+    // finds it and does nothing, so the sentinel cannot wrap into a count.
+    let last = match word.try_update(Ordering::Release, Ordering::Relaxed, |n| match n {
+        0 => Some(DEALLOCATING),
+        n if n == DEALLOCATING => None,
+        n => Some(n - 1),
+    }) {
+        Ok(previous) => previous == 0,
+        Err(_) => return false,
+    };
+    if !last {
         return false;
     }
     // Everything every other owner did happens before the deallocation.
@@ -111,6 +140,8 @@ pub(crate) fn move_count(
     if from_offset == to.inline_count_offset() {
         return;
     }
+    // A deallocating object keeps its sentinel across the move, so a class
+    // change inside `-dealloc` never resurrects it.
     let extra = match from.and_then(|class| inline_count_in(object, class)) {
         Some(word) => word.swap(0, Ordering::AcqRel),
         None => counts(object).remove(&(object as usize)).unwrap_or(0),
@@ -156,16 +187,68 @@ pub fn retain(object: Id) -> Id {
         (refcount.retain)(object);
         return object;
     }
+    // A deallocating object ignores the retain, as it will ignore its release.
+    retain_counted(object);
+    object
+}
+
+/// Add a reference to an object counted in the table, unless it is
+/// deallocating.
+fn retain_counted(object: Id) -> bool {
     let mut map = counts(object);
     let extra = map.entry(object as usize).or_insert(0);
-    if crate::debug::enabled() {
-        *extra = extra
-            .checked_add(1)
-            .unwrap_or_else(|| crate::fail!("objc debug: retain count overflow for {object:p}"));
-    } else {
-        *extra += 1;
+    if *extra == DEALLOCATING {
+        return false;
     }
-    object
+    if crate::debug::enabled() && *extra + 1 == DEALLOCATING {
+        crate::fail!("objc debug: retain count overflow for {object:p}");
+    }
+    *extra += 1;
+    true
+}
+
+/// Add a reference to `object` unless its last release has happened.
+///
+/// For a caller holding no reference of its own, such as a weak load: it must
+/// keep `object`'s storage allocated, as the weak table does until
+/// `clear_weak_references`. Does not check `object` as live: it may be dying.
+pub fn try_retain(object: Id) -> bool {
+    if object.is_null() || crate::class::is_known(object as *const crate::class::Class) {
+        return true;
+    }
+    // SAFETY: a live or deallocating object; see [`retain`].
+    if unsafe { crate::block::is_block(object) } {
+        // A block counts its own references, and a dying one refuses them.
+        return unsafe { crate::block::try_retain(object) };
+    }
+    if let Some(word) = inline_count(object) {
+        return try_retain_word(word);
+    }
+    if os_object_refcount(object).is_some() {
+        // FIXME (ACCURACY): an `OS_object` keeps its count in its own header,
+        // where its release never clears weak slots, so a weak load must not
+        // hand one out: `init_weak` and `store_weak` refuse them.
+        return false;
+    }
+    retain_counted(object)
+}
+
+/// Whether `object`'s last release has happened.
+fn is_deallocating(object: Id) -> bool {
+    if object.is_null() || crate::class::is_known(object as *const crate::class::Class) {
+        return false;
+    }
+    // SAFETY: see [`try_retain`].
+    if unsafe { crate::block::is_block(object) } {
+        return unsafe { crate::block::is_deallocating(object) };
+    }
+    if let Some(word) = inline_count(object) {
+        return word.load(Ordering::Acquire) == DEALLOCATING;
+    }
+    if os_object_refcount(object).is_some() {
+        return false;
+    }
+    counts(object).get(&(object as usize)) == Some(&DEALLOCATING)
 }
 
 /// Pin `object` for the life of the process: no number of releases frees it.
@@ -217,15 +300,18 @@ pub fn release(object: Id) {
         let mut map = counts(object);
         // An entry at zero is a count of one, kept so that an object retained
         // and released over and over is not inserted and removed each time.
+        // The last release leaves the sentinel behind, under the lock and
+        // before `-dealloc`, until `forget_count` frees the address.
         match map.get_mut(&(object as usize)) {
+            Some(extra) if *extra == DEALLOCATING => return,
             Some(extra) if *extra > 0 => {
                 *extra -= 1;
                 return;
             }
-            Some(_) => {
-                map.remove(&(object as usize));
+            Some(extra) => *extra = DEALLOCATING,
+            None => {
+                map.insert(object as usize, DEALLOCATING);
             }
-            None => {}
         }
     }
     deallocate(object);
@@ -243,14 +329,19 @@ pub fn retain_count(object: Id) -> usize {
     if let Some(refcount) = os_object_refcount(object) {
         return (refcount.count)(object);
     }
-    if let Some(word) = inline_count(object) {
-        return 1 + word.load(Ordering::Acquire);
+    let extra = match inline_count(object) {
+        Some(word) => word.load(Ordering::Acquire),
+        None => counts(object).get(&(object as usize)).copied().unwrap_or(0),
+    };
+    match extra {
+        DEALLOCATING => 0,
+        extra => 1 + extra,
     }
-    1 + counts(object).get(&(object as usize)).copied().unwrap_or(0)
 }
 
-/// Drop `object`'s entry, which an entry at zero outlives every reference
-/// to, before its memory is reused for another object.
+/// Drop `object`'s entry, which an entry at zero or the deallocating sentinel
+/// outlives every reference to, before its memory is reused for another
+/// object.
 pub(crate) fn forget_count(object: Id) {
     // An inline count goes with the memory it lives in.
     if inline_count(object).is_some() {
@@ -399,50 +490,132 @@ fn no_pool() {
 }
 
 /// Every live `__weak` slot, by the object it points at.
-static WEAK: LazyLock<RwLock<HashMap<usize, Vec<usize>>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+///
+/// Every weak operation and the final release meet here. Slots are read and
+/// written only under this lock, so `clear_weak_references` finishes with a
+/// slot before its owner can free it. `COUNTS` may be taken under it, never
+/// the reverse.
+static WEAK: LazyLock<RwLock<WeakTable>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Point `slot` at `object`, registering it to be zeroed on deallocation.
-pub fn store_weak(slot: *mut Id, object: Id) -> Id {
-    crate::debug::weak_store(slot, object);
-    unregister_weak(slot);
-    // SAFETY: the caller owns `slot`, which is a word of its own storage.
-    unsafe { *slot = object };
-    if !object.is_null() {
-        WEAK.write()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(object as usize)
-            .or_default()
-            .push(slot as usize);
-    }
-    object
+type WeakTable = HashMap<usize, Vec<usize>>;
+
+fn weak_read() -> RwLockReadGuard<'static, WeakTable> {
+    WEAK.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The object in `slot`, retained and autoreleased so the caller can use it.
+fn weak_write() -> RwLockWriteGuard<'static, WeakTable> {
+    WEAK.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Point `slot` at `object`, registering it to be zeroed on deallocation.
+/// Answers nil, and stores it, for an object already deallocating.
+pub fn store_weak(slot: *mut Id, object: Id) -> Id {
+    reject_unsupported_weak_target(object);
+    let mut table = weak_write();
+    crate::debug::weak_store(slot, object);
+    unregister_weak(&mut table, slot);
+    bind_weak(&mut table, slot, object)
+}
+
+/// The object in `slot`, retained so the caller can use it, or nil if it is
+/// gone or deallocating.
 pub fn load_weak_retained(slot: *mut Id) -> Id {
+    // Held through the retain: the object's storage outlives its entry here.
+    let _table = weak_read();
     crate::debug::weak_load(slot, "objc_loadWeakRetained");
-    // SAFETY: the caller owns `slot`.
+    // SAFETY: the caller owns `slot`, and writes to it are under the lock.
     let object = unsafe { *slot };
-    if object.is_null() {
-        return object;
+    match try_retain(object) {
+        true => object,
+        false => std::ptr::null_mut(),
     }
-    retain(object)
 }
 
 /// Unregister `slot` and clear it.
 pub fn destroy_weak(slot: *mut Id) {
+    let mut table = weak_write();
     crate::debug::weak_destroy(slot);
-    unregister_weak(slot);
+    unregister_weak(&mut table, slot);
 }
 
 /// Initialize uninitialized weak storage.
 pub fn init_weak(slot: *mut Id, object: Id) -> Id {
+    reject_unsupported_weak_target(object);
+    let mut table = weak_write();
     crate::debug::weak_init(slot, object);
-    // SAFETY: the caller supplies a writable word of uninitialized storage.
+    bind_weak(&mut table, slot, object)
+}
+
+/// Reject targets whose lifetime this weak table cannot observe safely.
+fn reject_unsupported_weak_target(object: Id) {
+    if object.is_null() {
+        return;
+    }
+    // SAFETY: callers pass a live object to weak initialization/storage.
+    if unsafe { crate::block::is_block(object) } && !unsafe { crate::block::is_weak_target(object) }
+    {
+        crate::fail!("weak references to stack blocks are not supported");
+    }
+    if os_object_refcount(object).is_some() {
+        crate::fail!("weak references to OS_object are not supported");
+    }
+}
+
+/// Initialize `to` as a weak reference to what `from` holds, read under the
+/// lock a concurrent deallocation clears it under.
+pub fn copy_weak(to: *mut Id, from: *mut Id) -> Id {
+    let mut table = weak_write();
+    if to == from {
+        // SAFETY: the caller owns the slot, and the write lock excludes
+        // concurrent weak updates and final-release clearing.
+        return unsafe { *from };
+    }
+    crate::debug::weak_load(from, "objc_copyWeak");
+    // SAFETY: the caller owns `from`, and writes to it are under the lock.
+    let object = unsafe { *from };
+    crate::debug::weak_init(to, object);
+    bind_weak(&mut table, to, object)
+}
+
+/// Move a weak reference while keeping both slots and the table synchronized.
+pub fn move_weak(to: *mut Id, from: *mut Id) -> Id {
+    let mut table = weak_write();
+    if to == from {
+        // SAFETY: the caller owns the slot, and the write lock excludes
+        // concurrent weak updates and final-release clearing.
+        return unsafe { *from };
+    }
+    crate::debug::weak_load(from, "objc_moveWeak");
+    // SAFETY: the caller owns both slots, and writes to them are under the lock.
+    let object = unsafe { *from };
+    crate::debug::weak_destroy(from);
+    unregister_weak(&mut table, from);
+    crate::debug::weak_init(to, object);
+    bind_weak(&mut table, to, object)
+}
+
+/// Read a weak slot while synchronized with stores and final release.
+pub fn weak_address(slot: *mut Id) -> Id {
+    load_weak_address(slot)
+}
+
+fn load_weak_address(slot: *mut Id) -> Id {
+    let _table = weak_read();
+    // SAFETY: the caller owns `slot`; all runtime accesses hold `WEAK`.
+    unsafe { *slot }
+}
+
+/// Store `object` in `slot` and register it, or store nil for an object that
+/// is deallocating. The caller holds `WEAK` for writing.
+fn bind_weak(table: &mut WeakTable, slot: *mut Id, object: Id) -> Id {
+    let object = match is_deallocating(object) {
+        true => std::ptr::null_mut(),
+        false => object,
+    };
+    // SAFETY: the caller owns `slot`, which is a word of its own storage.
     unsafe { *slot = object };
     if !object.is_null() {
-        WEAK.write()
-            .unwrap_or_else(|e| e.into_inner())
+        table
             .entry(object as usize)
             .or_default()
             .push(slot as usize);
@@ -450,43 +623,45 @@ pub fn init_weak(slot: *mut Id, object: Id) -> Id {
     object
 }
 
-fn unregister_weak(slot: *mut Id) {
+/// Forget `slot`'s registration and zero it. The caller holds `WEAK` for
+/// writing.
+fn unregister_weak(table: &mut WeakTable, slot: *mut Id) {
     // SAFETY: the caller owns `slot`.
     let object = unsafe { *slot };
     if object.is_null() {
         return;
     }
-    let mut guard = WEAK.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(slots) = guard.get_mut(&(object as usize)) {
+    if let Some(slots) = table.get_mut(&(object as usize)) {
         slots.retain(|s| *s != slot as usize);
+        if slots.is_empty() {
+            table.remove(&(object as usize));
+        }
     }
-    drop(guard);
+    // SAFETY: as above.
     unsafe { *slot = std::ptr::null_mut() };
 }
 
 /// Zero every weak slot that pointed at `object`.
+///
+/// Runs after the last release has marked `object` deallocating, so a slot
+/// stored after this looks is refused, and before `-dealloc`, with `WEAK`
+/// dropped.
 pub(crate) fn clear_weak_references(object: Id) {
     // Asked under the shared lock first: nearly every object freed was never
     // pointed at weakly, and the exclusive lock would serialize every thread
-    // freeing anything.
-    if !WEAK
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&(object as usize))
-    {
+    // freeing anything. A store either finished before this look, and is seen,
+    // or takes the lock after it and sees the object deallocating.
+    if !weak_read().contains_key(&(object as usize)) {
         return;
     }
-    let Some(slots) = WEAK
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(object as usize))
-    else {
+    let mut table = weak_write();
+    let Some(slots) = table.remove(&(object as usize)) else {
         return;
     };
     for slot in slots {
-        // SAFETY: a slot registered by `store_weak` and not yet destroyed. This
-        // is the whole point of the registration: the owner is about to read a
-        // pointer that would otherwise dangle.
+        // SAFETY: a slot registered and not yet destroyed: `destroy_weak`
+        // takes the lock we hold, so its owner cannot have freed it. The
+        // owner is about to read a pointer that would otherwise dangle.
         unsafe { *(slot as *mut Id) = std::ptr::null_mut() };
     }
 }
@@ -830,5 +1005,197 @@ mod lifetime_tests {
         // Not freed: `INLINE_FREED` belongs to the test above.
         release(object);
         assert_eq!(retain_count(object), 1);
+    }
+}
+
+#[cfg(test)]
+mod weak_race_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    const LIVE: usize = 0x11fe;
+    const DEAD: usize = 0xdead;
+    const REUSED: usize = 0x5107;
+    const ITERATIONS: usize = 300;
+    const LOADERS: usize = 2;
+
+    /// The word after the `isa`, which `-dealloc` poisons before it frees.
+    fn payload<'a>(object: Id) -> &'a AtomicUsize {
+        // SAFETY: the test classes have two words after the `isa`, and the
+        // caller keeps `object` allocated.
+        unsafe { &*((object as *mut u8).add(size_of::<usize>()) as *const AtomicUsize) }
+    }
+
+    unsafe extern "C" fn race_dealloc(object: Id, _sel: crate::sel::Sel) {
+        // A dying object refuses every new reference, weak or strong.
+        let mut slot: Id = std::ptr::null_mut();
+        assert!(store_weak(&mut slot, object).is_null());
+        assert!(slot.is_null());
+        assert!(!try_retain(object));
+        assert_eq!(retain_count(object), 0);
+        destroy_weak(&mut slot);
+        payload(object).store(DEAD, Ordering::SeqCst);
+        finalize(object);
+    }
+
+    /// A class with a payload word and a count word, counted inline or not.
+    fn race_class(name: &std::ffi::CStr, inline: bool) -> &'static crate::class::Class {
+        crate::bootstrap();
+        let nsobject = crate::class::lookup(c"NSObject").expect("NSObject");
+        let class = crate::class::allocate_pair(Some(nsobject), name, 2 * size_of::<usize>())
+            .expect("an unused name");
+        assert!(class.add_method(
+            crate::sel::get("dealloc"),
+            race_dealloc as crate::class::Imp,
+            c"v16@0:8",
+        ));
+        if inline {
+            class.count_inline();
+        }
+        crate::class::register_pair(class);
+        class
+    }
+
+    /// One class counted inline and one counted in the table.
+    fn race_classes() -> [&'static crate::class::Class; 2] {
+        static CLASSES: OnceLock<[usize; 2]> = OnceLock::new();
+        let addresses = *CLASSES.get_or_init(|| {
+            [
+                race_class(c"RosemaryWeakRaceInline", true) as *const _ as usize,
+                race_class(c"RosemaryWeakRaceTable", false) as *const _ as usize,
+            ]
+        });
+        // SAFETY: registered classes are never freed.
+        addresses.map(|address| unsafe { &*(address as *const crate::class::Class) })
+    }
+
+    fn live_instance(class: &'static crate::class::Class) -> Id {
+        let object = crate::object::create_instance(class, 0);
+        payload(object).store(LIVE, Ordering::SeqCst);
+        object
+    }
+
+    /// A load that wins the race holds a reference, so the object stays
+    /// whole until it lets go; one that loses answers nil.
+    #[test]
+    fn a_weak_load_racing_the_last_release_never_yields_a_dead_object() {
+        for class in race_classes() {
+            for _ in 0..ITERATIONS {
+                let object = live_instance(class);
+                let mut slot: Id = std::ptr::null_mut();
+                assert_eq!(store_weak(&mut slot, object), object);
+                let address = (&raw mut slot) as usize;
+                let start = Barrier::new(LOADERS + 1);
+                std::thread::scope(|scope| {
+                    for _ in 0..LOADERS {
+                        scope.spawn(|| {
+                            start.wait();
+                            loop {
+                                let loaded = load_weak_retained(address as *mut Id);
+                                if loaded.is_null() {
+                                    break;
+                                }
+                                assert_eq!(payload(loaded).load(Ordering::SeqCst), LIVE);
+                                release(loaded);
+                            }
+                        });
+                    }
+                    start.wait();
+                    release(object);
+                });
+                assert!(slot.is_null());
+                destroy_weak(&mut slot);
+            }
+        }
+    }
+
+    /// A slot's owner may free it the moment `destroy_weak` returns; the
+    /// deallocation clearing slots must not write to it afterwards.
+    #[test]
+    fn a_destroyed_weak_slot_is_never_written_by_the_last_release() {
+        for class in race_classes() {
+            for _ in 0..ITERATIONS {
+                let object = live_instance(class);
+                let slot = Box::into_raw(Box::new(std::ptr::null_mut::<std::ffi::c_void>()));
+                assert_eq!(store_weak(slot, object), object);
+                let address = slot as usize;
+                let start = Barrier::new(2);
+                let reused = std::thread::scope(|scope| {
+                    let owner = scope.spawn(|| {
+                        start.wait();
+                        destroy_weak(address as *mut Id);
+                        // SAFETY: the box made above, freed once.
+                        drop(unsafe { Box::from_raw(address as *mut Id) });
+                        // Likely the same bytes, now someone else's.
+                        Box::new(REUSED)
+                    });
+                    start.wait();
+                    release(object);
+                    owner.join().expect("the slot owner panicked")
+                });
+                assert_eq!(*reused, REUSED);
+            }
+        }
+    }
+
+    /// A copy of a weak reference is a registration of its own, cleared with
+    /// the object like its source.
+    #[test]
+    fn a_weak_copy_is_cleared_with_its_object() {
+        for class in race_classes() {
+            let object = live_instance(class);
+            let mut from: Id = std::ptr::null_mut();
+            let mut to: Id = std::ptr::null_mut();
+            store_weak(&mut from, object);
+            assert_eq!(copy_weak(&mut to, &mut from), object);
+            destroy_weak(&mut from);
+            assert_eq!(to, object);
+            release(object);
+            assert!(to.is_null());
+            destroy_weak(&mut to);
+        }
+    }
+
+    #[test]
+    fn weak_copy_and_move_racing_last_release_never_leave_a_dangling_slot() {
+        for class in race_classes() {
+            for moving in [false, true] {
+                for _ in 0..ITERATIONS {
+                    let object = live_instance(class);
+                    let mut from: Id = std::ptr::null_mut();
+                    let mut to: Id = std::ptr::null_mut();
+                    store_weak(&mut from, object);
+                    let from_address = (&raw mut from) as usize;
+                    let to_address = (&raw mut to) as usize;
+                    let start = Barrier::new(2);
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            start.wait();
+                            if moving {
+                                move_weak(to_address as *mut Id, from_address as *mut Id);
+                            } else {
+                                copy_weak(to_address as *mut Id, from_address as *mut Id);
+                            }
+                        });
+                        start.wait();
+                        release(object);
+                    });
+                    assert!(from.is_null() || from == object);
+                    assert!(to.is_null() || to == object);
+                    assert!(load_weak_retained(&mut from).is_null());
+                    assert!(load_weak_retained(&mut to).is_null());
+                    destroy_weak(&mut from);
+                    destroy_weak(&mut to);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_retain_and_release_leave_a_dying_sentinel_untouched() {
+        let word = AtomicUsize::new(DEALLOCATING);
+        retain_inline(std::ptr::null_mut(), &word);
+        assert!(!release_inline(&word));
+        assert_eq!(word.load(Ordering::Relaxed), DEALLOCATING);
     }
 }

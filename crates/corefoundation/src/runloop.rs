@@ -812,6 +812,36 @@ pub fn new_source_with_affinity(
     make_source(Some(perform), info, Some(affinity))
 }
 
+/// Build an internal Rust-owned source that is never handed to C as a
+/// `CFRunLoopSourceRef`, so it does not register into `HANDLES` / `OPAQUE`.
+pub fn new_private_source(perform: Option<Perform>, info: usize) -> Arc<Source> {
+    Arc::new(Source {
+        signalled: AtomicBool::new(false),
+        perform,
+        info,
+        affinity: None,
+        valid: AtomicBool::new(true),
+        loops: Mutex::new(Vec::new()),
+    })
+}
+
+/// Clone the `Arc<RunLoop>` behind a noted `CFRunLoopRef`.
+///
+/// # Safety
+///
+/// `handle` must be null or a live `CFRunLoopRef` this module created.
+pub unsafe fn from_handle(handle: CFTypeRef) -> Option<Arc<RunLoop>> {
+    if handle.is_null() || !is_noted::<RunLoop>(handle as usize) {
+        return None;
+    }
+    let ptr = handle.cast::<RunLoop>();
+    // SAFETY: `handle` is a live `Arc<RunLoop>` pointer registered via `note`.
+    unsafe {
+        Arc::increment_strong_count(ptr);
+        Some(Arc::from_raw(ptr))
+    }
+}
+
 fn make_source(
     perform: Option<Perform>,
     info: usize,

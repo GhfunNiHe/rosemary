@@ -10,11 +10,18 @@ use objc::sel::Sel;
 const MEDIA_CLASSES: &[&std::ffi::CStr] = &[
     c"AVPlayer",
     c"AVPlayerItem",
+    c"AVPlayerItemOutput",
+    c"AVPlayerItemLegibleOutput",
+    c"AVPlayerItemVideoOutput",
     c"AVPlayerLayer",
     c"AVURLAsset",
     c"AVAsset",
     c"AVAssetExportSession",
     c"AVAssetImageGenerator",
+    c"AVAssetReader",
+    c"AVAssetReaderOutput",
+    c"AVAssetReaderTrackOutput",
+    c"AVAudioPlayer",
 ];
 
 /// Install this crate's classes and methods. Idempotent.
@@ -45,8 +52,19 @@ pub fn bootstrap() {
             c"v32@0:8@16@?24",
         );
         // The playback/asset classes exist as class objects with no methods.
+        let player_item_output = corefoundation::base::abstract_class(c"AVPlayerItemOutput", None);
+        let asset_reader_output =
+            corefoundation::base::abstract_class(c"AVAssetReaderOutput", None);
         for name in MEDIA_CLASSES {
-            corefoundation::base::abstract_class(name, None);
+            let superclass = match *name {
+                n if n == c"AVPlayerItemOutput" || n == c"AVAssetReaderOutput" => continue,
+                n if n == c"AVPlayerItemLegibleOutput" || n == c"AVPlayerItemVideoOutput" => {
+                    Some(player_item_output)
+                }
+                n if n == c"AVAssetReaderTrackOutput" => Some(asset_reader_output),
+                _ => None,
+            };
+            corefoundation::base::abstract_class(name, superclass);
         }
     });
 }
@@ -223,6 +241,9 @@ const STRINGS: &[(&str, &str)] = &[
     ("_AVFileTypeWAVE", "com.microsoft.waveform-audio"),
     ("_AVFileTypeMPEG4", "public.mpeg-4"),
     ("_AVFileTypeQuickTimeMovie", "com.apple.quicktime-movie"),
+    ("_AVMediaTypeClosedCaption", "clcp"),
+    ("_AVMediaTypeSubtitle", "sbtl"),
+    ("_AVMediaTypeTimecode", "tmcd"),
     ("_AVVideoAverageBitRateKey", "AverageBitRate"),
     ("_AVVideoCleanApertureHeightKey", "CleanApertureHeight"),
     (
@@ -413,6 +434,17 @@ mod tests {
     #[test]
     fn the_media_classes_are_registered_and_exported() {
         let symbols = data_symbols();
+        for required in [
+            c"AVAssetReader",
+            c"AVAssetReaderOutput",
+            c"AVAssetReaderTrackOutput",
+            c"AVAudioPlayer",
+            c"AVPlayerItemOutput",
+            c"AVPlayerItemLegibleOutput",
+            c"AVPlayerItemVideoOutput",
+        ] {
+            assert!(MEDIA_CLASSES.contains(&required), "{required:?} listed");
+        }
         for name in MEDIA_CLASSES {
             let text = name.to_str().expect("ASCII class name");
             assert!(objc::class::lookup(name).is_some(), "{text} is registered");
@@ -424,6 +456,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn output_classes_inherit_from_their_abstract_parents() {
+        bootstrap();
+        let nsobject = objc::class::lookup(c"NSObject").expect("NSObject");
+        let player_item_output =
+            objc::class::lookup(c"AVPlayerItemOutput").expect("AVPlayerItemOutput");
+        let asset_reader_output =
+            objc::class::lookup(c"AVAssetReaderOutput").expect("AVAssetReaderOutput");
+
+        for parent in [player_item_output, asset_reader_output] {
+            assert!(
+                std::ptr::eq(parent.superclass().expect("parent superclass"), nsobject),
+                "{:?} must inherit directly from NSObject",
+                parent.name_str()
+            );
+        }
+
+        for (child, parent) in [
+            (c"AVPlayerItemLegibleOutput", player_item_output),
+            (c"AVPlayerItemVideoOutput", player_item_output),
+            (c"AVAssetReaderTrackOutput", asset_reader_output),
+        ] {
+            let child_class = objc::class::lookup(child).expect("child class");
+            let chain: Vec<_> = child_class.chain().collect();
+            assert!(
+                chain.len() >= 3,
+                "{child:?} should inherit from parent and NSObject"
+            );
+            assert!(std::ptr::eq(chain[0], child_class), "{child:?} self");
+            assert!(std::ptr::eq(chain[1], parent), "{child:?} direct parent");
+            assert!(std::ptr::eq(chain[2], nsobject), "{child:?} NSObject root");
+        }
+    }
+
+    fn assert_string_cell(symbols: &[(String, u64)], symbol: &str, expected: &str) {
+        let cell = symbols
+            .iter()
+            .find(|(name, _)| name == symbol)
+            .map(|(_, address)| *address)
+            .unwrap_or_else(|| panic!("{symbol} is exported"));
+        assert_ne!(cell, 0, "{symbol} cell");
+        // SAFETY: `cell` is a `global_cell` word holding the object pointer.
+        let value = unsafe { *(cell as *const Id) };
+        assert!(!value.is_null(), "{symbol} holds an object");
+        assert_eq!(
+            unsafe { corefoundation::string::as_string(value as _) }
+                .map(|s| s.utf8())
+                .as_deref(),
+            Some(expected.as_bytes()),
+            "{symbol}"
+        );
     }
 
     /// The export preset and file types are `CFStringRef` cells: the guest loads
@@ -439,22 +524,28 @@ mod tests {
             ("_AVFileTypeAIFF", "public.aiff-audio"),
             ("_AVFileTypeWAVE", "com.microsoft.waveform-audio"),
         ] {
-            let cell = symbols
-                .iter()
-                .find(|(name, _)| name == symbol)
-                .map(|(_, address)| *address)
-                .unwrap_or_else(|| panic!("{symbol} is exported"));
-            assert_ne!(cell, 0, "{symbol} cell");
-            // SAFETY: `cell` is a `global_cell` word holding the object pointer.
-            let value = unsafe { *(cell as *const Id) };
-            assert!(!value.is_null(), "{symbol} holds an object");
-            assert_eq!(
-                unsafe { corefoundation::string::as_string(value as _) }
-                    .map(|s| s.utf8())
-                    .as_deref(),
-                Some(expected.as_bytes()),
-                "{symbol}"
-            );
+            assert_string_cell(&symbols, symbol, expected);
+        }
+    }
+
+    #[test]
+    fn media_type_constants_are_string_cells() {
+        let symbols = data_symbols();
+        for (symbol, expected) in [
+            ("_AVMediaTypeClosedCaption", "clcp"),
+            ("_AVMediaTypeSubtitle", "sbtl"),
+            ("_AVMediaTypeTimecode", "tmcd"),
+        ] {
+            assert_string_cell(&symbols, symbol, expected);
+        }
+    }
+
+    #[test]
+    fn data_symbols_has_no_duplicates() {
+        let symbols = data_symbols();
+        let mut seen = std::collections::HashSet::with_capacity(symbols.len());
+        for (name, _) in &symbols {
+            assert!(seen.insert(name.as_str()), "duplicate symbol: {name}");
         }
     }
 }

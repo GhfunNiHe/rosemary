@@ -131,6 +131,23 @@ pub fn register(
     instance_size: usize,
     is_type: bool,
 ) -> &'static Class {
+    register_checked(name, superclass, instance_size, is_type).0
+}
+
+/// [`register`], saying whether *this* call made the class.
+///
+/// `created` is the answer a lookup cannot give: a caller that has bookkeeping
+/// of its own to attach to the class it registered - `foundation::boxed`'s
+/// storage table and `-dealloc` - must not attach it to a class another thread
+/// or another crate got there first with. The lookup, the allocation and the
+/// registration are one step under [`REGISTRATION`], so of two calls for one
+/// name exactly one reports `true`.
+pub fn register_checked(
+    name: &std::ffi::CStr,
+    superclass: Option<&'static Class>,
+    instance_size: usize,
+    is_type: bool,
+) -> (&'static Class, bool) {
     register_as(name, superclass, instance_size, is_type, false)
 }
 
@@ -146,8 +163,19 @@ pub fn register_counted_inline(
 ) -> &'static Class {
     let word = size_of::<usize>();
     let instance_size = body_size.next_multiple_of(word) + word;
-    register_as(name, superclass, instance_size, is_type, true)
+    register_as(name, superclass, instance_size, is_type, true).0
 }
+
+/// Makes the lookup, the allocation and the registration of a class one step,
+/// so that "is it there?" and "put it there" cannot be separated and
+/// [`register_checked`] can say exactly who created the class.
+///
+/// `objc::class::allocate_pair`'s own lock covers only the allocation: between
+/// allocating a class and publishing it there is a window in which a second
+/// thread would allocate a second class of the same name. Nothing else in this
+/// crate takes this lock, and it is outer to every other one here
+/// (`TYPE_WRITER`), so it cannot deadlock.
+static REGISTRATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn register_as(
     name: &std::ffi::CStr,
@@ -155,10 +183,13 @@ fn register_as(
     instance_size: usize,
     is_type: bool,
     counted_inline: bool,
-) -> &'static Class {
+) -> (&'static Class, bool) {
     objc::bootstrap();
+    // Poisoning is not worth propagating: the panic that did it already failed
+    // that registration, and the class table is no worse off than before it.
+    let _registration = REGISTRATION.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = objc::class::lookup(name) {
-        return existing;
+        return (existing, false);
     }
     let superclass = superclass.unwrap_or_else(|| {
         objc::class::lookup(c"NSObject").expect("NSObject is the runtime's own")
@@ -169,10 +200,16 @@ fn register_as(
     let extra = instance_size.saturating_sub(superclass.instance_size());
     let class = match objc::class::allocate_pair(Some(superclass), name, extra) {
         Some(class) => class,
-        // Another thread registered this name between the lookup above and
-        // here. Its class is as good as this one would have been, and two
-        // classes of one name is the outcome that must not happen.
-        None => return objc::class::lookup(name).expect("taken by another thread"),
+        // The name belongs to a class made without going through here - a
+        // guest image's `objc_registerClassPair`, which does not take
+        // [`REGISTRATION`]. Its class is as good as this one would have been,
+        // and two classes of one name is the outcome that must not happen.
+        None => {
+            return (
+                objc::class::lookup(name).expect("taken by another thread"),
+                false,
+            );
+        }
     };
     if counted_inline {
         class.count_inline();
@@ -189,7 +226,7 @@ fn register_as(
     if is_type {
         note_type(class);
     }
-    class
+    (class, true)
 }
 
 /// Mark `class` as the CoreFoundation type its subclasses report.

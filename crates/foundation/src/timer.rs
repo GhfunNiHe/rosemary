@@ -1,6 +1,9 @@
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use corefoundation::runloop::{self, RunLoop};
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -19,14 +22,10 @@ pub struct Date {
 #[repr(C)]
 pub struct Timer {
     isa: *const c_void,
-    /// Unretained, as Apple's is *not* - a scheduled timer retains its target.
-    /// Retained here for the same reason: a target released while the timer is
-    /// still scheduled would be messaged after it had gone.
+    // The timer owns its action and argument until the last callback lets go.
     target: Id,
     user_info: Id,
-    /// The run loop timer this one drives, kept as a raw `Arc` so the object can
-    /// own it across the C boundary.
-    timer: *const c_void,
+    registration: AtomicUsize,
     selector: Sel,
     interval: f64,
     repeats: usize,
@@ -34,6 +33,14 @@ pub struct Timer {
     /// A copied `void (^)(NSTimer *)`, which fires in place of the selector;
     /// held for the timer's life, as its target is.
     block: Id,
+}
+
+// A timer can belong to multiple modes of a single loop.
+struct TimerRegistration {
+    payload: Arc<RetainedTimer>,
+    timer: Arc<runloop::Timer>,
+    run_loop: Arc<RunLoop>,
+    modes: Vec<String>,
 }
 
 pub const DATE_INSTANCE_SIZE: usize = size_of::<Date>();
@@ -192,84 +199,100 @@ unsafe extern "C" fn time_interval_since_1970(receiver: Id, _sel: Sel) -> f64 {
     date_of(receiver) + UNIX_TO_REFERENCE
 }
 
-fn timer_of<'a>(receiver: Id) -> &'a mut Timer {
-    // SAFETY: a timer of this module's.
-    unsafe { &mut *(receiver as *mut Timer) }
+fn timer_of<'a>(receiver: Id) -> &'a Timer {
+    // SAFETY: a live timer; only its atomic registration changes after publication.
+    unsafe { &*(receiver as *const Timer) }
 }
 
-/// Every scheduled timer, so the run loop's `info` word can find its object.
-///
-/// The `info` is the timer object's address, and the entry keeps the object
-/// alive: a program is entitled to schedule a timer and drop its own reference,
-/// which is why `-invalidate` is the documented way to stop one.
-static SCHEDULED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+const UNSCHEDULED: usize = 0;
 
-/// One turn of a timer, holding it throughout: the action may invalidate it,
-/// which drops what may be the last reference before this is done with it.
+// CF can commit a fire before invalidation but deliver it after deallocation.
+// Give each registration a fresh identity, even when rescheduling the same timer.
+static SCHEDULED: Mutex<BTreeMap<usize, TimerRegistration>> = Mutex::new(BTreeMap::new());
+
+fn next_registration_id() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("exhausted timer registration IDs")
+}
+
+fn with_timer_pool(action: impl FnOnce()) {
+    darwin::call_as_darwin!({
+        let pool = objc::arc::pool_push();
+        action();
+        objc::arc::pool_pop(pool);
+    });
+}
+
+// One Objective-C retain shared by the schedule and all in-flight callbacks.
+struct RetainedTimer(usize);
+
+impl RetainedTimer {
+    fn new(object: Id) -> Self {
+        Self(objc::arc::retain(object) as usize)
+    }
+
+    fn timer(&self) -> &Timer {
+        timer_of(self.0 as Id)
+    }
+
+    fn fire(&self, id: usize) {
+        with_timer_pool(|| {
+            let timer = self.timer();
+            if timer.registration.load(Ordering::Acquire) != id {
+                return;
+            }
+            let object = self.0 as Id;
+            if !timer.block.is_null() {
+                // SAFETY: a copied `void (^)(NSTimer *)`.
+                unsafe { crate::block::call_with(timer.block, object) };
+            } else if !timer.target.is_null() && !timer.selector.is_null() {
+                // SAFETY: the timer retains its target.
+                let method = unsafe { objc::object::class_of(timer.target) }
+                    .and_then(|c| c.method(timer.selector));
+                let Some(method) = method else {
+                    objc::fail!(
+                        "-[NSTimer fire]: the target does not respond to the selector it was scheduled with"
+                    );
+                };
+                let argument = if timer.passes_timer != 0 {
+                    object
+                } else {
+                    timer.user_info
+                };
+                // SAFETY: both actions take one object argument.
+                unsafe {
+                    let f: unsafe extern "C" fn(Id, Sel, Id) =
+                        std::mem::transmute(method.implementation());
+                    f(timer.target, timer.selector, argument);
+                }
+            }
+            if timer.repeats == 0 {
+                invalidate_registration(id);
+            }
+        });
+    }
+}
+
+impl Drop for RetainedTimer {
+    fn drop(&mut self) {
+        with_timer_pool(|| objc::arc::release(self.0 as Id));
+    }
+}
+
 unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
-    let object = objc::arc::retain(info as Id);
-    // SAFETY: a timer, retained above.
-    unsafe { fire_held(object) };
-    objc::arc::release(object);
-}
-
-/// Send the selector to the target, or call the block.
-///
-/// # Safety
-///
-/// `object` is a live timer of this module's.
-unsafe fn fire_held(object: Id) {
-    let (target, selector, repeats, user_info, passes_timer, block) = {
-        let timer = timer_of(object);
-        (
-            timer.target,
-            timer.selector,
-            timer.repeats,
-            timer.user_info,
-            timer.passes_timer,
-            timer.block,
-        )
-    };
-    if !block.is_null() {
-        // SAFETY: a copied `void (^)(NSTimer *)`.
-        unsafe { crate::block::call_with(block, object) };
-        if repeats == 0 {
-            // SAFETY: `-invalidate` is `void (id, SEL)`.
-            unsafe { invalidate(object, objc::sel::get("invalidate")) };
-        }
-        return;
-    }
-    if target.is_null() || selector.is_null() {
-        return;
-    }
-    // SAFETY: a live object this runtime allocated.
-    let method = unsafe { objc::object::class_of(target) }.and_then(|c| c.method(selector));
-    let Some(method) = method else {
-        // A target that does not answer is the program's error, and Apple
-        // raises. Named rather than silent: a timer that fires into nothing is
-        // a frame loop that does not run, which is what this whole module
-        // exists to stop happening quietly.
-        objc::fail!(
-            "-[NSTimer fire]: the target does not respond to the selector it was scheduled with"
-        );
-    };
-    // SAFETY: a timer action takes the timer, while delayed performing takes
-    // the object supplied by its caller. Both are `void (id, SEL, id)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(method.implementation());
-        f(
-            target,
-            selector,
-            if passes_timer != 0 { object } else { user_info },
-        );
-    }
-    if repeats == 0 {
-        // SAFETY: `-invalidate` is `void (id, SEL)`.
-        unsafe { invalidate(object, objc::sel::get("invalidate")) };
+    let id = info as usize;
+    let payload = SCHEDULED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .map(|registration| Arc::clone(&registration.payload));
+    if let Some(payload) = payload {
+        payload.fire(id);
     }
 }
 
-/// Build a timer object, scheduling it on the main loop if asked.
+/// Build a timer object, scheduling it on the current loop if asked.
 fn make(
     interval: f64,
     target: Id,
@@ -282,10 +305,9 @@ fn make(
     let class = objc::class::lookup(c"NSTimer").expect("registered by this module");
     // SAFETY: `Timer` is the layout the class was registered with.
     let object = unsafe { corefoundation::base::allocate::<Timer>(class) };
-    // A zero or negative interval is Apple's "as soon as possible", and a run
-    // loop timer with one would fire in a tight loop; a tenth of a millisecond
-    // is the smallest this tree will ask the loop for.
-    let interval = interval.max(0.0001);
+    // Keep an "as soon as possible" repeating timer out of a tight loop.
+    const MIN_INTERVAL_SECONDS: f64 = 0.0001;
+    let interval = interval.max(MIN_INTERVAL_SECONDS);
     // SAFETY: freshly allocated; every field is written before it is read.
     unsafe {
         (*object).target = objc::arc::retain(target);
@@ -295,35 +317,17 @@ fn make(
         (*object).repeats = repeats as usize;
         (*object).passes_timer = passes_timer as usize;
         (*object).block = std::ptr::null_mut();
-        (*object).timer = std::ptr::null();
+        (*object).registration = AtomicUsize::new(UNSCHEDULED);
     }
     let object = object as Id;
     if schedule {
-        add_to_main_loop(object);
+        add_to_current_loop(object);
     }
     objc::arc::autorelease(object)
 }
 
-/// Schedule an already-built timer on the main run loop.
-fn add_to_main_loop(object: Id) {
-    let timer = timer_of(object);
-    if !timer.timer.is_null() {
-        return;
-    }
-    let interval = std::time::Duration::from_secs_f64(timer.interval);
-    let repeat = (timer.repeats != 0).then_some(interval);
-    let run_loop_timer =
-        corefoundation::runloop::new_timer(interval, repeat, Some(fire), object as usize);
-    corefoundation::runloop::main()
-        .add_timer(&run_loop_timer, corefoundation::runloop::DEFAULT_MODE);
-    // Kept alive by the object, and by the table: a scheduled timer outlives
-    // the reference the program holds.
-    objc::arc::retain(object);
-    SCHEDULED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(object as usize);
-    timer.timer = Arc::into_raw(run_loop_timer) as *const c_void;
+fn add_to_current_loop(object: Id) {
+    add_to_loop(object, &runloop::current(), runloop::DEFAULT_MODE);
 }
 
 unsafe extern "C" fn scheduled_timer(
@@ -366,7 +370,7 @@ unsafe extern "C" fn unscheduled_timer(
     )
 }
 
-/// A timer that calls `block` with itself, scheduled on the main loop if asked.
+/// A timer that calls `block` with itself, scheduled on the current loop if asked.
 fn make_with_block(interval: f64, repeats: bool, block: Id, schedule: bool) -> Id {
     let object = make(
         interval,
@@ -377,9 +381,11 @@ fn make_with_block(interval: f64, repeats: bool, block: Id, schedule: bool) -> I
         false,
         true,
     );
-    timer_of(object).block = objc::block::copy(block);
+    let block = darwin::call_as_darwin!(objc::block::copy(block));
+    // SAFETY: this fresh timer has not been scheduled or returned yet.
+    unsafe { (*(object as *mut Timer)).block = block };
     if schedule {
-        add_to_main_loop(object);
+        add_to_current_loop(object);
     }
     object
 }
@@ -411,32 +417,30 @@ unsafe extern "C" fn perform_after_delay(
     object: Id,
     delay: f64,
 ) {
-    let _ = make(delay, receiver, selector, object, false, true, false);
+    // The schedule, not the caller's autorelease pool, owns this private timer.
+    with_timer_pool(|| {
+        make(delay, receiver, selector, object, false, true, false);
+    });
 }
 
-/// Invalidate every pending `-performSelector:withObject:afterDelay:` on
-/// `target` that `matches` accepts.
 fn cancel_delayed_performs(target: Id, matches: impl Fn(&Timer) -> bool) {
-    // Retained and matched outside the lock: `matches` may send `-isEqual:`,
-    // and `-invalidate` takes the lock itself.
-    let pending: Vec<Id> = SCHEDULED
+    let current = runloop::current();
+    // `-isEqual:` can reenter the loop, so keep each candidate alive outside the lock.
+    let pending: Vec<_> = SCHEDULED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .map(|&object| object as Id)
-        .filter(|&object| {
-            let timer = timer_of(object);
+        .filter(|(_, registration)| Arc::ptr_eq(&registration.run_loop, &current))
+        .filter(|(_, registration)| {
+            let timer = registration.payload.timer();
             timer.passes_timer == 0 && timer.target == target
         })
-        .map(objc::arc::retain)
+        .map(|(&id, registration)| (id, Arc::clone(&registration.payload)))
         .collect();
-    for object in pending {
-        if matches(timer_of(object)) {
-            // SAFETY: `-invalidate` is `void (id, SEL)`; a no-op on a timer
-            // that fired or was cancelled since the table was read.
-            unsafe { invalidate(object, objc::sel::get("invalidate")) };
+    for (id, payload) in pending {
+        if matches(payload.timer()) {
+            invalidate_registration(id);
         }
-        objc::arc::release(object);
     }
 }
 
@@ -463,51 +467,67 @@ unsafe extern "C" fn cancel_previous_performs_matching(
                     && unsafe {
                         let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
                             std::mem::transmute(objc::msg::entry());
-                        f(argument, objc::sel::get("isEqual:"), timer.user_info) != 0
+                        darwin::call_as_darwin!(f(argument, objc::sel::get("isEqual:"), timer.user_info)) != 0
                     }))
     });
 }
 
-unsafe extern "C" fn invalidate(receiver: Id, _sel: Sel) {
-    let timer = timer_of(receiver);
-    if timer.timer.is_null() {
+fn invalidate_registration(id: usize) {
+    if id == UNSCHEDULED {
         return;
     }
-    // SAFETY: an `Arc` this module leaked into the object; taken back exactly
-    // once, because the pointer is cleared below.
-    let run_loop_timer =
-        unsafe { Arc::from_raw(timer.timer as *const corefoundation::runloop::Timer) };
-    timer.timer = std::ptr::null();
-    corefoundation::runloop::main()
-        .remove_timer(&run_loop_timer, corefoundation::runloop::DEFAULT_MODE);
-    run_loop_timer.invalidate();
-    SCHEDULED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|t| *t != receiver as usize);
-    objc::arc::release(receiver);
+    let registration = {
+        let mut scheduled = SCHEDULED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(registration) = scheduled.remove(&id) else {
+            return;
+        };
+        registration.timer.invalidate();
+        registration
+            .payload
+            .timer()
+            .registration
+            .store(UNSCHEDULED, Ordering::Release);
+        registration
+    };
+    // Dropping the last payload can run guest code and must not hold the lock.
+    for mode in &registration.modes {
+        registration
+            .run_loop
+            .remove_timer(&registration.timer, mode);
+    }
 }
 
-/// `-dealloc`: what the timer held for its life. A scheduled timer is never
-/// reached here, since the run loop's table holds it.
+unsafe extern "C" fn invalidate(receiver: Id, _sel: Sel) {
+    invalidate_registration(timer_of(receiver).registration.load(Ordering::Acquire));
+}
+
+// The registration and all callbacks have released their shared retain.
 unsafe extern "C" fn timer_dealloc(receiver: Id, _sel: Sel) {
-    let timer = timer_of(receiver);
-    objc::arc::release(std::mem::replace(&mut timer.target, std::ptr::null_mut()));
-    objc::arc::release(std::mem::replace(
-        &mut timer.user_info,
-        std::ptr::null_mut(),
-    ));
-    objc::block::release(std::mem::replace(&mut timer.block, std::ptr::null_mut()));
-    objc::arc::finalize(receiver);
+    with_timer_pool(|| {
+        // SAFETY: exclusive at dealloc. Clear all fields before any reentrant release.
+        let (target, user_info, block) = unsafe {
+            let timer = &mut *(receiver as *mut Timer);
+            (
+                std::mem::replace(&mut timer.target, std::ptr::null_mut()),
+                std::mem::replace(&mut timer.user_info, std::ptr::null_mut()),
+                std::mem::replace(&mut timer.block, std::ptr::null_mut()),
+            )
+        };
+        objc::arc::release(target);
+        objc::arc::release(user_info);
+        objc::block::release(block);
+        objc::arc::finalize(receiver);
+    });
 }
 
 unsafe extern "C" fn is_valid(receiver: Id, _sel: Sel) -> u8 {
-    !timer_of(receiver).timer.is_null() as u8
+    u8::from(timer_of(receiver).registration.load(Ordering::Acquire) != UNSCHEDULED)
 }
 
 unsafe extern "C" fn timer_fire(receiver: Id, _sel: Sel) {
-    // SAFETY: the run loop's own callback, with this object as its `info`.
-    unsafe { fire(std::ptr::null(), receiver as *mut c_void) };
+    // Manual fire also works for a timer not yet added to a loop.
+    let payload = RetainedTimer::new(receiver);
+    payload.fire(payload.timer().registration.load(Ordering::Acquire));
 }
 
 unsafe extern "C" fn user_info(receiver: Id, _sel: Sel) -> Id {
@@ -522,69 +542,167 @@ unsafe extern "C" fn fire_date(receiver: Id, _sel: Sel) -> Id {
     date(now() + timer_of(receiver).interval)
 }
 
-/// The one run loop object, which `+currentRunLoop` and `+mainRunLoop` answer.
-///
-/// One rather than one per thread: `corefoundation::runloop::main` is what every
-/// method here acts on, so two objects would be two names for the same loop and
-/// a program comparing them would be told they were different.
-static RUN_LOOP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-
-unsafe extern "C" fn current_run_loop(class: Id, _sel: Sel) -> Id {
-    *RUN_LOOP.get_or_init(|| {
-        // SAFETY: `class` is `NSRunLoop`, which this module registered.
-        let object = unsafe {
-            objc::object::create_instance(
-                objc::class::from_ptr(class as *const objc::class::Class).expect("a class"),
-                0,
-            )
-        };
-        objc::arc::retain(object);
-        object as usize
-    }) as Id
+fn run_loop_class() -> &'static objc::class::Class {
+    objc::class::lookup(c"NSRunLoop").expect("registered by timer::install")
 }
 
-unsafe extern "C" fn add_timer_for_mode(_receiver: Id, _sel: Sel, timer: Id, _mode: Id) {
-    if !timer.is_null() {
-        add_to_main_loop(timer);
+fn run_loop_of(object: Id) -> Option<Arc<RunLoop>> {
+    // SAFETY: callers pass a live NSRunLoop object.
+    unsafe { crate::boxed::contents_ref::<Arc<RunLoop>>(object, run_loop_class()) }.cloned()
+}
+
+struct ThreadRunLoop(Id);
+
+impl Drop for ThreadRunLoop {
+    fn drop(&mut self) {
+        darwin::call_as_darwin!(objc::arc::release(self.0));
     }
 }
 
-/// `-getCFRunLoop`: the loop every method here acts on.
-unsafe extern "C" fn get_cf_run_loop(_receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: no arguments.
-    unsafe { corefoundation::api::CFRunLoopGetMain() as Id }
+thread_local! {
+    static CURRENT_RUN_LOOP: std::cell::OnceCell<ThreadRunLoop> = const { std::cell::OnceCell::new() };
 }
 
-/// `-currentMode`: nil when the loop is not running.
-unsafe extern "C" fn current_mode(_receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: the main loop, which is what every method here acts on.
-    let mode = unsafe {
-        corefoundation::api::CFRunLoopCopyCurrentMode(corefoundation::api::CFRunLoopGetMain())
+fn main_loop_object() -> Id {
+    static MAIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAIN.get_or_init(|| crate::boxed::make(run_loop_class(), runloop::main()) as usize) as Id
+}
+
+unsafe extern "C" fn current_run_loop(_class: Id, _sel: Sel) -> Id {
+    let current = runloop::current();
+    if Arc::ptr_eq(&current, &runloop::main()) {
+        return main_loop_object();
+    }
+    CURRENT_RUN_LOOP.with(|cell| {
+        cell.get_or_init(|| ThreadRunLoop(crate::boxed::make(run_loop_class(), current)))
+            .0
+    })
+}
+
+unsafe extern "C" fn main_run_loop(_class: Id, _sel: Sel) -> Id {
+    main_loop_object()
+}
+
+unsafe extern "C" fn add_timer_for_mode(receiver: Id, _sel: Sel, timer: Id, mode: Id) {
+    let Some(loop_) = run_loop_of(receiver) else {
+        return;
     };
-    if mode.is_null() {
-        return std::ptr::null_mut();
+    if timer.is_null() {
+        return;
     }
-    // SAFETY: a fresh string this call owns.
-    unsafe { corefoundation::api::CFAutorelease(mode) as Id }
+    let mode = unsafe { text_mode(mode) };
+    if mode.is_empty() {
+        return;
+    }
+    add_to_loop(timer, &loop_, &mode);
+}
+
+fn add_to_loop(object: Id, loop_: &Arc<RunLoop>, mode: &str) {
+    let timer = timer_of(object);
+    let mut scheduled = SCHEDULED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(registration) = scheduled.get_mut(&timer.registration.load(Ordering::Relaxed)) {
+        if Arc::ptr_eq(&registration.run_loop, loop_)
+            && !registration.modes.iter().any(|m| m == mode)
+        {
+            registration.run_loop.add_timer(&registration.timer, mode);
+            registration.modes.push(mode.to_string());
+        }
+        return;
+    }
+    let interval = std::time::Duration::from_secs_f64(timer.interval);
+    let repeat = (timer.repeats != 0).then_some(interval);
+    let id = next_registration_id();
+    let registration = TimerRegistration {
+        payload: Arc::new(RetainedTimer::new(object)),
+        timer: runloop::new_timer(interval, repeat, Some(fire), id),
+        run_loop: Arc::clone(loop_),
+        modes: vec![mode.to_string()],
+    };
+    // An immediately due callback must see the complete registration.
+    loop_.add_timer(&registration.timer, mode);
+    scheduled.insert(id, registration);
+    timer.registration.store(id, Ordering::Release);
+}
+
+/// `-getCFRunLoop`: return this object's actual Core Foundation loop handle.
+unsafe extern "C" fn get_cf_run_loop(receiver: Id, _sel: Sel) -> Id {
+    run_loop_of(receiver).map_or(std::ptr::null_mut(), |loop_| Arc::as_ptr(&loop_) as Id)
+}
+
+/// `-currentMode`: nil when this loop is not running.
+unsafe extern "C" fn current_mode(receiver: Id, _sel: Sel) -> Id {
+    let Some(loop_) = run_loop_of(receiver) else {
+        return std::ptr::null_mut();
+    };
+    loop_.current_mode().map_or(std::ptr::null_mut(), |mode| {
+        let value = crate::string::from_str(&mode);
+        // SAFETY: a fresh string this call owns.
+        unsafe {
+            corefoundation::api::CFAutorelease(value as corefoundation::base::CFTypeRef) as Id
+        }
+    })
+}
+
+unsafe fn text_mode(mode: Id) -> String {
+    if mode.is_null() {
+        String::new()
+    } else {
+        // SAFETY: callers provide an NSString-like object.
+        String::from_utf8_lossy(&unsafe { crate::string::bytes(mode) }).into_owned()
+    }
 }
 
 /// `-runMode:beforeDate:`, which is `CFRunLoopRunInMode` under another name.
-unsafe extern "C" fn run_mode_before_date(_receiver: Id, _sel: Sel, _mode: Id, limit: Id) -> u8 {
-    let seconds = match limit.is_null() {
-        true => 0.0,
-        false => (date_of(limit) - now()).max(0.0),
+unsafe extern "C" fn run_mode_before_date(receiver: Id, _sel: Sel, mode: Id, limit: Id) -> u8 {
+    let Some(loop_) = run_loop_of(receiver) else {
+        return 0;
     };
-    let result = corefoundation::runloop::main().run_in_mode(
-        corefoundation::runloop::DEFAULT_MODE,
-        seconds,
-        true,
-    );
-    (result != corefoundation::runloop::result::FINISHED) as u8
+    let mode = unsafe { text_mode(mode) };
+    if mode.is_empty() {
+        return 0;
+    }
+    let seconds = if limit.is_null() {
+        0.0
+    } else {
+        (date_of(limit) - now()).max(0.0)
+    };
+    let result = loop_.run_in_mode(&mode, seconds, true);
+    (result != runloop::result::FINISHED) as u8
 }
 
-unsafe extern "C" fn run_until_date(receiver: Id, sel: Sel, limit: Id) {
-    // SAFETY: `-runMode:beforeDate:` is `BOOL (id, SEL, id, id)`.
-    unsafe { run_mode_before_date(receiver, sel, std::ptr::null_mut(), limit) };
+unsafe extern "C" fn run_until_date(receiver: Id, _sel: Sel, limit: Id) {
+    let Some(loop_) = run_loop_of(receiver) else {
+        return;
+    };
+    let seconds = if limit.is_null() {
+        0.0
+    } else {
+        (date_of(limit) - now()).max(0.0)
+    };
+    loop_.run_in_mode(runloop::DEFAULT_MODE, seconds, false);
+}
+
+unsafe extern "C" fn run(receiver: Id, _sel: Sel) {
+    let Some(loop_) = run_loop_of(receiver) else {
+        return;
+    };
+    loop_.run_in_mode(runloop::DEFAULT_MODE, f64::INFINITY, false);
+}
+
+unsafe extern "C" fn accept_input_for_mode(receiver: Id, _sel: Sel, mode: Id, limit: Id) {
+    let Some(loop_) = run_loop_of(receiver) else {
+        return;
+    };
+    let mode = unsafe { text_mode(mode) };
+    if mode.is_empty() {
+        return;
+    }
+    let seconds = if limit.is_null() {
+        0.0
+    } else {
+        (date_of(limit) - now()).max(0.0)
+    };
+    loop_.run_in_mode(&mode, seconds, true);
 }
 
 pub(crate) fn install() {
@@ -645,16 +763,17 @@ pub(crate) fn install() {
         "fireDate" => fire_date, c"@16@0:8";
     });
 
-    let run_loop =
-        corefoundation::base::register(c"NSRunLoop", None, std::mem::size_of::<usize>(), false);
+    let run_loop = crate::boxed::register::<Arc<RunLoop>>(c"NSRunLoop", None);
     class_methods!(run_loop, {
         "currentRunLoop" => current_run_loop, c"@16@0:8";
-        "mainRunLoop" => current_run_loop, c"@16@0:8";
+        "mainRunLoop" => main_run_loop, c"@16@0:8";
     });
     methods!(run_loop, {
         "addTimer:forMode:" => add_timer_for_mode, c"v32@0:8@16@24";
         "runMode:beforeDate:" => run_mode_before_date, c"B32@0:8@16@24";
         "runUntilDate:" => run_until_date, c"v24@0:8@16";
+        "run" => run, c"v16@0:8";
+        "acceptInputForMode:beforeDate:" => accept_input_for_mode, c"v32@0:8@16@24";
         "getCFRunLoop" => get_cf_run_loop, c"^v16@0:8";
         "currentMode" => current_mode, c"@16@0:8";
     });
@@ -697,7 +816,6 @@ pub mod cf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static REPEATED: AtomicUsize = AtomicUsize::new(0);
     static ONCE: AtomicUsize = AtomicUsize::new(0);
@@ -774,11 +892,7 @@ mod tests {
             if REPEATED.load(Ordering::SeqCst) >= 2 {
                 break;
             }
-            corefoundation::runloop::main().run_in_mode(
-                corefoundation::runloop::DEFAULT_MODE,
-                0.01,
-                false,
-            );
+            runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.01, false);
         }
         assert!(
             REPEATED.load(Ordering::SeqCst) >= 2,
@@ -790,11 +904,7 @@ mod tests {
         assert_eq!(unsafe { is_valid(timer, objc::sel::get("isValid")) }, 0);
         let after = REPEATED.load(Ordering::SeqCst);
         for _ in 0..5 {
-            corefoundation::runloop::main().run_in_mode(
-                corefoundation::runloop::DEFAULT_MODE,
-                0.01,
-                false,
-            );
+            runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.01, false);
         }
         assert_eq!(
             REPEATED.load(Ordering::SeqCst),
@@ -825,11 +935,7 @@ mod tests {
             if ONCE.load(Ordering::SeqCst) >= 1 {
                 break;
             }
-            corefoundation::runloop::main().run_in_mode(
-                corefoundation::runloop::DEFAULT_MODE,
-                0.01,
-                false,
-            );
+            runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.01, false);
         }
         assert_eq!(
             ONCE.load(Ordering::SeqCst),
@@ -869,11 +975,7 @@ mod tests {
             if BLOCK_FIRED.load(Ordering::SeqCst) >= 1 {
                 break;
             }
-            corefoundation::runloop::main().run_in_mode(
-                corefoundation::runloop::DEFAULT_MODE,
-                0.01,
-                false,
-            );
+            runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.01, false);
         }
         assert_eq!(BLOCK_FIRED.load(Ordering::SeqCst), 1);
         assert_eq!(BLOCK_TIMER.load(Ordering::SeqCst), timer as usize);
@@ -907,11 +1009,7 @@ mod tests {
             if !CANCEL_ARGUMENTS.lock().unwrap().is_empty() {
                 break;
             }
-            corefoundation::runloop::main().run_in_mode(
-                corefoundation::runloop::DEFAULT_MODE,
-                0.01,
-                false,
-            );
+            runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.01, false);
         }
         assert_eq!(*CANCEL_ARGUMENTS.lock().unwrap(), [kept as usize]);
     }
@@ -935,13 +1033,177 @@ mod tests {
             cancel_previous_performs(std::ptr::null_mut(), std::ptr::null(), receiver);
         }
         for _ in 0..5 {
-            corefoundation::runloop::main().run_in_mode(
-                corefoundation::runloop::DEFAULT_MODE,
-                0.01,
-                false,
-            );
+            runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.01, false);
         }
         assert_eq!(CANCEL_ALL.load(Ordering::SeqCst), 0);
+    }
+
+    // Avoid relying on how quickly a thread reaches the run loop.
+    fn make_due(receiver: Id) -> Arc<runloop::Timer> {
+        let current = runloop::current();
+        let scheduled = SCHEDULED.lock().unwrap();
+        let registration = scheduled
+            .values()
+            .find(|r| Arc::ptr_eq(&r.run_loop, &current) && r.payload.timer().target == receiver)
+            .expect("scheduled a timer on this loop");
+        registration.timer.set_next(std::time::Instant::now());
+        Arc::clone(&registration.timer)
+    }
+
+    fn delay_tick(receiver: Id) {
+        // SAFETY: the test target implements `tick:` with one object argument.
+        unsafe {
+            perform_after_delay(
+                receiver,
+                std::ptr::null(),
+                objc::sel::get("tick:"),
+                receiver,
+                0.0,
+            );
+        }
+    }
+
+    fn cancel_ticks(receiver: Id) {
+        // SAFETY: the test owns the target until both threads finish.
+        unsafe { cancel_previous_performs(std::ptr::null_mut(), std::ptr::null(), receiver) };
+    }
+
+    #[test]
+    fn delayed_perform_cancellation_only_affects_the_calling_loop() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn tick(_receiver: Id, _sel: Sel, _argument: Id) {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let address = target(c"RosemaryTestPerformLoopTarget", tick) as usize;
+        let rendezvous = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let receiver = address as Id;
+                delay_tick(receiver);
+                make_due(receiver);
+                rendezvous.wait();
+                rendezvous.wait();
+                runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.0, false);
+                assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+                delay_tick(receiver);
+                make_due(receiver);
+                cancel_ticks(receiver);
+                runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.0, false);
+                assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+            });
+            rendezvous.wait();
+            let receiver = address as Id;
+            cancel_ticks(receiver);
+            // SAFETY: the same selector and argument as the worker's request.
+            unsafe {
+                cancel_previous_performs_matching(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    receiver,
+                    objc::sel::get("tick:"),
+                    receiver,
+                );
+            }
+            rendezvous.wait();
+        });
+        assert_eq!(objc::arc::retain_count(address as Id), 1);
+        darwin::call_as_darwin!(objc::arc::release(address as Id));
+    }
+
+    const RACE_ROUNDS: usize = 128;
+
+    fn race_delivery<T>(receiver: Id, schedule: impl Fn() -> T, cancel: impl Fn(T)) {
+        // Drive the owner's loop elsewhere so cancellation still targets that loop.
+        let owner = runloop::current();
+        std::thread::scope(|scope| {
+            let (start, turns) = std::sync::mpsc::sync_channel(0);
+            let (done, finished) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                for () in turns {
+                    owner.run_in_mode(runloop::DEFAULT_MODE, 0.0, false);
+                    done.send(()).unwrap();
+                }
+            });
+            for round in 0..RACE_ROUNDS {
+                let request = schedule();
+                let cf_timer = make_due(receiver);
+                start.send(()).unwrap();
+                if round == 0 {
+                    // Guarantee at least one real delivery before racing the rest.
+                    finished.recv().unwrap();
+                    cancel(request);
+                } else {
+                    cancel(request);
+                    finished.recv().unwrap();
+                }
+                assert_eq!(objc::arc::retain_count(receiver), 1);
+                // SAFETY: replay CF's committed callback after the last NSTimer release.
+                unsafe {
+                    fire(
+                        Arc::as_ptr(&cf_timer).cast(),
+                        cf_timer.info() as *mut c_void,
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn one_shot_delivery_can_race_invalidation_and_final_release() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn tick(receiver: Id, _sel: Sel, timer: Id) {
+            std::thread::yield_now();
+            if timer_of(timer).user_info == receiver {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let receiver = target(c"RosemaryTestInvalidateRaceTarget", tick);
+        race_delivery(
+            receiver,
+            || {
+                let pool = objc::arc::pool_push();
+                let timer = make(
+                    0.0,
+                    receiver,
+                    objc::sel::get("tick:"),
+                    receiver,
+                    false,
+                    true,
+                    true,
+                );
+                objc::arc::retain(timer);
+                darwin::call_as_darwin!(objc::arc::pool_pop(pool));
+                timer
+            },
+            |timer| {
+                // SAFETY: this thread owns the last external retain.
+                unsafe { invalidate(timer, objc::sel::get("invalidate")) };
+                darwin::call_as_darwin!(objc::arc::release(timer));
+            },
+        );
+        assert!((1..=RACE_ROUNDS).contains(&CALLS.load(Ordering::SeqCst)));
+        darwin::call_as_darwin!(objc::arc::release(receiver));
+    }
+
+    #[test]
+    fn delayed_perform_delivery_can_race_cancellation() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn tick(_receiver: Id, _sel: Sel, _argument: Id) {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        CALLS.store(0, Ordering::SeqCst);
+        let receiver = target(c"RosemaryTestPerformRaceTarget", tick);
+        race_delivery(
+            receiver,
+            || delay_tick(receiver),
+            |()| cancel_ticks(receiver),
+        );
+        assert!((1..=RACE_ROUNDS).contains(&CALLS.load(Ordering::SeqCst)));
+        darwin::call_as_darwin!(objc::arc::release(receiver));
     }
 
     /// A date is seconds since Apple's epoch, and the Unix conversion is the

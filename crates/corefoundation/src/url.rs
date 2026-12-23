@@ -211,9 +211,7 @@ impl Contents {
             decoded.push((byte, raw_start, raw_end));
             at = raw_end;
         }
-        let Some((dot_byte, dot_start)) = dot else {
-            return None;
-        };
+        let (dot_byte, dot_start) = dot?;
         if dot_byte == 0 || dot_byte + 1 == decoded.len() {
             return None;
         }

@@ -585,7 +585,7 @@ pub unsafe extern "C" fn CSSM_DigestDataUpdate(
             continue;
         }
         // SAFETY: as above - `Length` bytes at `Data`.
-        pieces.push(unsafe { std::slice::from_raw_parts(block.data, block.length as usize) });
+        pieces.push(unsafe { std::slice::from_raw_parts(block.data, block.length) });
     }
     with_state(|state| match context_mut(state, context_handle) {
         Ok(context) => {
@@ -1014,13 +1014,12 @@ pub unsafe extern "C" fn cssmOidToAlg(oid: *const Data, algorithm_id: *mut u32) 
         return CSP_INVALID_ALGORITHM;
     }
     // SAFETY: `Length` bytes at `Data`, per the caller's obligation.
-    let bytes = unsafe { std::slice::from_raw_parts(oid.data, oid.length as usize) };
+    let bytes = unsafe { std::slice::from_raw_parts(oid.data, oid.length) };
     let found = ALGORITHMS.iter().find(|algorithm| {
         // SAFETY: a static OID of this runtime, with the length and the bytes
         // that go together.
-        let candidate = unsafe {
-            std::slice::from_raw_parts(algorithm.oid.data, algorithm.oid.length as usize)
-        };
+        let candidate =
+            unsafe { std::slice::from_raw_parts(algorithm.oid.data, algorithm.oid.length) };
         candidate == bytes
     });
     match found {
@@ -1182,7 +1181,7 @@ mod tests {
         // SAFETY: a writable out-parameter.
         assert_eq!(unsafe { CSSM_DigestDataFinal(context, &mut digest) }, OK);
         // SAFETY: the digest this module allocated, `len` bytes long.
-        let bytes = unsafe { std::slice::from_raw_parts(digest.data, digest.length as usize) };
+        let bytes = unsafe { std::slice::from_raw_parts(digest.data, digest.length) };
         assert_eq!(
             bytes,
             [
@@ -1266,7 +1265,7 @@ mod tests {
         for (_, object) in OIDS {
             assert!(object.length > 0);
             // SAFETY: a static OID, whose `Length` is its array's length.
-            let bytes = unsafe { std::slice::from_raw_parts(object.data, object.length as usize) };
+            let bytes = unsafe { std::slice::from_raw_parts(object.data, object.length) };
             assert_eq!(bytes[0], 0x06, "an OID's first byte is the DER tag");
             assert_eq!(bytes[1] as usize, bytes.len() - 2, "its length is its own");
         }

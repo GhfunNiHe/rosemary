@@ -1596,6 +1596,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gamekit"
+version = "0.6.1"
+dependencies = [
+ "corefoundation",
+ "darwin",
+ "foundation",
+ "objc",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3062,6 +3072,7 @@ dependencies = [
  "forcefeedback",
  "foundation",
  "gamecontroller",
+ "gamekit",
  "gimli",
  "iced-x86",
  "iokit",
@@ -3243,6 +3254,7 @@ dependencies = [
 name = "security"
 version = "0.6.1"
 dependencies = [
+ "aws-lc-rs",
  "corefoundation",
  "darwin",
  "exports",
@@ -3252,6 +3264,7 @@ dependencies = [
  "machish",
  "objc",
  "prefix",
+ "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "webpki-roots",

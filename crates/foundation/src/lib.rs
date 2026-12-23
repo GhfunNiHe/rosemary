@@ -609,10 +609,10 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     thread::WILL_BECOME_MULTI_THREADED,
     thread::DID_BECOME_SINGLE_THREADED,
     thread::WILL_EXIT,
-    // Observed by a program that waits on its tasks and pipes. Nothing posts
-    // them yet: `NSTask` does not watch for exits and `NSFileHandle` has no
-    // background reads.
+    // Read completions are posted by `NSFileHandle`'s background monitors;
+    // the rest are observed but nothing posts them yet.
     "NSTaskDidTerminateNotification",
+    "NSFileHandleReadCompletionNotification",
     "NSFileHandleReadToEndOfFileCompletionNotification",
     "NSFileHandleConnectionAcceptedNotification",
 ];
@@ -686,6 +686,7 @@ mod tests {
         let symbols = data_symbols();
         for value in [
             "NSFileHandleDataAvailableNotification",
+            "NSFileHandleReadCompletionNotification",
             "NSUbiquityIdentityDidChangeNotification",
             "NSURLErrorFailingURLPeerTrustErrorKey",
         ] {

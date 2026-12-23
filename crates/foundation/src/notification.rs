@@ -36,8 +36,7 @@ impl WeakObserver {
     /// The observer's address, null once it has deallocated. For comparing
     /// identity only: nothing keeps it alive.
     pub(crate) fn address(&self) -> Id {
-        // SAFETY: a slot this owns; the runtime only ever stores a word to it.
-        unsafe { *self.0.get() }
+        objc::arc::weak_address(self.0.get())
     }
 
     /// The observer, retained, or null once it has begun deallocating.
@@ -272,30 +271,79 @@ fn registered(center: Id, name: &str, object: Id) -> HashSet<(Id, Sel)> {
         .collect()
 }
 
+/// A queue retained for one delivery, released when the delivery is done.
+///
+/// `post_to_blocks` copies the block under the lock but needs the queue alive
+/// until `deliver` submits to it: a concurrent `-removeObserver:`, or an earlier
+/// observer removing this one, can drop the last external reference in between,
+/// which would leave `deliver` with a dangling queue.
+struct HoldQueue(Id);
+
+impl HoldQueue {
+    fn retain(queue: Id) -> Self {
+        Self(objc::arc::retain(queue))
+    }
+}
+
+impl Drop for HoldQueue {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            darwin::call_as_darwin!(objc::arc::release(self.0));
+        }
+    }
+}
+
 /// Hand the notification to every block observer of `name`.
 ///
 /// Each block is copied *under the lock*: a `-removeObserver:` between the scan
 /// and the call would otherwise free a block this is about to invoke, and a
-/// queued delivery outlives the scan by definition.
+/// queued delivery outlives the scan by definition. The queue is retained there
+/// for the same reason.
 fn post_to_blocks(center: Id, name: &str, object: Id, notification: Id) {
-    let targets: Vec<(usize, Id)> = BLOCK_OBSERVERS
+    let targets: Vec<(usize, HoldQueue)> = BLOCK_OBSERVERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|o| o.center == center)
         .filter(|o| o.name.as_deref().is_none_or(|n| n == name))
         .filter(|o| o.object.is_null() || o.object == object)
-        .map(|o| (objc::block::copy(o.block as Id) as usize, o.queue))
+        .map(|o| {
+            (
+                objc::block::copy(o.block as Id) as usize,
+                HoldQueue::retain(o.queue),
+            )
+        })
         .collect();
     for (block, queue) in targets {
-        deliver(block, queue, notification);
+        deliver(block, queue.0, notification);
     }
 }
 
 /// A notification and the block that wants it, on their way to another thread.
+///
+/// Owns the copied block and the retained notification, so it releases both on
+/// `Drop` whether the operation ran or was discarded unexecuted by
+/// `-cancelAllOperations`.
 struct Delivery {
     block: usize,
     notification: usize,
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        // A discarded operation drops this on whatever thread ran -cancel; the
+        // release can run guest -dealloc, so enter a Darwin context and pool.
+        darwin::call_as_darwin!({
+            let pool = objc::arc::pool_push();
+            if self.block != 0 {
+                objc::block::release(self.block as Id);
+            }
+            if self.notification != 0 {
+                objc::arc::release(self.notification as Id);
+            }
+            objc::arc::pool_pop(pool);
+        });
+    }
 }
 
 // SAFETY: the block is a copy this delivery owns and the notification is
@@ -323,8 +371,7 @@ pub(crate) fn deliver(block: usize, queue: Id, notification: Id) {
         let delivery = delivery;
         // SAFETY: as above; both were kept alive for this call.
         unsafe { block::call_with(delivery.block as Id, delivery.notification as Id) };
-        objc::block::release(delivery.block as Id);
-        objc::arc::release(delivery.notification as Id);
+        // `delivery` drops here, releasing the block and the notification.
     });
     crate::operation::add_to_queue(queue, operation);
     objc::arc::release(operation);
@@ -2025,5 +2072,150 @@ mod tests {
             objc::arc::release(queue);
             objc::arc::release(center);
         }
+    }
+
+    static REMOVE_QUEUED_REG: AtomicUsize = AtomicUsize::new(0);
+    static QUEUED_RAN: AtomicUsize = AtomicUsize::new(0);
+
+    /// An earlier block observer that removes a later, queued one while the post
+    /// is still in progress.
+    unsafe extern "C" fn remove_the_queued(_block: Id, _notification: Id) {
+        let registration = REMOVE_QUEUED_REG.load(Ordering::SeqCst) as Id;
+        // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
+        unsafe {
+            remove_observer(
+                default_center_object(),
+                objc::sel::get("removeObserver:"),
+                registration,
+            )
+        };
+    }
+
+    unsafe extern "C" fn count_queued(_block: Id, _notification: Id) {
+        QUEUED_RAN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Removing a queued observer mid-post releases its last external reference
+    /// to its queue; the delivery must still find that queue alive.
+    #[test]
+    fn a_queue_removed_by_an_earlier_observer_stays_alive_for_its_delivery() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        const NAME: &str = "RosemaryQueueRemovedMidPost";
+        let class = objc::class::lookup(c"NSOperationQueue").expect("registered by `operation`");
+        // SAFETY: `+new` is `id (Class, SEL)`.
+        let queue =
+            unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("new"); Id) };
+        assert!(!queue.is_null());
+
+        // The remover is registered first so it runs before the queued observer.
+        let (removal_a, block_a) = add_block_observer(
+            NAME,
+            std::ptr::null_mut(),
+            remove_the_queued as *const std::ffi::c_void,
+        );
+        let (removal_b, block_b) =
+            add_block_observer(NAME, queue, count_queued as *const std::ffi::c_void);
+        REMOVE_QUEUED_REG.store(removal_b as usize, Ordering::SeqCst);
+        QUEUED_RAN.store(0, Ordering::SeqCst);
+        // The registration is now the queue's last external owner.
+        objc::arc::release(queue);
+
+        post(NAME, std::ptr::null_mut(), std::ptr::null_mut());
+
+        for _ in 0..500 {
+            if QUEUED_RAN.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            QUEUED_RAN.load(Ordering::SeqCst),
+            1,
+            "the queued handler never ran"
+        );
+
+        // SAFETY: removing the still-registered earlier observer.
+        unsafe {
+            remove_observer(
+                default_center_object(),
+                objc::sel::get("removeObserver:"),
+                removal_a,
+            )
+        };
+        drop(block_a);
+        drop(block_b);
+    }
+
+    static PROBE_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct DeliveryProbe;
+
+    impl Drop for DeliveryProbe {
+        fn drop(&mut self) {
+            PROBE_DROPS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A notification queued to a suspended queue is released when
+    /// `-cancelAllOperations` discards the delivery before it can run.
+    #[test]
+    fn cancelling_a_suspended_queue_releases_the_queued_notification() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        PROBE_DROPS.store(0, Ordering::SeqCst);
+        const NAME: &str = "RosemaryCancelledQueuedNotification";
+        let class = objc::class::lookup(c"NSOperationQueue").expect("registered by `operation`");
+        // SAFETY: `+new` is `id (Class, SEL)`, and `-setSuspended:` takes a BOOL.
+        let queue =
+            unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("new"); Id) };
+        assert!(!queue.is_null());
+        // SAFETY: `-setSuspended:` takes a BOOL, and this may run guest code.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("setSuspended:"), 1u8 => u8; ())
+            );
+        }
+
+        let probe_class =
+            crate::boxed::register::<DeliveryProbe>(c"RosemaryNotificationDeliveryProbe", None);
+        let probe = crate::boxed::make(probe_class, DeliveryProbe);
+        let (removal, block) = add_block_observer(NAME, queue, record_block as *const c_void);
+
+        // The delivery retains the notification, whose sender is the probe.
+        let post_pool = objc::arc::pool_push();
+        post(NAME, probe, std::ptr::null_mut());
+        objc::arc::pool_pop(post_pool);
+        // Drop our own reference: only the notification keeps the probe alive.
+        objc::arc::release(probe);
+        assert_eq!(
+            PROBE_DROPS.load(Ordering::SeqCst),
+            0,
+            "the queued delivery must keep the notification and its sender alive"
+        );
+
+        // SAFETY: `-cancelAllOperations` is `void (id, SEL)`, and it releases
+        // the queued deliveries, which can run guest -dealloc.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("cancelAllOperations"); ())
+            );
+        }
+        assert_eq!(
+            PROBE_DROPS.load(Ordering::SeqCst),
+            1,
+            "the cancelled delivery must release the notification"
+        );
+
+        // SAFETY: removing the still-registered block observer.
+        unsafe {
+            remove_observer(
+                default_center_object(),
+                objc::sel::get("removeObserver:"),
+                removal,
+            )
+        };
+        objc::arc::release(queue);
+        drop(block);
     }
 }

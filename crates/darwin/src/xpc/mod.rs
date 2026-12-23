@@ -194,6 +194,30 @@ mod launch {
         }
     }
 
+    /// `launch_data_t launch_msg(launch_data_t request)`.
+    ///
+    /// launchd does not run here, so there is no daemon to answer. Report the
+    /// missing connection rather than hand back a fabricated reply.
+    pub unsafe extern "C" fn launch_msg(request: *mut LaunchData) -> *mut LaunchData {
+        if request.is_null() {
+            crate::errno::set(libc::EINVAL);
+            return std::ptr::null_mut();
+        }
+        let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        if !registry
+            .nodes
+            .get(&request.addr())
+            .is_some_and(|node| node.kind == LaunchDataType::Dictionary)
+        {
+            crate::errno::set(libc::EINVAL);
+            return std::ptr::null_mut();
+        }
+        // FIXME (ACCURACY): no launchd daemon exists here to answer; the request
+        // is left to the caller to free, as on Darwin.
+        crate::errno::set(libc::ENOTCONN);
+        std::ptr::null_mut()
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -277,30 +301,6 @@ mod launch {
                 assert!(!live(parent));
             }
         }
-    }
-
-    /// `launch_data_t launch_msg(launch_data_t request)`.
-    ///
-    /// launchd does not run here, so there is no daemon to answer. Report the
-    /// missing connection rather than hand back a fabricated reply.
-    pub unsafe extern "C" fn launch_msg(request: *mut LaunchData) -> *mut LaunchData {
-        if request.is_null() {
-            crate::errno::set(libc::EINVAL);
-            return std::ptr::null_mut();
-        }
-        let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        if !registry
-            .nodes
-            .get(&request.addr())
-            .is_some_and(|node| node.kind == LaunchDataType::Dictionary)
-        {
-            crate::errno::set(libc::EINVAL);
-            return std::ptr::null_mut();
-        }
-        // FIXME (ACCURACY): no launchd daemon exists here to answer; the request
-        // is left to the caller to free, as on Darwin.
-        crate::errno::set(libc::ENOTCONN);
-        std::ptr::null_mut()
     }
 }
 

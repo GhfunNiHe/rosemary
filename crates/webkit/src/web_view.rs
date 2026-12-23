@@ -311,7 +311,7 @@ pub(crate) fn script_message(manager: usize, name: &str, body: Id) -> Id {
     )
 }
 
-fn autoreleased<T>(class: &'static Class, contents: T) -> Id {
+fn autoreleased<T: 'static>(class: &'static Class, contents: T) -> Id {
     objc::arc::autorelease(boxed::make(class, contents))
 }
 

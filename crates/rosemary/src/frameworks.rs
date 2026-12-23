@@ -492,6 +492,23 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "GameKit",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(gamekit::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
         leaf: "WebKit",
         version: 'A',
         umbrellas: &[],
@@ -1226,7 +1243,8 @@ pub fn deny_host_frameworks(provider: &mut NativeDylibProvider) {
         return;
     }
     for prefix in [
-        "_CF", "_NS", "_kCF", "_kNS", "_SC", "_kSC", "_CN", "_kCN", "_GC", "_kGC", "_Web",
+        "_CF", "_NS", "_kCF", "_kNS", "_SC", "_kSC", "_CN", "_kCN", "_GC", "_kGC", "_GK", "_kGK",
+        "_Web",
     ] {
         provider.deny_prefix(prefix);
     }

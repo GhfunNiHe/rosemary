@@ -95,10 +95,13 @@ pub const KEYS: &[(&str, &str)] = &[
     // Every key of a query that is not about the item's identity.
     ("_kSecMatchEmailAddressIfPresent", "m_EmailAddress"),
     ("_kSecMatchIssuers", "m_Issuers"),
+    ("_kSecMatchPolicy", "m_Policy"),
     ("_kSecMatchSearchList", "m_SearchList"),
     ("_kSecMatchSubjectContains", "m_Subject"),
     ("_kSecMatchValidOnDate", "m_ValidOnDate"),
     ("_kSecPrivateKeyAttrs", "private"),
+    ("_kSecUseAuthenticationUI", "u_AuthUI"),
+    ("_kSecUseAuthenticationUISkip", "u_AuthUISkip"),
     ("_kSecUseDataProtectionKeychain", "nleg"),
     ("_kSecValueRef", "v_Ref"),
     // Import and export.
@@ -234,6 +237,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sec_item_query_keys_have_unique_bindings() {
+        for (symbol, expected) in [
+            ("_kSecMatchPolicy", "m_Policy"),
+            ("_kSecUseAuthenticationUI", "u_AuthUI"),
+            ("_kSecUseAuthenticationUISkip", "u_AuthUISkip"),
+        ] {
+            let mut matches = KEYS
+                .iter()
+                .chain(crate::keychain::KEYS)
+                .chain(crate::trust::KEYS)
+                .filter(|(name, _)| *name == symbol);
+            assert_eq!(matches.next(), Some(&(symbol, expected)));
+            assert_eq!(matches.next(), None);
+        }
+    }
+
     /// The two that a caller compares against its own copies have to be what
     /// Apple says, because the comparison is on the text and not on the object.
     #[test]
@@ -285,6 +305,30 @@ mod tests {
                 unsafe { corefoundation::string::as_string(object) }.is_some(),
                 "{name} holds something that is not a string"
             );
+        }
+    }
+
+    /// The three a caller compares against its own copies, read the way a guest
+    /// reads them: the published cell, dereferenced, then the text.
+    #[test]
+    fn sec_item_query_keys_load_as_their_text() {
+        objc::bootstrap();
+        let symbols = crate::data_symbols();
+        for (name, expected) in [
+            ("_kSecMatchPolicy", "m_Policy"),
+            ("_kSecUseAuthenticationUI", "u_AuthUI"),
+            ("_kSecUseAuthenticationUISkip", "u_AuthUISkip"),
+        ] {
+            let (_, address) = symbols
+                .iter()
+                .find(|(declared, _)| declared == name)
+                .unwrap_or_else(|| panic!("{name} is not published"));
+            // SAFETY: a cell this crate published, which holds a pointer.
+            let object = unsafe { *(*address as *const u64) } as corefoundation::base::CFTypeRef;
+            // SAFETY: a string this runtime interned for the constant.
+            let text = unsafe { corefoundation::string::as_string(object) }
+                .unwrap_or_else(|| panic!("{name} is not a string"));
+            assert_eq!(text.utf8(), expected.as_bytes(), "{name}");
         }
     }
 }

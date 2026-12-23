@@ -42,7 +42,7 @@ struct Progress {
     executing: bool,
     finished: bool,
     /// Retained operations that must finish before this one is ready.
-    dependencies: Vec<usize>,
+    dependencies: Vec<Arc<Dependency>>,
     /// Queues holding an operation that depends on this one, told when it
     /// finishes so they look for work again.
     waiters: Vec<Weak<Queue>>,
@@ -53,19 +53,25 @@ struct Progress {
     priority: i64,
 }
 
-// SAFETY: the blocks are heap copies this module owns, and every runtime they
-// reach is shared across threads already.
-unsafe impl Send for Operation {}
-unsafe impl Sync for Operation {}
+// A snapshot must survive concurrent -removeDependency:.
+struct Dependency(usize);
+
+impl Drop for Dependency {
+    fn drop(&mut self) {
+        darwin::call_as_darwin!(objc::arc::release(self.0 as Id));
+    }
+}
+
+/// Dependency snapshots held until the queue lock is dropped: releasing one can
+/// run a guest `-dealloc` that reenters the queue and would deadlock if it did
+/// so while the lock were held.
+type DeferredDrops = Vec<Arc<Dependency>>;
 
 impl Drop for Operation {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         for held in state.blocks.drain(..).chain([state.completion]) {
-            objc::block::release(held as Id);
-        }
-        for dependency in state.dependencies.drain(..) {
-            objc::arc::release(dependency as Id);
+            darwin::call_as_darwin!(objc::block::release(held as Id));
         }
     }
 }
@@ -85,9 +91,9 @@ fn operation_class() -> &'static Class {
 ///
 /// # Safety
 ///
-/// `object` must be null or an object this runtime allocated.
-unsafe fn operation<'a>(object: Id) -> Option<&'a mut Operation> {
-    unsafe { boxed::contents(object, operation_class()) }
+/// `object` must be nil or held alive for the returned borrow.
+unsafe fn operation<'a>(object: Id) -> Option<&'a Operation> {
+    unsafe { boxed::contents_ref(object, operation_class()) }
 }
 
 /// A guest subclass of `NSOperation` reaches its storage through `[super init]`,
@@ -113,7 +119,7 @@ unsafe extern "C" fn run_main(receiver: Id, _sel: Sel) {
     };
     for held in blocks {
         // SAFETY: an execution block is `void (^)(void)`.
-        unsafe { block::call(held as Id) };
+        unsafe { darwin::call_as_darwin!(block::call(held as Id)) };
     }
     if let Some(work) = work {
         work();
@@ -149,14 +155,18 @@ unsafe extern "C" fn start(receiver: Id, _sel: Sel) {
         let mut state = operation.state.lock().unwrap_or_else(|e| e.into_inner());
         state.executing = false;
         state.finished = true;
-        (state.completion, std::mem::take(&mut state.waiters))
+        (
+            objc::block::copy(state.completion as Id),
+            std::mem::take(&mut state.waiters),
+        )
     };
     operation.done.notify_all();
     for queue in waiters.iter().filter_map(Weak::upgrade) {
         look_for_work(&queue);
     }
     // SAFETY: a completion block is `void (^)(void)`.
-    unsafe { block::call(completion as Id) };
+    unsafe { darwin::call_as_darwin!(block::call(completion)) };
+    darwin::call_as_darwin!(objc::block::release(completion));
 }
 
 /// Send a nullary `void` message, so an override is what runs.
@@ -173,7 +183,7 @@ unsafe fn send_void(receiver: Id, name: &str) {
     };
     unsafe {
         let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(method.implementation());
-        f(receiver, sel);
+        darwin::call_as_darwin!(f(receiver, sel));
     }
 }
 
@@ -183,12 +193,12 @@ unsafe extern "C" fn cancel(receiver: Id, _sel: Sel) {
         return;
     };
     operation.cancelled.store(true, Ordering::Release);
-    let queue = operation
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .queue
-        .clone();
+    let (queue, discarded) = {
+        let mut state = operation.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.queue.clone(), state.work.take())
+    };
+    // A suspended queue may never start. Destructors can reenter the queue.
+    drop(discarded);
     if let Some(queue) = queue.as_ref().and_then(Weak::upgrade) {
         look_for_work(&queue);
     }
@@ -233,7 +243,7 @@ unsafe fn has_finished(object: usize) -> bool {
 /// # Safety
 ///
 /// `object` must be null or an object this runtime allocated.
-unsafe fn ready(object: usize) -> bool {
+unsafe fn ready(object: usize, deferred: &mut DeferredDrops) -> bool {
     // SAFETY: the caller's guarantee.
     let Some(operation) = (unsafe { operation(object as Id) }) else {
         return true;
@@ -247,13 +257,19 @@ unsafe fn ready(object: usize) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .dependencies
         .clone();
-    // SAFETY: each is a retained operation.
-    dependencies.iter().all(|d| unsafe { has_finished(*d) })
+    // SAFETY: each is a retained operation. The snapshot is parked in `deferred`
+    // so its release happens after the caller drops the queue lock.
+    let finished = dependencies.iter().all(|d| unsafe { has_finished(d.0) });
+    deferred.extend(dependencies);
+    finished
 }
 
 unsafe extern "C" fn is_ready(receiver: Id, _sel: Sel) -> u8 {
     // SAFETY: a live object.
-    unsafe { ready(receiver as usize) as u8 }
+    let mut deferred = DeferredDrops::new();
+    let is_ready_now = unsafe { ready(receiver as usize, &mut deferred) };
+    drop(deferred);
+    is_ready_now as u8
 }
 
 unsafe extern "C" fn add_dependency(receiver: Id, _sel: Sel, dependency: Id) {
@@ -265,10 +281,14 @@ unsafe extern "C" fn add_dependency(receiver: Id, _sel: Sel, dependency: Id) {
         return;
     }
     let mut state = operation.state.lock().unwrap_or_else(|e| e.into_inner());
-    if !state.dependencies.contains(&(dependency as usize)) {
+    if !state
+        .dependencies
+        .iter()
+        .any(|d| d.0 == dependency as usize)
+    {
         state
             .dependencies
-            .push(objc::arc::retain(dependency) as usize);
+            .push(Arc::new(Dependency(objc::arc::retain(dependency) as usize)));
     }
 }
 
@@ -282,13 +302,13 @@ unsafe extern "C" fn remove_dependency(receiver: Id, _sel: Sel, dependency: Id) 
         let at = state
             .dependencies
             .iter()
-            .position(|d| *d == dependency as usize);
+            .position(|d| d.0 == dependency as usize);
         at.map(|at| (state.dependencies.remove(at), state.queue.clone()))
     };
     let Some((removed, queue)) = removed else {
         return;
     };
-    objc::arc::release(removed as Id);
+    drop(removed);
     if let Some(queue) = queue.as_ref().and_then(Weak::upgrade) {
         look_for_work(&queue);
     }
@@ -296,12 +316,16 @@ unsafe extern "C" fn remove_dependency(receiver: Id, _sel: Sel, dependency: Id) 
 
 unsafe extern "C" fn dependencies(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a live object.
-    let held: Vec<corefoundation::base::CFTypeRef> = unsafe { operation(receiver) }
+    let snapshot = unsafe { operation(receiver) }
         .map(|o| {
-            let state = o.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.dependencies.iter().map(|d| *d as _).collect()
+            o.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dependencies
+                .clone()
         })
         .unwrap_or_default();
+    let held: Vec<corefoundation::base::CFTypeRef> = snapshot.iter().map(|d| d.0 as _).collect();
     let array = corefoundation::collections::new_array(
         &held,
         corefoundation::callbacks::Policy::from_type_callbacks(),
@@ -352,9 +376,12 @@ unsafe extern "C" fn set_completion_block(receiver: Id, _sel: Sel, completion: I
     let Some(operation) = (unsafe { operation(receiver) }) else {
         return;
     };
-    let copied = objc::block::copy(completion) as usize;
-    let mut state = operation.state.lock().unwrap_or_else(|e| e.into_inner());
-    objc::block::release(std::mem::replace(&mut state.completion, copied) as Id);
+    let copied = darwin::call_as_darwin!(objc::block::copy(completion)) as usize;
+    let old = {
+        let mut state = operation.state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut state.completion, copied)
+    };
+    darwin::call_as_darwin!(objc::block::release(old as Id));
 }
 
 unsafe extern "C" fn completion_block(receiver: Id, _sel: Sel) -> Id {
@@ -362,11 +389,11 @@ unsafe extern "C" fn completion_block(receiver: Id, _sel: Sel) -> Id {
     let Some(operation) = (unsafe { operation(receiver) }) else {
         return std::ptr::null_mut();
     };
-    operation
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .completion as Id
+    let copied = {
+        let state = operation.state.lock().unwrap_or_else(|e| e.into_inner());
+        objc::block::copy(state.completion as Id)
+    };
+    objc::arc::autorelease(copied)
 }
 
 /// Add a `void (^)(void)` to what an operation will run, copied to the heap.
@@ -460,6 +487,10 @@ struct Pending {
     /// Set when the queue object is deallocated, so a worker waiting for work
     /// that can no longer come exits instead.
     shutdown: bool,
+    /// Bumped under this lock whenever queue state or a queued operation's
+    /// readiness changes. A worker that releases `pending` to drop dependency
+    /// snapshots compares it before waiting, so no wakeup can be lost.
+    generation: u64,
     name: String,
 }
 
@@ -474,12 +505,17 @@ impl Pending {
 
     /// The next operation to run, if the queue is allowed to start one: the
     /// highest-priority ready one, the earliest added among equals.
-    fn next(&mut self) -> Option<usize> {
+    ///
+    /// Dependency snapshots it clones go to `deferred`; the caller must drop
+    /// them only after releasing `pending`, since their release can run guest
+    /// `-dealloc` that reenters this queue.
+    fn next(&mut self, deferred: &mut DeferredDrops) -> Option<usize> {
         if self.suspended || self.running >= self.width() {
             return None;
         }
         let at = self
-            .ready()
+            .ready(deferred)
+            .into_iter()
             .max_by_key(|&(at, operation)| {
                 // SAFETY: a retained operation.
                 (
@@ -493,14 +529,22 @@ impl Pending {
         Some(operation)
     }
 
+    /// Whether any queued operation is ready, collecting dependency snapshots
+    /// into `deferred` as [`next`](Self::next) does.
+    fn any_ready(&self, deferred: &mut DeferredDrops) -> bool {
+        !self.ready(deferred).is_empty()
+    }
+
     /// The queued operations that are ready, with where each is.
-    fn ready(&self) -> impl Iterator<Item = (usize, usize)> {
-        self.operations
-            .iter()
-            .copied()
-            .enumerate()
+    fn ready(&self, deferred: &mut DeferredDrops) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (at, &operation) in self.operations.iter().enumerate() {
             // SAFETY: each is a retained operation.
-            .filter(|&(_, operation)| unsafe { ready(operation) })
+            if unsafe { ready(operation, deferred) } {
+                out.push((at, operation));
+            }
+        }
+        out
     }
 }
 
@@ -521,11 +565,11 @@ struct Handle(Arc<Queue>);
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.0
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .shutdown = true;
+        {
+            let mut pending = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.shutdown = true;
+            pending.generation = pending.generation.wrapping_add(1);
+        }
         self.0.work.notify_all();
     }
 }
@@ -544,7 +588,8 @@ fn queue_class() -> &'static Class {
 ///
 /// `object` must be null or an object this runtime allocated.
 unsafe fn queue(object: Id) -> Option<Arc<Queue>> {
-    unsafe { boxed::contents::<Handle>(object, queue_class()) }.map(|handle| Arc::clone(&handle.0))
+    unsafe { boxed::contents_ref::<Handle>(object, queue_class()) }
+        .map(|handle| Arc::clone(&handle.0))
 }
 
 fn new_queue(main: bool) -> Arc<Queue> {
@@ -567,18 +612,19 @@ fn run_one(state: &Arc<Queue>, operation: usize) {
     let previous = CURRENT.with(|c| c.replace(object));
     // Apple gives an operation an autorelease pool of its own, and a `-main`
     // written for one autoreleases into it.
-    let pool = objc::arc::pool_push();
-    // SAFETY: a retained operation; `-start` is `void (id, SEL)`.
-    unsafe { send_void(operation as Id, "start") };
-    objc::arc::pool_pop(pool);
-    objc::arc::release(operation as Id);
-    CURRENT.with(|c| c.set(previous));
-    // The reference `enqueue` took: a queue must outlive the operations it was
-    // given, and nothing else here holds the object.
-    objc::arc::release(object as Id);
+    darwin::call_as_darwin!({
+        let pool = objc::arc::pool_push();
+        // SAFETY: a retained operation; `-start` is `void (id, SEL)`.
+        unsafe { send_void(operation as Id, "start") };
+        objc::arc::release(operation as Id);
+        CURRENT.with(|c| c.set(previous));
+        objc::arc::release(object as Id);
+        objc::arc::pool_pop(pool);
+    });
 
     let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.running -= 1;
+    pending.generation = pending.generation.wrapping_add(1);
     drop(pending);
     state.idle.notify_all();
     state.work.notify_one();
@@ -592,24 +638,39 @@ unsafe extern "C" fn drain_main(info: *mut std::ffi::c_void) {
     // SAFETY: the `info` a main queue's source was made with is its own
     // `Arc<Queue>`, leaked for the life of the process.
     let state = unsafe { &*(info as *const Arc<Queue>) };
+    let mut deferred = DeferredDrops::new();
     let ready: Vec<usize> = {
         let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
-        std::iter::from_fn(|| pending.next()).collect()
+        std::iter::from_fn(|| pending.next(&mut deferred)).collect()
     };
+    // Dependency releases can run guest -dealloc, so they are dropped only now.
+    drop(deferred);
     for operation in ready {
         run_one(state, operation);
     }
     // Anything left over - the queue is at its width, or an operation added
     // one - is for the next turn, which has to be asked for.
     // One waiting on a dependency is not: the dependency's finishing asks.
-    let pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.ready().next().is_some() {
+    let mut deferred = DeferredDrops::new();
+    let has_ready = {
+        let pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.any_ready(&mut deferred)
+    };
+    drop(deferred);
+    if has_ready {
         signal_main(state);
     }
 }
 
 /// Have `state` start whatever it now can.
 fn look_for_work(state: &Arc<Queue>) {
+    // Readiness may depend on another operation's state, so the queue's own
+    // state can be unchanged; the bump is what tells a worker that briefly
+    // released `pending` to re-check instead of waiting.
+    {
+        let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.generation = pending.generation.wrapping_add(1);
+    }
     match state.main {
         true => signal_main(state),
         false => {
@@ -632,34 +693,81 @@ fn start_worker(state: &Arc<Queue>) {
     {
         let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.workers >= pending.width() {
+            pending.generation = pending.generation.wrapping_add(1);
             state.work.notify_one();
             return;
         }
         pending.workers += 1;
     }
-    let state = Arc::clone(state);
-    std::thread::spawn(move || {
-        // A worker runs guest operations, which read `errno`, thread-locals and
-        // their allocator's thread identity off the thread pointer - and a new
-        // thread's is its parent's until it enters. The dispatch pool does the same.
-        let _darwin = darwin::tls::DarwinThread::enter();
-        loop {
-            let operation = {
+    let worker = Arc::clone(state);
+    let spawned = std::thread::Builder::new()
+        .name("NSOperationQueue".into())
+        .spawn(move || {
+            let state = worker;
+            // A worker runs guest operations, which read `errno`, thread-locals and
+            // their allocator's thread identity off the thread pointer - and a new
+            // thread's is its parent's until it enters. The dispatch pool does the same.
+            let _darwin = darwin::tls::DarwinThread::enter();
+            loop {
+                let mut deferred = DeferredDrops::new();
                 let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if let Some(operation) = pending.next() {
-                        break operation;
+                let operation = loop {
+                    let epoch = pending.generation;
+                    if let Some(operation) = pending.next(&mut deferred) {
+                        break Some(operation);
                     }
                     if pending.shutdown {
                         pending.workers -= 1;
-                        return;
+                        break None;
+                    }
+                    if !deferred.is_empty() {
+                        // Never wait holding dependency snapshots: a dependency
+                        // removed from a still-unready operation would stay
+                        // pinned until the next unrelated wakeup. Their release
+                        // can reenter this queue, so it runs outside the lock.
+                        drop(pending);
+                        drop(deferred);
+                        deferred = DeferredDrops::new();
+                        pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        // Something changed readiness while the lock was
+                        // released; a wait now would miss that wakeup.
+                        if pending.generation != epoch || pending.shutdown {
+                            continue;
+                        }
                     }
                     pending = state.work.wait(pending).unwrap_or_else(|e| e.into_inner());
-                }
+                };
+                drop(pending);
+                // Dependency releases run guest -dealloc; drop them outside the lock.
+                drop(deferred);
+                let Some(operation) = operation else {
+                    return;
+                };
+                run_one(&state, operation);
+            }
+        });
+    if spawned.is_err() {
+        let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.workers -= 1;
+        pending.generation = pending.generation.wrapping_add(1);
+        state.work.notify_one();
+        // With no worker, service ready work here rather than strand its owners.
+        loop {
+            if pending.workers != 0 {
+                break;
+            }
+            let mut deferred = DeferredDrops::new();
+            let operation = pending.next(&mut deferred);
+            drop(pending);
+            // Dependency releases run guest -dealloc; drop them outside the lock.
+            drop(deferred);
+            let Some(operation) = operation else {
+                break;
             };
-            run_one(&state, operation);
+            run_one(state, operation);
+            pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
         }
-    });
+    }
 }
 
 /// Queue an operation, retained until it has run.
@@ -681,7 +789,7 @@ fn enqueue(receiver: Id, operation: Id) {
         };
         for dependency in dependencies {
             // SAFETY: a retained operation.
-            let Some(dependency) = (unsafe { self::operation(dependency as Id) }) else {
+            let Some(dependency) = (unsafe { self::operation(dependency.0 as Id) }) else {
                 continue;
             };
             let mut theirs = dependency.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -695,6 +803,7 @@ fn enqueue(receiver: Id, operation: Id) {
         pending
             .operations
             .push_back(objc::arc::retain(operation) as usize);
+        pending.generation = pending.generation.wrapping_add(1);
     }
     match state.main {
         true => signal_main(&state),
@@ -751,13 +860,16 @@ unsafe extern "C" fn operations(receiver: Id, _sel: Sel) -> Id {
         .unwrap_or_else(|e| e.into_inner())
         .operations
         .iter()
-        .map(|o| *o as corefoundation::base::CFTypeRef)
+        .map(|o| objc::arc::retain(*o as Id) as corefoundation::base::CFTypeRef)
         .collect();
     let array = corefoundation::collections::new_array(
         &queued,
         corefoundation::callbacks::Policy::from_type_callbacks(),
         false,
     );
+    for operation in queued {
+        darwin::call_as_darwin!(objc::arc::release(operation as Id));
+    }
     // SAFETY: a fresh object.
     unsafe { corefoundation::api::CFAutorelease(array) as Id }
 }
@@ -773,11 +885,12 @@ unsafe extern "C" fn cancel_all_operations(receiver: Id, _sel: Sel) {
         .unwrap_or_else(|e| e.into_inner())
         .operations
         .iter()
-        .copied()
+        .map(|&op| objc::arc::retain(op as Id) as usize)
         .collect();
     for operation in queued {
-        // SAFETY: a retained operation; `-cancel` is `void (id, SEL)`.
+        // Workers may finish between unlocking the queue and sending -cancel.
         unsafe { send_void(operation as Id, "cancel") };
+        darwin::call_as_darwin!(objc::arc::release(operation as Id));
     }
 }
 
@@ -826,7 +939,11 @@ unsafe extern "C" fn set_max_concurrent(receiver: Id, _sel: Sel, max: i64) {
     let Some(state) = (unsafe { queue(receiver) }) else {
         return;
     };
-    state.pending.lock().unwrap_or_else(|e| e.into_inner()).max = max;
+    {
+        let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.max = max;
+        pending.generation = pending.generation.wrapping_add(1);
+    }
     if !state.main {
         start_worker(&state);
     }
@@ -850,11 +967,11 @@ unsafe extern "C" fn set_suspended(receiver: Id, _sel: Sel, suspended: u8) {
     let Some(state) = (unsafe { queue(receiver) }) else {
         return;
     };
-    state
-        .pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .suspended = suspended != 0;
+    {
+        let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.suspended = suspended != 0;
+        pending.generation = pending.generation.wrapping_add(1);
+    }
     if suspended != 0 {
         return;
     }
@@ -910,7 +1027,7 @@ unsafe extern "C" fn main_queue(_class: Id, _sel: Sel) -> Id {
         // is never released, and a source outliving the state it points at
         // would be a callback into freed memory on the run loop's next turn.
         let info = Box::into_raw(Box::new(Arc::clone(&state)));
-        let source = corefoundation::runloop::new_source(Some(drain_main), info as usize);
+        let source = corefoundation::runloop::new_private_source(Some(drain_main), info as usize);
         corefoundation::runloop::main().add_source(&source, corefoundation::runloop::DEFAULT_MODE);
         state.source.set(source).ok();
         object as usize
@@ -1209,6 +1326,168 @@ mod tests {
         }
         assert!(until(&SEEN, 1), "the operation never ran");
         assert_eq!(SEEN.load(Ordering::SeqCst), queue as usize);
+        objc::arc::release(queue);
+    }
+
+    static REENTRANT_QUEUE: AtomicUsize = AtomicUsize::new(0);
+    static REENTRANT_DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A dependency `-dealloc` that reenters the queue by asking for its count.
+    unsafe extern "C" fn reentrant_dealloc(receiver: Id, sel: Sel) {
+        let queue = REENTRANT_QUEUE.load(Ordering::SeqCst) as Id;
+        if !queue.is_null() {
+            // Reenter the queue: -operationCount locks `pending`, which must not
+            // be held here.
+            unsafe { operation_count(queue, objc::sel::get("operationCount")) };
+        }
+        REENTRANT_DEALLOCS.fetch_add(1, Ordering::SeqCst);
+        // Run the real NSOperation -dealloc so the payload is freed.
+        let base = operation_class();
+        let imp = base
+            .method(objc::sel::get("dealloc"))
+            .expect("NSOperation -dealloc")
+            .implementation();
+        let f: unsafe extern "C" fn(Id, Sel) = unsafe { std::mem::transmute(imp) };
+        unsafe { f(receiver, sel) };
+    }
+
+    /// The queue lock must be released before a dependency snapshot drops, or a
+    /// guest `-dealloc` that reenters the queue (here -operationCount) would
+    /// deadlock on `pending`.
+    #[test]
+    fn a_dependency_dealloc_reentering_the_queue_does_not_deadlock() {
+        crate::bootstrap();
+        let q = new_object(c"NSOperationQueue");
+        REENTRANT_QUEUE.store(q as usize, Ordering::SeqCst);
+        REENTRANT_DEALLOCS.store(0, Ordering::SeqCst);
+
+        let base = operation_class();
+        let subclass = corefoundation::base::register(
+            c"RosemaryReentrantDependency",
+            Some(base),
+            base.instance_size(),
+            false,
+        );
+        subclass.replace_method(
+            objc::sel::get("dealloc"),
+            reentrant_dealloc as *const std::ffi::c_void,
+            c"v16@0:8",
+        );
+
+        // The dependency, and an operation that depends on it.
+        let dep = crate::boxed::make(subclass, Operation::default());
+        let dependent = crate::boxed::make(operation_class(), Operation::default());
+        // SAFETY: live operations.
+        unsafe {
+            add_dependency(dependent, objc::sel::get("addDependency:"), dep);
+        }
+        // Only the dependency's retain keeps `dep` alive from here.
+        objc::arc::release(dep);
+
+        let state = unsafe { queue(q) }.expect("a queue");
+        let mut deferred = DeferredDrops::new();
+        {
+            let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending
+                .operations
+                .push_back(objc::arc::retain(dependent) as usize);
+            // next() clones the dependency snapshot into `deferred`.
+            let _ = pending.next(&mut deferred);
+            // Simulate a concurrent -removeDependency: drop the operation's own
+            // Arc while the queue lock is held. The snapshot in `deferred` is now
+            // the only owner, so its release must wait until the lock is dropped.
+            let dependent_op = unsafe { operation(dependent) }.expect("an operation");
+            dependent_op
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dependencies
+                .remove(0);
+        }
+        // Releasing the dependency here reenters -operationCount; it would
+        // deadlock if the queue lock were still held.
+        drop(deferred);
+        assert_eq!(
+            REENTRANT_DEALLOCS.load(Ordering::SeqCst),
+            1,
+            "the dependency's -dealloc did not run"
+        );
+
+        objc::arc::release(dependent);
+        objc::arc::release(q);
+    }
+
+    static PROMPT_DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn prompt_dealloc(receiver: Id, sel: Sel) {
+        PROMPT_DEALLOCS.fetch_add(1, Ordering::SeqCst);
+        // Run the real NSOperation -dealloc so the payload is freed.
+        let base = operation_class();
+        let imp = base
+            .method(objc::sel::get("dealloc"))
+            .expect("NSOperation -dealloc")
+            .implementation();
+        let f: unsafe extern "C" fn(Id, Sel) = unsafe { std::mem::transmute(imp) };
+        unsafe { f(receiver, sel) };
+    }
+
+    /// Removing one dependency of a queued operation whose other dependency is
+    /// still unfinished frees it: a worker waiting for that other dependency
+    /// must not keep the removed one's snapshot pinned.
+    #[test]
+    fn a_removed_dependency_is_freed_while_another_dependency_is_unfinished() {
+        crate::bootstrap();
+        let queue = new_object(c"NSOperationQueue");
+        PROMPT_DEALLOCS.store(0, Ordering::SeqCst);
+
+        let base = operation_class();
+        let subclass = corefoundation::base::register(
+            c"RosemaryPromptlyFreedDependency",
+            Some(base),
+            base.instance_size(),
+            false,
+        );
+        subclass.replace_method(
+            objc::sel::get("dealloc"),
+            prompt_dealloc as *const std::ffi::c_void,
+            c"v16@0:8",
+        );
+
+        let removed = crate::boxed::make(subclass, Operation::default());
+        // Never started, so never finished: it keeps the operation unready for
+        // as long as the test runs.
+        let unfinished = crate::boxed::make(operation_class(), Operation::default());
+        let dependent = crate::boxed::make(operation_class(), Operation::default());
+        // SAFETY: live operations.
+        unsafe {
+            add_dependency(dependent, objc::sel::get("addDependency:"), removed);
+            add_dependency(dependent, objc::sel::get("addDependency:"), unfinished);
+            add_operation(queue, objc::sel::get("addOperation:"), dependent);
+        }
+        // From here only the dependency retains `removed`.
+        objc::arc::release(removed);
+        // Let the worker scan the operation, snapshot its dependencies, and
+        // settle into waiting for the unfinished one.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // SAFETY: live operations.
+        unsafe {
+            remove_dependency(dependent, objc::sel::get("removeDependency:"), removed);
+        }
+        let mut freed = false;
+        for _ in 0..100 {
+            if PROMPT_DEALLOCS.load(Ordering::SeqCst) == 1 {
+                freed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            freed,
+            "the removed dependency stayed pinned by the waiting worker"
+        );
+
+        objc::arc::release(dependent);
+        objc::arc::release(unfinished);
         objc::arc::release(queue);
     }
 }
