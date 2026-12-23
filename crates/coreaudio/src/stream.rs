@@ -117,37 +117,33 @@ pub fn sdl_spec(format: &Format) -> Option<sdl3::AudioSpec> {
     })
 }
 
-/// Open the device for `unit`, paused.
+/// Open a paused playback device.
 ///
 /// `handle` is the unit's own, and is what SDL hands back to the callback - so
 /// one callback serves every unit and none of them has to outlive the table.
-pub fn open(unit: &mut Unit, spec: sdl3::AudioSpec, handle: *mut c_void) -> bool {
+/// The callback lock is not held across SDL's open.
+pub fn open(spec: sdl3::AudioSpec, handle: *mut c_void) -> Option<sdl3::AudioStream> {
     // SAFETY: `crate::render::feed` has the callback's prototype, and `handle`
     // is a key into a table that outlives the process rather than a borrow.
-    let stream = unsafe { sdl3::audio::open_playback(spec, Some(crate::render::feed), handle) };
-    match stream {
-        Some(stream) => {
-            unit.stream = stream;
-            true
-        }
-        None => false,
-    }
+    unsafe { sdl3::audio::open_playback(spec, Some(crate::render::feed), handle) }
 }
 
-/// Close a unit's device, if it has one.
-///
+/// Take a unit's playback stream out, stopping it, so it can be destroyed with
+/// the callback lock released.
+pub fn close(unit: &mut Unit) -> sdl3::AudioStream {
+    unit.running = false;
+    std::mem::replace(&mut unit.stream, std::ptr::null_mut())
+}
+
 /// # Safety
 ///
-/// No other thread may be inside this unit's stream. SDL's own destroy waits for
-/// its callback, which is the only other caller.
-pub unsafe fn close(unit: &mut Unit) {
-    if unit.stream.is_null() {
-        return;
+/// `stream` came from `open` and no other thread may be inside it. SDL's
+/// destroy waits for its callback, which is the only other caller.
+pub unsafe fn destroy(stream: sdl3::AudioStream) {
+    if !stream.is_null() {
+        // SAFETY: the caller's obligation.
+        unsafe { sdl3::audio::destroy(stream) };
     }
-    // SAFETY: the caller's obligation; the handle came from `open`.
-    unsafe { sdl3::audio::destroy(unit.stream) };
-    unit.stream = std::ptr::null_mut();
-    unit.running = false;
 }
 
 #[cfg(test)]

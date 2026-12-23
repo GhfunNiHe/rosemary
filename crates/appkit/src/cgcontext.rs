@@ -10,6 +10,7 @@ use foundation::geometry::{NSPoint, NSRect, NSSize};
 use tiny_skia as sk;
 
 use crate::cgpath::Elements;
+use crate::graphics::PaintSpace;
 use crate::quartz::{self, BitmapContext, Ink, Retained, State, context_of, state_of};
 
 #[repr(C)]
@@ -474,8 +475,12 @@ fn color_ink(color: CFTypeRef) -> Option<Ink> {
     if color.pattern.is_null() {
         return Some(Ink::Color(color.components));
     }
-    // SAFETY: the pattern the colour holds a reference to.
-    unsafe { pattern_ink(color.pattern, color.components.as_ptr()) }
+    // SAFETY: the pattern the colour holds a reference to; its colour is the
+    // already-resolved RGBA the colour stored.
+    Some(Ink::Pattern(
+        Retained::new(color.pattern)?,
+        color.components,
+    ))
 }
 
 pub unsafe extern "C" fn CGContextSetFillColorWithColor(context: CFTypeRef, color: CFTypeRef) {
@@ -491,16 +496,16 @@ pub unsafe extern "C" fn CGContextSetStrokeColorWithColor(context: CFTypeRef, co
 }
 
 pub unsafe extern "C" fn CGContextSetFillColorSpace(context: CFTypeRef, space: CFTypeRef) {
-    if let Some(state) = gstate(context) {
-        state.fill_components = crate::graphics::space_components(space).unwrap_or(3);
+    if let (Some(state), Some(space)) = (gstate(context), PaintSpace::from_space(space)) {
+        state.fill_space = space;
         // A new space resets the colour to its initial one, opaque black.
         state.fill = Ink::Color([0.0, 0.0, 0.0, 1.0]);
     }
 }
 
 pub unsafe extern "C" fn CGContextSetStrokeColorSpace(context: CFTypeRef, space: CFTypeRef) {
-    if let Some(state) = gstate(context) {
-        state.stroke_components = crate::graphics::space_components(space).unwrap_or(3);
+    if let (Some(state), Some(space)) = (gstate(context), PaintSpace::from_space(space)) {
+        state.stroke_space = space;
         state.stroke = Ink::Color([0.0, 0.0, 0.0, 1.0]);
     }
 }
@@ -524,8 +529,8 @@ unsafe fn rgba_from(components: *const f64, space_components: usize) -> Option<[
 
 pub unsafe extern "C" fn CGContextSetFillColor(context: CFTypeRef, components: *const f64) {
     if let Some(state) = gstate(context)
-        && state.fill_components != 0
-        && let Some(rgba) = unsafe { rgba_from(components, state.fill_components) }
+        && let PaintSpace::Color(count) = state.fill_space
+        && let Some(rgba) = unsafe { rgba_from(components, count) }
     {
         state.fill = Ink::Color(rgba);
     }
@@ -533,25 +538,68 @@ pub unsafe extern "C" fn CGContextSetFillColor(context: CFTypeRef, components: *
 
 pub unsafe extern "C" fn CGContextSetStrokeColor(context: CFTypeRef, components: *const f64) {
     if let Some(state) = gstate(context)
-        && state.stroke_components != 0
-        && let Some(rgba) = unsafe { rgba_from(components, state.stroke_components) }
+        && let PaintSpace::Color(count) = state.stroke_space
+        && let Some(rgba) = unsafe { rgba_from(components, count) }
     {
         state.stroke = Ink::Color(rgba);
     }
 }
 
-/// The ink for a pattern set with `components`: for an uncoloured pattern
-/// its colour, read as RGB and alpha because every base space here is RGB.
+/// The paint colour a pattern's `components` array holds: `base` colour
+/// components followed by an alpha, or a lone alpha for a coloured pattern
+/// (`base` 0). `None` when there is no array or `base` is a width this cannot
+/// describe.
 ///
 /// # Safety
 ///
-/// `components` is null or holds four values.
-unsafe fn pattern_ink(pattern: CFTypeRef, components: *const f64) -> Option<Ink> {
+/// `components` holds `base + 1` values, or is null.
+unsafe fn pattern_color(components: *const f64, base: usize) -> Option<[f64; 4]> {
+    if components.is_null() {
+        return None;
+    }
+    Some(match base {
+        // A coloured pattern carries only its alpha; its colours come from the
+        // cell callback.
+        0 => [0.0, 0.0, 0.0, unsafe { *components }],
+        // Gray base: one gray and an alpha.
+        1 => {
+            // SAFETY: the caller's obligation.
+            let c = unsafe { std::slice::from_raw_parts(components, 2) };
+            [c[0], c[0], c[0], c[1]]
+        }
+        // RGB base: red, green, blue and an alpha.
+        3 => {
+            // SAFETY: the caller's obligation.
+            let c = unsafe { std::slice::from_raw_parts(components, 4) };
+            [c[0], c[1], c[2], c[3]]
+        }
+        _ => return None,
+    })
+}
+
+/// The ink for a pattern set with `components`: an uncoloured pattern's paint
+/// colour in the context's base space, or just its alpha for a coloured one.
+///
+/// # Safety
+///
+/// `components` holds `base + 1` values or is null, where `base` is the
+/// context's fill or stroke colour-space component count.
+unsafe fn pattern_ink(
+    pattern: CFTypeRef,
+    components: *const f64,
+    space: PaintSpace,
+) -> Option<Ink> {
+    let colored = crate::cgpaint::pattern_is_colored(pattern)?;
+    let base = match (colored, space) {
+        (true, PaintSpace::Pattern(0) | PaintSpace::Color(_)) => 0,
+        (false, PaintSpace::Pattern(n) | PaintSpace::Color(n)) if n != 0 => n,
+        _ => return None,
+    };
     let pattern = Retained::new(pattern)?;
     let color = match components.is_null() {
         true => [0.0, 0.0, 0.0, 1.0],
         // SAFETY: the caller's obligation.
-        false => unsafe { rgba_from(components, 3) }.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+        false => unsafe { pattern_color(components, base)? },
     };
     Some(Ink::Pattern(pattern, color))
 }
@@ -562,7 +610,7 @@ pub unsafe extern "C" fn CGContextSetFillPattern(
     components: *const f64,
 ) {
     if let Some(state) = gstate(context)
-        && let Some(ink) = unsafe { pattern_ink(pattern, components) }
+        && let Some(ink) = unsafe { pattern_ink(pattern, components, state.fill_space) }
     {
         state.fill = ink;
     }
@@ -574,7 +622,7 @@ pub unsafe extern "C" fn CGContextSetStrokePattern(
     components: *const f64,
 ) {
     if let Some(state) = gstate(context)
-        && let Some(ink) = unsafe { pattern_ink(pattern, components) }
+        && let Some(ink) = unsafe { pattern_ink(pattern, components, state.stroke_space) }
     {
         state.stroke = ink;
     }
@@ -1528,13 +1576,41 @@ pub unsafe extern "C" fn CGColorCreateWithPattern(
     if pattern.is_null() {
         return std::ptr::null();
     }
-    let count = crate::graphics::space_components(space).unwrap_or(3).max(1);
-    // SAFETY: the space's components and an alpha, as `CGColorCreate` reads
-    // them.
-    let Some(rgba) = (unsafe { rgba_from(components, count) }) else {
-        return std::ptr::null();
-    };
-    new_color_with(rgba, pattern)
+    match crate::graphics::pattern_base(space) {
+        // A pattern space: `base` colour components and an alpha, or a lone
+        // alpha for a coloured pattern (base 0).
+        Some(base) => {
+            // A coloured pattern with no array still paints at an opaque alpha;
+            // an uncoloured one cannot be drawn without its colour.
+            let color = if components.is_null() {
+                if base == 0 {
+                    [0.0, 0.0, 0.0, 1.0]
+                } else {
+                    return std::ptr::null();
+                }
+            } else {
+                // SAFETY: the caller supplies `base` components and an alpha.
+                match unsafe { pattern_color(components, base) } {
+                    Some(color) => color,
+                    None => return std::ptr::null(),
+                }
+            };
+            new_color_with(color, pattern)
+        }
+        // Not a pattern space: read it as an ordinary space's colour and an
+        // alpha. A space this runtime cannot describe is refused rather than
+        // assumed RGB.
+        None => {
+            let Some(count) = crate::graphics::space_components(space) else {
+                return std::ptr::null();
+            };
+            // SAFETY: the space's components and an alpha.
+            match unsafe { pattern_color(components, count) } {
+                Some(color) => new_color_with(color, pattern),
+                None => std::ptr::null(),
+            }
+        }
+    }
 }
 
 /// `CGPatternRef CGColorGetPattern(CGColorRef)`: the pattern a colour paints
@@ -1801,6 +1877,144 @@ mod tests {
     }
 
     #[test]
+    fn color_with_pattern_reads_the_components_its_space_declares() {
+        crate::bootstrap();
+        // SAFETY: a zeroed callbacks struct (all `None`) is valid; every object
+        // is released before the test returns.
+        unsafe {
+            let callbacks: crate::cgpaint::PatternCallbacks = std::mem::zeroed();
+            let pattern = crate::cgpaint::CGPatternCreate(
+                std::ptr::null_mut(),
+                rect(0.0, 0.0, 1.0, 1.0),
+                IDENTITY,
+                1.0,
+                1.0,
+                0,
+                true,
+                &callbacks,
+            );
+            assert!(!pattern.is_null());
+
+            // A coloured pattern reads only a lone alpha; a null array still
+            // makes a valid colour at an opaque alpha.
+            let colored_space = crate::graphics::CGColorSpaceCreatePattern(std::ptr::null());
+            let colored_null = CGColorCreateWithPattern(colored_space, pattern, std::ptr::null());
+            assert!(!colored_null.is_null());
+            assert_eq!(
+                (*(colored_null as *const Color)).components,
+                [0.0, 0.0, 0.0, 1.0]
+            );
+            let colored_alpha = [0.25f64];
+            let colored = CGColorCreateWithPattern(colored_space, pattern, colored_alpha.as_ptr());
+            assert!(!colored.is_null());
+            assert_eq!(
+                (*(colored as *const Color)).components,
+                [0.0, 0.0, 0.0, 0.25]
+            );
+
+            // A gray base reads one gray and an alpha.
+            let gray = crate::graphics::CGColorSpaceCreateDeviceGray();
+            let gray_space = crate::graphics::CGColorSpaceCreatePattern(gray);
+            let gray_components = [0.4f64, 0.5];
+            let gray_color =
+                CGColorCreateWithPattern(gray_space, pattern, gray_components.as_ptr());
+            assert!(!gray_color.is_null());
+            assert_eq!(
+                (*(gray_color as *const Color)).components,
+                [0.4, 0.4, 0.4, 0.5]
+            );
+
+            // An RGB base reads red, green, blue and alpha.
+            let rgb = crate::graphics::CGColorSpaceCreateDeviceRGB();
+            let rgb_space = crate::graphics::CGColorSpaceCreatePattern(rgb);
+            let rgb_components = [0.25f64, 0.5, 0.75, 0.5];
+            let rgb_color = CGColorCreateWithPattern(rgb_space, pattern, rgb_components.as_ptr());
+            assert!(!rgb_color.is_null());
+            assert_eq!(
+                (*(rgb_color as *const Color)).components,
+                [0.25, 0.5, 0.75, 0.5]
+            );
+
+            crate::graphics::CGColorSpaceRelease(colored_space);
+            crate::graphics::CGColorSpaceRelease(gray);
+            crate::graphics::CGColorSpaceRelease(gray_space);
+            crate::graphics::CGColorSpaceRelease(rgb);
+            crate::graphics::CGColorSpaceRelease(rgb_space);
+            CGColorRelease(colored_null);
+            CGColorRelease(colored);
+            CGColorRelease(gray_color);
+            CGColorRelease(rgb_color);
+            crate::cgpaint::CGPatternRelease(pattern);
+        }
+    }
+
+    #[test]
+    fn set_fill_pattern_reads_the_base_colour_and_alpha() {
+        crate::bootstrap();
+        // SAFETY: zeroed callbacks are all `None`; every object is released.
+        unsafe {
+            let callbacks: crate::cgpaint::PatternCallbacks = std::mem::zeroed();
+            let uncolored = crate::cgpaint::CGPatternCreate(
+                std::ptr::null_mut(),
+                rect(0.0, 0.0, 1.0, 1.0),
+                IDENTITY,
+                1.0,
+                1.0,
+                0,
+                false,
+                &callbacks,
+            );
+            let colored = crate::cgpaint::CGPatternCreate(
+                std::ptr::null_mut(),
+                rect(0.0, 0.0, 1.0, 1.0),
+                IDENTITY,
+                1.0,
+                1.0,
+                0,
+                true,
+                &callbacks,
+            );
+            let context =
+                CGBitmapContextCreate(std::ptr::null_mut(), 1, 1, 8, 4, std::ptr::null(), 3);
+            assert!(!context.is_null());
+
+            // Gray base: one gray and an alpha.
+            let gray = crate::graphics::CGColorSpaceCreateDeviceGray();
+            CGContextSetFillColorSpace(context, gray);
+            let gray_components = [0.4f64, 0.5];
+            CGContextSetFillPattern(context, uncolored, gray_components.as_ptr());
+            match &gstate(context).unwrap().fill {
+                Ink::Pattern(_, rgba) => assert_eq!(*rgba, [0.4, 0.4, 0.4, 0.5]),
+                Ink::Color(_) => panic!("fill is not a pattern"),
+            }
+
+            // RGB base: red, green, blue and alpha.
+            let rgb = crate::graphics::CGColorSpaceCreateDeviceRGB();
+            CGContextSetFillColorSpace(context, rgb);
+            let rgb_components = [0.25f64, 0.5, 0.75, 0.5];
+            CGContextSetFillPattern(context, uncolored, rgb_components.as_ptr());
+            match &gstate(context).unwrap().fill {
+                Ink::Pattern(_, rgba) => assert_eq!(*rgba, [0.25, 0.5, 0.75, 0.5]),
+                Ink::Color(_) => panic!("fill is not a pattern"),
+            }
+
+            // A coloured pattern reads only its alpha.
+            let colored_components = [0.25f64];
+            CGContextSetFillPattern(context, colored, colored_components.as_ptr());
+            match &gstate(context).unwrap().fill {
+                Ink::Pattern(_, rgba) => assert_eq!(*rgba, [0.0, 0.0, 0.0, 0.25]),
+                Ink::Color(_) => panic!("fill is not a pattern"),
+            }
+
+            crate::graphics::CGColorSpaceRelease(gray);
+            crate::graphics::CGColorSpaceRelease(rgb);
+            CGContextRelease(context);
+            crate::cgpaint::CGPatternRelease(uncolored);
+            crate::cgpaint::CGPatternRelease(colored);
+        }
+    }
+
+    #[test]
     fn draws_an_image_through_a_vertical_context_flip() {
         crate::bootstrap();
         let image = crate::graphics::image_from_bitmap(crate::raster::Bitmap {
@@ -1903,6 +2117,75 @@ mod tests {
             CGContextRelease(context);
         }
         pixels
+    }
+
+    fn red_tile(colored: bool) -> CFTypeRef {
+        unsafe extern "C" fn draw(_: *mut c_void, context: CFTypeRef) {
+            unsafe {
+                CGContextSetRGBFillColor(context, 1.0, 0.0, 0.0, 1.0);
+                CGContextFillRect(context, rect(0.0, 0.0, 1.0, 1.0));
+            }
+        }
+        unsafe {
+            crate::cgpaint::CGPatternCreate(
+                std::ptr::null_mut(),
+                rect(0.0, 0.0, 1.0, 1.0),
+                IDENTITY,
+                1.0,
+                1.0,
+                0,
+                colored,
+                &crate::cgpaint::PatternCallbacks::drawing(draw),
+            )
+        }
+    }
+
+    #[test]
+    fn stencil_fill_and_stroke_use_their_own_pattern_bases() {
+        use crate::graphics::*;
+        let pixels = pixels_after(|context| unsafe {
+            let stencil = red_tile(false);
+            let gray = CGColorSpaceCreateDeviceGray();
+            let rgb = CGColorSpaceCreateDeviceRGB();
+            let fill = CGColorSpaceCreatePattern(gray);
+            let stroke = CGColorSpaceCreatePattern(rgb);
+            CGContextSetFillColorSpace(context, fill);
+            CGContextSetStrokeColorSpace(context, stroke);
+            for space in [gray, rgb, fill, stroke] {
+                CGColorSpaceRelease(space);
+            }
+            CGContextSetFillPattern(context, stencil, [0.4, 1.0].as_ptr());
+            CGContextSetStrokePattern(context, stencil, [0.0, 1.0, 0.0, 1.0].as_ptr());
+            crate::cgpaint::CGPatternRelease(stencil);
+            CGContextFillRect(context, rect(0.0, 0.0, 1.0, 2.0));
+            CGContextMoveToPoint(context, 1.5, 0.0);
+            CGContextAddLineToPoint(context, 1.5, 2.0);
+            CGContextStrokePath(context);
+        });
+        let gray = [102, 102, 102, 255];
+        let green = [0, 255, 0, 255];
+        assert_eq!(pixels, [gray, green, gray, green]);
+    }
+
+    #[test]
+    fn colored_pattern_composites_with_pattern_and_context_alpha() {
+        let pixels = pixels_after(|context| unsafe {
+            let pattern = red_tile(true);
+            let space = crate::graphics::CGColorSpaceCreatePattern(std::ptr::null());
+            CGContextSetFillColorSpace(context, space);
+            CGContextSetAlpha(context, 0.5);
+            CGContextSetFillPattern(context, pattern, &0.5);
+            CGContextFillRect(context, rect(0.0, 0.0, 1.0, 2.0));
+            CGContextSetFillPattern(context, pattern, &0.0);
+            CGContextFillRect(context, rect(1.0, 0.0, 1.0, 2.0));
+            crate::graphics::CGColorSpaceRelease(space);
+            crate::cgpaint::CGPatternRelease(pattern);
+        });
+        for [left, right] in pixels.as_chunks::<2>().0 {
+            assert!(left[3].abs_diff(64) <= 1);
+            assert_eq!(*left, [left[3], 0, 0, left[3]]);
+            assert_eq!(*right, [0; 4]);
+        }
     }
 
     /// A path filled through the current path, which a fill consumes.

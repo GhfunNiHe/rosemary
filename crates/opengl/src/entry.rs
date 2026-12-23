@@ -18,7 +18,7 @@ fn enable_mipmap_perf_hack() -> bool {
 pub fn address(name: &str) -> Option<u64> {
     let f = match name {
         "glDrawElements" => draw_elements as *const (),
-        "glBindVertexArrayAPPLE" => bind_vertex_array as *const (),
+        "glBindVertexArray" | "glBindVertexArrayAPPLE" => bind_vertex_array as *const (),
         "glGenVertexArrays" | "glGenVertexArraysAPPLE" => gen_vertex_arrays as *const (),
         "glDeleteVertexArrays" | "glDeleteVertexArraysAPPLE" => delete_vertex_arrays as *const (),
         "glFlush" => flush as *const (),
@@ -84,27 +84,75 @@ unsafe extern "C" fn draw_elements(mode: u32, count: i32, kind: u32, indices: *c
     unsafe { draw(mode, count, kind, indices) };
 }
 
-/// The driver's spelling of a vertex array function: Apple's legacy contexts
-/// have the APPLE extension, other drivers the core or ARB functions.
-fn vao_entry(core: &CStr, apple: &CStr) -> Option<*mut c_void> {
+/// The three VAO entry points, all from one driver spelling.
+struct VaoEntries {
+    create: unsafe extern "C" fn(i32, *mut u32),
+    bind: unsafe extern "C" fn(u32),
+    delete: unsafe extern "C" fn(i32, *const u32),
+}
+
+/// The driver's spelling of the VAO group: Apple's legacy contexts have the
+/// APPLE extension, other drivers the core or ARB functions.
+fn vao_names() -> Option<(&'static CStr, &'static CStr, &'static CStr)> {
     let core_supported = sdl3::video::gl_current_version().is_some()
         || sdl3::video::gl_extension_supported(c"GL_ARB_vertex_array_object");
-    let name = if core_supported {
-        core
+    if core_supported {
+        Some((
+            c"glGenVertexArrays",
+            c"glBindVertexArray",
+            c"glDeleteVertexArrays",
+        ))
     } else if sdl3::video::gl_extension_supported(c"GL_APPLE_vertex_array_object") {
-        apple
+        Some((
+            c"glGenVertexArraysAPPLE",
+            c"glBindVertexArrayAPPLE",
+            c"glDeleteVertexArraysAPPLE",
+        ))
     } else {
-        return None;
-    };
-    sdl3::video::gl_proc_address(name)
+        None
+    }
+}
+
+/// All three or none: mixing a driver's `glBindVertexArray` with the software
+/// `glGenVertexArrays` would bind names the driver never allocated.
+unsafe fn vao_entries() -> Option<VaoEntries> {
+    let (create, bind, delete) = vao_names()?;
+    // SAFETY: SDL returns the named GL functions with their GL prototypes.
+    unsafe {
+        resolve_vao(
+            sdl3::video::gl_proc_address(create),
+            sdl3::video::gl_proc_address(bind),
+            sdl3::video::gl_proc_address(delete),
+        )
+    }
+}
+
+/// # Safety
+///
+/// Present addresses have the corresponding VAO function's prototype.
+unsafe fn resolve_vao(
+    create: Option<*mut c_void>,
+    bind: Option<*mut c_void>,
+    delete: Option<*mut c_void>,
+) -> Option<VaoEntries> {
+    Some(VaoEntries {
+        // SAFETY: both spellings are `void (GLsizei, GLuint *)`.
+        create: unsafe { std::mem::transmute(create?) },
+        // SAFETY: both spellings are `void (GLuint)`.
+        bind: unsafe { std::mem::transmute(bind?) },
+        // SAFETY: both spellings are `void (GLsizei, const GLuint *)`.
+        delete: unsafe { std::mem::transmute(delete?) },
+    })
 }
 
 unsafe extern "C" fn bind_vertex_array(array: u32) {
-    if let Some(entry) = vao_entry(c"glBindVertexArray", c"glBindVertexArrayAPPLE") {
-        // SAFETY: both spellings are `void (GLuint)`.
-        let f: unsafe extern "C" fn(u32) = unsafe { std::mem::transmute(entry) };
-        unsafe { f(array) };
+    if let Some(entries) = unsafe { vao_entries() } {
+        // SAFETY: the guest's call, passed on.
+        unsafe { (entries.bind)(array) };
+        return;
     }
+    // No driver group: the fallback is the only place that can remember it.
+    crate::fallback::bind_vertex_array_software(array);
 }
 
 /// The vertex array names guests hold, in every context.
@@ -120,19 +168,16 @@ unsafe extern "C" fn bind_vertex_array(array: u32) {
 static VERTEX_ARRAYS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 unsafe extern "C" fn gen_vertex_arrays(count: i32, arrays: *mut u32) {
-    let (Some(generate), Some(delete)) = (
-        vao_entry(c"glGenVertexArrays", c"glGenVertexArraysAPPLE"),
-        vao_entry(c"glDeleteVertexArrays", c"glDeleteVertexArraysAPPLE"),
-    ) else {
+    let Some(entries) = (unsafe { vao_entries() }) else {
+        // A driverless program still needs names; returning here used to
+        // bypass the software path entirely and leave `arrays` untouched.
+        // SAFETY: the guest's array of `count` names.
+        unsafe { crate::fallback::gen_vertex_arrays_software(count, arrays) };
         return;
     };
-    // SAFETY: both spellings are `void (GLsizei, GLuint *)`.
-    let generate: unsafe extern "C" fn(i32, *mut u32) = unsafe { std::mem::transmute(generate) };
-    // SAFETY: both spellings are `void (GLsizei, const GLuint *)`.
-    let delete: unsafe extern "C" fn(i32, *const u32) = unsafe { std::mem::transmute(delete) };
     if count <= 0 || arrays.is_null() {
         // SAFETY: nothing is written; the driver raises the guest's error.
-        unsafe { generate(count.min(0), arrays) };
+        unsafe { (entries.create)(count.min(0), arrays) };
         return;
     }
     let mut held = VERTEX_ARRAYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -142,7 +187,7 @@ unsafe extern "C" fn gen_vertex_arrays(count: i32, arrays: *mut u32) {
         let name = loop {
             let mut name = 0;
             // SAFETY: one name into a local.
-            unsafe { generate(1, &mut name) };
+            unsafe { (entries.create)(1, &mut name) };
             if name == 0 || held.insert(name) {
                 break name;
             }
@@ -152,11 +197,13 @@ unsafe extern "C" fn gen_vertex_arrays(count: i32, arrays: *mut u32) {
         unsafe { *arrays.add(i) = name };
     }
     // SAFETY: names just generated in this context, which nothing uses.
-    unsafe { delete(taken.len() as i32, taken.as_ptr()) };
+    unsafe { (entries.delete)(taken.len() as i32, taken.as_ptr()) };
 }
 
 unsafe extern "C" fn delete_vertex_arrays(count: i32, arrays: *const u32) {
-    let Some(entry) = vao_entry(c"glDeleteVertexArrays", c"glDeleteVertexArraysAPPLE") else {
+    let Some(entries) = (unsafe { vao_entries() }) else {
+        // SAFETY: the guest's array of `count` names.
+        unsafe { crate::fallback::delete_vertex_arrays_software(count, arrays) };
         return;
     };
     if count > 0 && !arrays.is_null() {
@@ -167,11 +214,9 @@ unsafe extern "C" fn delete_vertex_arrays(count: i32, arrays: *const u32) {
             held.remove(name);
         }
     }
-    // SAFETY: both spellings are `void (GLsizei, const GLuint *)`.
-    let f: unsafe extern "C" fn(i32, *const u32) = unsafe { std::mem::transmute(entry) };
     // SAFETY: the guest's call, passed on. A name of another context's is
     // unused in this one, which GL ignores.
-    unsafe { f(count, arrays) };
+    unsafe { (entries.delete)(count, arrays) };
 }
 
 #[cfg(target_os = "macos")]
@@ -216,6 +261,43 @@ unsafe extern "C" fn finish() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_vao_driver_never_accepts_software_names() {
+        let create = Some(gen_vertex_arrays as *const () as *mut c_void);
+        let bind = Some(bind_vertex_array as *const () as *mut c_void);
+        let delete = Some(delete_vertex_arrays as *const () as *mut c_void);
+        // SAFETY: these wrappers have the exact GL prototypes; none is invoked.
+        unsafe {
+            assert!(resolve_vao(create, bind, delete).is_some());
+            assert!(resolve_vao(None, bind, delete).is_none());
+            assert!(resolve_vao(create, None, delete).is_none());
+            assert!(resolve_vao(create, bind, None).is_none());
+        }
+    }
+
+    #[test]
+    fn vao_group_switches_atomically_without_force_fallback() {
+        sdl3::video::gl_load_library();
+        let Some((create, bind, delete)) = vao_names() else {
+            assert!(unsafe { vao_entries() }.is_none());
+            return;
+        };
+        let all = [create, bind, delete]
+            .into_iter()
+            .all(|name| sdl3::video::gl_proc_address(name).is_some());
+        assert_eq!(unsafe { vao_entries() }.is_some(), all);
+        if !all {
+            // No complete driver group: all three must use the software table.
+            unsafe {
+                let mut arrays = [0_u32; 2];
+                gen_vertex_arrays(2, arrays.as_mut_ptr());
+                assert!(arrays.iter().all(|&name| name != 0));
+                bind_vertex_array(arrays[0]);
+                delete_vertex_arrays(2, arrays.as_ptr());
+            }
+        }
+    }
 
     #[test]
     fn deleting_another_contexts_vertex_array_leaves_this_ones() {

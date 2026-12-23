@@ -127,6 +127,64 @@ fn carries_a_callback(id: u32) -> bool {
     matches!(id, SET_RENDER_CALLBACK | SET_INPUT_CALLBACK)
 }
 
+/// Reject a scope or element this unit cannot answer or set on `id`.
+///
+/// Shared by `Get`, `Info` and `Set` so that a bad address never falls through
+/// to a default format or an accepted no-op.
+fn validate(unit: &crate::Unit, id: u32, scope: u32, element: u32) -> i32 {
+    if !matches!(scope, scope::GLOBAL | scope::INPUT | scope::OUTPUT) {
+        return INVALID_SCOPE;
+    }
+    let limit = match id {
+        STREAM_FORMAT => match (unit.kind, scope) {
+            (crate::Kind::Mixer, scope::INPUT) => unit.inputs.len() as u32,
+            (crate::Kind::Mixer | crate::Kind::Converter, scope::INPUT | scope::OUTPUT) => 1,
+            (crate::Kind::Output, scope::INPUT | scope::OUTPUT) => crate::capture::ELEMENT + 1,
+            _ => 0,
+        },
+        id if carries_a_callback(id) => match (unit.kind, scope) {
+            (crate::Kind::Mixer, scope::INPUT) => unit.inputs.len() as u32,
+            (crate::Kind::Output, scope::INPUT) => crate::capture::ELEMENT + 1,
+            (_, scope::GLOBAL | scope::INPUT) => 1,
+            _ => 0,
+        },
+        OUTPUT_SET_INPUT_CALLBACK | BUFFER_FRAME_SIZE | MATRIX_DIMENSIONS | MATRIX_LEVELS
+            if scope == scope::GLOBAL =>
+        {
+            1
+        }
+        ELEMENT_COUNT if unit.kind == crate::Kind::Mixer => {
+            u32::from(matches!(scope, scope::INPUT | scope::OUTPUT))
+        }
+        MAXIMUM_FRAMES_PER_SLICE | CURRENT_DEVICE | HAS_IO => 1,
+        AUDIO_CHANNEL_LAYOUT | ENABLE_IO => match scope {
+            scope::INPUT | scope::OUTPUT => {
+                if unit.kind == crate::Kind::Output {
+                    crate::capture::ELEMENT + 1
+                } else {
+                    1
+                }
+            }
+            _ => 0,
+        },
+        id if unit.kind == crate::Kind::Mixer && SPATIALIZATION.contains(&id) => {
+            if scope == scope::INPUT {
+                unit.inputs.len() as u32
+            } else {
+                0
+            }
+        }
+        _ => return INVALID_PROPERTY,
+    };
+    if limit == 0 {
+        INVALID_SCOPE
+    } else if element >= limit {
+        INVALID_ELEMENT
+    } else {
+        SUCCESS
+    }
+}
+
 /// `OSStatus AudioUnitSetProperty(AudioUnit, AudioUnitPropertyID,
 /// AudioUnitScope, AudioUnitElement, const void *inData, UInt32 inDataSize)`
 ///
@@ -143,11 +201,20 @@ pub unsafe extern "C" fn AudioUnitSetProperty(
     data: *const c_void,
     size: u32,
 ) -> i32 {
-    let Some(unit) = crate::unit_for(handle) else {
+    let Some(instance) = crate::instance_for(handle) else {
         return unsafe { crate::foreign::set_property(handle, id, scope, element, data, size) }
             .unwrap_or(INVALID_COMPONENT);
     };
-    let status = unsafe { set(&unit, id, scope, element, data, size) };
+    if data.is_null() {
+        return PARAM_ERROR;
+    }
+    let status = if id == STREAM_FORMAT {
+        // A format change waits on SDL's stream lock, so it takes the
+        // lifecycle lock before the callback lock.
+        unsafe { set_stream_format(&instance, scope, element, data, size) }
+    } else {
+        unsafe { set(&instance, id, scope, element, data, size) }
+    };
     crate::trace::say(
         format_args!("set property {id} scope {scope} element {element}"),
         status,
@@ -177,7 +244,9 @@ unsafe fn set_on_element(
             if (size as usize) < size_of::<Format>() {
                 return INVALID_PROPERTY_VALUE;
             }
-            input.format = unsafe { *(data as *const Format) };
+            // SAFETY: caller supplied at least `size_of::<Format>()` readable
+            // bytes, which may not be aligned to `Format`.
+            input.format = unsafe { data.cast::<Format>().read_unaligned() };
             SUCCESS
         }
         id if carries_a_callback(id) => {
@@ -226,11 +295,128 @@ fn format_of(unit: &crate::Unit, scope: u32, element: u32) -> Format {
     }
 }
 
+/// Change a stream format, validating scope and element before SDL is
+/// touched and releasing the unit lock around SDL's own stream lock.
+///
+/// # Safety
+///
+/// As [`AudioUnitSetProperty`]'s.
+unsafe fn set_stream_format(
+    instance: &crate::Instance,
+    scope: u32,
+    element: u32,
+    data: *const c_void,
+    size: u32,
+) -> i32 {
+    if data.is_null() {
+        return PARAM_ERROR;
+    }
+    if (size as usize) < size_of::<Format>() {
+        return INVALID_PROPERTY_VALUE;
+    }
+    let alive = instance.lock_lifecycle();
+    if !*alive {
+        return INVALID_COMPONENT;
+    }
+    // SAFETY: caller supplied at least `size_of::<Format>()` readable bytes,
+    // which may not be aligned to `Format`.
+    let format = unsafe { data.cast::<Format>().read_unaligned() };
+    let mutex = &instance.unit;
+    let kind = {
+        let unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let status = validate(&unit, STREAM_FORMAT, scope, element);
+        if status != SUCCESS {
+            return status;
+        }
+        unit.kind
+    };
+    // A mixer's input bus and a converter have no SDL stream to reconfigure.
+    if kind == crate::Kind::Mixer && scope == scope::INPUT {
+        let mut unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        // The element count may have changed since the check above.
+        let Some(input) = unit.inputs.get_mut(element as usize) else {
+            return INVALID_ELEMENT;
+        };
+        input.format = format;
+        return SUCCESS;
+    }
+    if kind == crate::Kind::Converter {
+        let mut unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        match scope {
+            scope::INPUT => unit.input_format = format,
+            _ => unit.format = format,
+        }
+        return SUCCESS;
+    }
+    let recording = element == crate::capture::ELEMENT;
+    if recording && scope == scope::INPUT {
+        // The device's own format can be set back, not changed.
+        return match crate::hal::input_format() == Some(format) {
+            true => SUCCESS,
+            false => FORMAT_NOT_SUPPORTED,
+        };
+    }
+    let Some(spec) = crate::stream::sdl_spec(&format) else {
+        return FORMAT_NOT_SUPPORTED;
+    };
+    let (stream, capture) = {
+        let mut unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        // Reconfiguring a running unit would race the render thread.
+        if unit.running {
+            return CANNOT_DO_IN_CURRENT_CONTEXT;
+        }
+        unit.stopping = true;
+        (unit.stream, unit.capture)
+    };
+    // SDL's set_format waits on a callback; the callback lock is released.
+    let (audio, changed) = if recording {
+        (
+            capture,
+            capture.is_null() || unsafe { sdl3::audio::set_format(capture, None, Some(spec)) },
+        )
+    } else {
+        (
+            stream,
+            stream.is_null() || unsafe { sdl3::audio::set_format(stream, Some(spec), None) },
+        )
+    };
+    if changed && !audio.is_null() {
+        // SAFETY: a stream this crate opened, now stopped.
+        unsafe { sdl3::audio::clear(audio) };
+    }
+    let mut unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    unit.stopping = false;
+    if !changed {
+        return FORMAT_NOT_SUPPORTED;
+    }
+    if recording {
+        // The old slice was in the previous format; leaving it would hand the
+        // guest a frame encoded for a format no longer in effect.
+        unit.captured.clear();
+        unit.capture_format = Some(format);
+    } else {
+        unit.format = format;
+    }
+    crate::trace::say(
+        format_args!(
+            "stream format (scope {scope}, element {element}): \
+             {} Hz, {} channels, {} bits, flags {:#x}, {} bytes/frame",
+            format.sample_rate,
+            format.channels_per_frame,
+            format.bits_per_channel,
+            format.format_flags,
+            format.bytes_per_frame,
+        ),
+        SUCCESS,
+    );
+    SUCCESS
+}
+
 /// # Safety
 ///
 /// As [`AudioUnitSetProperty`]'s.
 unsafe fn set(
-    unit: &std::sync::Mutex<crate::Unit>,
+    instance: &crate::Instance,
     id: u32,
     scope: u32,
     element: u32,
@@ -240,7 +426,11 @@ unsafe fn set(
     if data.is_null() {
         return PARAM_ERROR;
     }
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+    let mut unit = instance.unit.lock().unwrap_or_else(|e| e.into_inner());
+    let status = validate(&unit, id, scope, element);
+    if status != SUCCESS {
+        return status;
+    }
     crate::trace::say(
         format_args!("set property {id} scope {scope} element {element} size {size}"),
         SUCCESS,
@@ -274,70 +464,8 @@ unsafe fn set(
     if unit.kind == crate::Kind::Mixer && scope == scope::INPUT && id != ELEMENT_COUNT {
         return unsafe { set_on_element(&mut unit, id, element, data, size) };
     }
-    // A converter's two scopes are two different formats, and it is the only
-    // unit here for which the distinction matters.
-    if unit.kind == crate::Kind::Converter && id == STREAM_FORMAT {
-        if (size as usize) < size_of::<Format>() {
-            return INVALID_PROPERTY_VALUE;
-        }
-        let format = unsafe { *(data as *const Format) };
-        match scope {
-            scope::INPUT => unit.input_format = format,
-            scope::OUTPUT => unit.format = format,
-            _ => return INVALID_SCOPE,
-        }
-        crate::trace::say(
-            format_args!(
-                "converter {} format: {} Hz, {} channels, {} bits, flags {:#x}, {} bytes/frame",
-                match scope {
-                    scope::INPUT => "input",
-                    _ => "output",
-                },
-                format.sample_rate,
-                format.channels_per_frame,
-                format.bits_per_channel,
-                format.format_flags,
-                format.bytes_per_frame,
-            ),
-            SUCCESS,
-        );
-        return SUCCESS;
-    }
     if unit.kind == crate::Kind::Output && element == crate::capture::ELEMENT {
         match id {
-            STREAM_FORMAT => {
-                if (size as usize) < size_of::<Format>() {
-                    return INVALID_PROPERTY_VALUE;
-                }
-                let format = unsafe { *(data as *const Format) };
-                return match scope {
-                    scope::OUTPUT => {
-                        let Some(spec) = crate::stream::sdl_spec(&format) else {
-                            return FORMAT_NOT_SUPPORTED;
-                        };
-                        if !unit.capture.is_null() {
-                            if unit.running {
-                                return CANNOT_DO_IN_CURRENT_CONTEXT;
-                            }
-                            // SAFETY: `unit.capture` was opened by `capture::open`,
-                            // and the unit is stopped so no capture callback runs.
-                            if !unsafe { sdl3::audio::set_format(unit.capture, None, Some(spec)) } {
-                                return FORMAT_NOT_SUPPORTED;
-                            }
-                            // SAFETY: as above.
-                            unsafe { sdl3::audio::clear(unit.capture) };
-                        }
-                        unit.capture_format = Some(format);
-                        SUCCESS
-                    }
-                    // The device's own format can be set back, not changed.
-                    scope::INPUT => match crate::hal::input_format() == Some(format) {
-                        true => SUCCESS,
-                        false => FORMAT_NOT_SUPPORTED,
-                    },
-                    _ => INVALID_SCOPE,
-                };
-            }
             MAXIMUM_FRAMES_PER_SLICE => return SUCCESS,
             _ => {}
         }
@@ -364,44 +492,6 @@ unsafe fn set(
                 },
                 _ => INVALID_SCOPE,
             }
-        }
-        STREAM_FORMAT => {
-            if (size as usize) < size_of::<Format>() {
-                return INVALID_PROPERTY_VALUE;
-            }
-            let format = unsafe { *(data as *const Format) };
-            let Some(spec) = crate::stream::sdl_spec(&format) else {
-                return FORMAT_NOT_SUPPORTED;
-            };
-            if !unit.stream.is_null() {
-                // Reconfiguring a running unit would race the render thread;
-                // once initialized and stopped (including before the first
-                // start), AUHAL/DefaultOutput updates its internal converter.
-                if unit.running {
-                    return CANNOT_DO_IN_CURRENT_CONTEXT;
-                }
-                // SAFETY: `unit.stream` was opened by `stream::open`, and the
-                // unit lock serializes against the callback while stopped.
-                if !unsafe { sdl3::audio::set_format(unit.stream, Some(spec), None) } {
-                    return FORMAT_NOT_SUPPORTED;
-                }
-                // SAFETY: as above.
-                unsafe { sdl3::audio::clear(unit.stream) };
-            }
-            unit.format = format;
-            crate::trace::say(
-                format_args!(
-                    "stream format (scope {scope}, element {element}): \
-                     {} Hz, {} channels, {} bits, flags {:#x}, {} bytes/frame",
-                    format.sample_rate,
-                    format.channels_per_frame,
-                    format.bits_per_channel,
-                    format.format_flags,
-                    format.bytes_per_frame,
-                ),
-                SUCCESS,
-            );
-            SUCCESS
         }
         id if carries_a_callback(id) => {
             if (size as usize) < size_of::<[usize; 2]>() {
@@ -535,6 +625,10 @@ pub unsafe extern "C" fn AudioUnitGetProperty(
         return PARAM_ERROR;
     }
     let unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+    let status = validate(&unit, id, scope, element);
+    if status != SUCCESS {
+        return status;
+    }
     let capacity = unsafe { *size };
     crate::trace::say(
         format_args!("get property {id} scope {scope} element {element} capacity {capacity}"),
@@ -660,6 +754,15 @@ pub unsafe extern "C" fn AudioUnitGetPropertyInfo(
         }
         .unwrap_or(INVALID_COMPONENT);
     };
+    let status = validate(
+        &unit.lock().unwrap_or_else(|e| e.into_inner()),
+        id,
+        scope,
+        element,
+    );
+    if status != SUCCESS {
+        return status;
+    }
     let (status, size) = match id {
         id if carries_a_callback(id) || id == OUTPUT_SET_INPUT_CALLBACK => {
             (SUCCESS, size_of::<Callback>() as u32)
@@ -1022,5 +1125,127 @@ mod tests {
 
         // SAFETY: a unit this test made; disposes the attached SDL stream.
         unsafe { crate::AudioComponentInstanceDispose(handle) };
+    }
+
+    #[test]
+    fn stream_format_rejects_bad_scope_and_element_before_any_sdl_work() {
+        let handle = unit();
+        let wanted = Format {
+            sample_rate: 48_000.0,
+            ..Format::default()
+        };
+        let set = |scope: u32, element: u32| unsafe {
+            AudioUnitSetProperty(
+                handle,
+                STREAM_FORMAT,
+                scope,
+                element,
+                (&wanted as *const Format).cast(),
+                size_of::<Format>() as u32,
+            )
+        };
+        assert_eq!(set(scope::GLOBAL, 0), INVALID_SCOPE);
+        assert_eq!(set(scope::INPUT, 2), INVALID_ELEMENT);
+        assert_eq!(set(scope::OUTPUT, 2), INVALID_ELEMENT);
+        let state = crate::unit_for(handle).expect("a unit");
+        assert_eq!(state.lock().unwrap().format, Format::default());
+        // SAFETY: a unit this test made.
+        unsafe { crate::AudioComponentInstanceDispose(handle) };
+    }
+
+    #[test]
+    fn changing_the_record_format_discards_old_samples() {
+        let handle = unit();
+        let state = crate::unit_for(handle).expect("a unit");
+        {
+            let mut unit = state.lock().unwrap();
+            unit.capture_format = Some(Format::default());
+            unit.captured = vec![0xAA; 16];
+        }
+        let wanted = Format {
+            sample_rate: 48_000.0,
+            ..Format::default()
+        };
+        // SAFETY: a live `Format` of the size declared.
+        assert_eq!(
+            unsafe {
+                AudioUnitSetProperty(
+                    handle,
+                    STREAM_FORMAT,
+                    scope::OUTPUT,
+                    crate::capture::ELEMENT,
+                    (&wanted as *const Format).cast(),
+                    size_of::<Format>() as u32,
+                )
+            },
+            SUCCESS
+        );
+        let unit = state.lock().unwrap();
+        assert!(unit.captured.is_empty());
+        assert_eq!(unit.capture_format, Some(wanted));
+        assert!(!unit.stopping);
+        drop(unit);
+        // SAFETY: a unit this test made.
+        unsafe { crate::AudioComponentInstanceDispose(handle) };
+    }
+
+    #[test]
+    fn stream_format_rejects_null_and_reads_unaligned_buffer() {
+        let handle = unit();
+        // SAFETY: null `inData` is explicitly handled with `PARAM_ERROR`.
+        assert_eq!(
+            unsafe {
+                AudioUnitSetProperty(
+                    handle,
+                    STREAM_FORMAT,
+                    scope::INPUT,
+                    0,
+                    std::ptr::null(),
+                    size_of::<Format>() as u32,
+                )
+            },
+            PARAM_ERROR
+        );
+
+        let wanted = Format {
+            sample_rate: 48_000.0,
+            ..Format::default()
+        };
+        let mut storage = vec![0u8; size_of::<Format>() + 1];
+        let unaligned = storage[1..].as_mut_ptr();
+        assert_ne!(unaligned as usize % align_of::<Format>(), 0);
+        // SAFETY: `unaligned` has `size_of::<Format>()` writable bytes.
+        unsafe {
+            std::ptr::write_unaligned(unaligned.cast::<Format>(), wanted);
+            assert_eq!(
+                AudioUnitSetProperty(
+                    handle,
+                    STREAM_FORMAT,
+                    scope::INPUT,
+                    0,
+                    unaligned.cast(),
+                    size_of::<Format>() as u32,
+                ),
+                SUCCESS
+            );
+        }
+        let mut read = Format::default();
+        let mut size = size_of::<Format>() as u32;
+        // SAFETY: live out-parameters of the declared size.
+        unsafe {
+            assert_eq!(
+                AudioUnitGetProperty(
+                    handle,
+                    STREAM_FORMAT,
+                    scope::INPUT,
+                    0,
+                    (&mut read as *mut Format).cast(),
+                    &mut size,
+                ),
+                SUCCESS
+            );
+            assert_eq!(read, wanted);
+            crate::AudioComponentInstanceDispose(handle);
+        }
     }
 }

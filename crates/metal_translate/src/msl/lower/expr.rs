@@ -164,7 +164,6 @@ impl Lowerer<'_, '_> {
     fn index_place(&mut self, object: LValue, index: &Expr, line: usize) -> Result<LValue> {
         if let LValue::Handles(items, _) = object {
             let i = self
-                .context
                 .const_index(index)
                 .map_err(|_| syntax_error(line, "dynamic argument buffer resource array index"))?;
             return items.into_iter().nth(i as usize).ok_or_else(|| {
@@ -201,7 +200,7 @@ impl Lowerer<'_, '_> {
         }
         match ty {
             Ty::Vector(scalar, lanes) => {
-                if let Some(Number::Int(lane)) = self.context.const_number(index) {
+                if let Some(Number::Int(lane)) = self.const_number(index) {
                     if !(0..i64::from(lanes)).contains(&lane) {
                         return Err(syntax_error(line, "a vector index out of range"));
                     }

@@ -9,6 +9,7 @@
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
 
 use corefoundation::base::CFTypeRef;
 use objc::class::Class;
@@ -68,6 +69,16 @@ const ALLOW_EXPIRED: u32 = 0x1;
 /// `kSecTrustOptionAllowExpiredRoot`.
 const ALLOW_EXPIRED_ROOT: u32 = 0x8;
 
+/// A verdict uses one configuration, even while another thread replaces the roots.
+#[derive(Clone)]
+struct TrustConfig {
+    options: u32,
+    /// Immutable DER shared with in-flight evaluations. Null restores the default roots.
+    anchors: Option<Arc<[Vec<u8>]>>,
+    anchors_only: bool,
+    network_fetch_allowed: bool,
+}
+
 enum Payload {
     Certificate(Vec<u8>),
     /// `SecPolicyCreateBasicX509`: a chain to a trusted root, no name and no
@@ -75,14 +86,11 @@ enum Payload {
     BasicX509,
     Trust {
         chain: Vec<Vec<u8>>,
-        options: u32,
-        /// `SecTrustSetAnchorCertificates`: the anchor certificates the caller
-        /// named, as DER. `None` for the built-in roots, which is what Apple
-        /// restores when that call is handed null.
-        anchors: Option<Vec<Vec<u8>>>,
-        /// `SecTrustSetAnchorCertificatesOnly`: whether `anchors` replaces the
-        /// built-in roots instead of joining them.
-        anchors_only: bool,
+        config: Mutex<TrustConfig>,
+        /// Certificate handles owned by this trust, one per `chain` entry,
+        /// created once so `SecTrustGetCertificateAtIndex` can hand back a
+        /// borrowed (+0) object the trust keeps alive.
+        certificates: Vec<CFTypeRef>,
     },
 }
 
@@ -112,7 +120,17 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: objc::sel::Sel) {
     // SAFETY: this class's layout, and the payload `new` boxed.
     unsafe {
         let body = receiver as *mut Body;
-        drop(Box::from_raw((*body).payload));
+        let payload = Box::from_raw((*body).payload);
+        // A trust owns one certificate handle per chain entry; release them
+        // before the payload (and the raw pointers) go.
+        if let Payload::Trust { certificates, .. } = &*payload {
+            for certificate in certificates {
+                if !certificate.is_null() {
+                    corefoundation::api::CFRelease(*certificate);
+                }
+            }
+        }
+        drop(payload);
         objc::arc::finalize(receiver);
     }
 }
@@ -129,18 +147,19 @@ fn new(payload: Payload) -> CFTypeRef {
     body as CFTypeRef
 }
 
-/// The payload of one of these handles, or `None` for anything else.
+/// The payload of one of these handles, read through a shared reference so
+/// concurrent readers never each take an exclusive `&mut` to the same payload.
 ///
 /// # Safety
 ///
 /// `object` is null or an object this runtime allocated, live for `'a`.
-unsafe fn payload<'a>(object: CFTypeRef) -> Option<&'a mut Payload> {
+unsafe fn payload<'a>(object: CFTypeRef) -> Option<&'a Payload> {
     // SAFETY: the caller's guarantee.
     if object.is_null() || !unsafe { corefoundation::base::is_kind_of(object, class()) } {
         return None;
     }
     // SAFETY: a body of this class, whose payload lives as long as it does.
-    Some(unsafe { &mut *(*(object as *const Body)).payload })
+    Some(unsafe { &*(*(object as *const Body)).payload })
 }
 
 /// `object` itself, or each element if it is a `CFArray`.
@@ -402,13 +421,23 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
     if chain.is_empty() {
         return PARAM;
     }
+    // The trust owns one certificate handle per chain entry, so the getter can
+    // return a borrowed (+0) object rather than minting a new one each call.
+    let certificates: Vec<CFTypeRef> = chain
+        .iter()
+        .map(|der| new(Payload::Certificate(der.clone())))
+        .collect();
     // SAFETY: writable, checked above.
     unsafe {
         trust.write(new(Payload::Trust {
             chain,
-            options: 0,
-            anchors: None,
-            anchors_only: false,
+            config: Mutex::new(TrustConfig {
+                options: 0,
+                anchors: None,
+                anchors_only: false,
+                network_fetch_allowed: true,
+            }),
+            certificates,
         }))
     };
     SUCCESS
@@ -422,8 +451,8 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
 pub unsafe extern "C" fn SecTrustSetOptions(trust: CFTypeRef, flags: u32) -> OSStatus {
     // SAFETY: the caller's guarantee.
     match unsafe { payload(trust) } {
-        Some(Payload::Trust { options, .. }) => {
-            *options = flags;
+        Some(Payload::Trust { config, .. }) => {
+            config.lock().unwrap_or_else(|e| e.into_inner()).options = flags;
             SUCCESS
         }
         _ => PARAM,
@@ -524,16 +553,9 @@ fn evaluate(
 /// `trust` is null or a live object, and `out` is null or writable.
 pub unsafe extern "C" fn SecTrustEvaluate(trust: CFTypeRef, out: *mut u32) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    let Some(Payload::Trust {
-        chain,
-        options,
-        anchors,
-        anchors_only,
-    }) = (unsafe { payload(trust) })
-    else {
+    let Some(verdict) = (unsafe { verdict_of(trust) }) else {
         return PARAM;
     };
-    let verdict = evaluate(chain, *options, anchors.as_deref(), *anchors_only);
     if !out.is_null() {
         // SAFETY: writable, per the caller.
         unsafe { out.write(verdict) };
@@ -587,19 +609,35 @@ fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 
 /// Decode a DER OBJECT IDENTIFIER payload into dotted decimal form.
 fn decode_oid(bytes: &[u8]) -> Option<String> {
-    let (&first, mut rest) = bytes.split_first()?;
-    let (c0, c1) = if first < 80 {
-        (u64::from(first / 40), u64::from(first % 40))
-    } else {
-        (2, u64::from(first - 80))
+    // The first subidentifier is itself base-128 (may span several bytes) and
+    // packs the first two arcs as `40 * arc0 + arc1`.
+    let mut index = 0usize;
+    let mut first_value = 0u64;
+    loop {
+        let byte = *bytes.get(index)?;
+        index += 1;
+        first_value = first_value
+            .checked_mul(128)?
+            .checked_add(u64::from(byte & 0x7f))?;
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    let (c0, c1) = match first_value {
+        0..=39 => (0u64, first_value),
+        40..=79 => (1, first_value - 40),
+        _ => (2, first_value - 80),
     };
     let mut out = format!("{c0}.{c1}");
+    let mut rest = &bytes[index..];
     while !rest.is_empty() {
         let mut value = 0u64;
         loop {
             let (&byte, next) = rest.split_first()?;
             rest = next;
-            value = value.checked_shl(7)? | u64::from(byte & 0x7f);
+            value = value
+                .checked_mul(128)?
+                .checked_add(u64::from(byte & 0x7f))?;
             if byte & 0x80 == 0 {
                 break;
             }
@@ -611,7 +649,9 @@ fn decode_oid(bytes: &[u8]) -> Option<String> {
 }
 
 const ASN1_TAG_OBJECT_IDENTIFIER: u8 = 0x06;
+const ASN1_TAG_INTEGER: u8 = 0x02;
 const ASN1_TAG_BMP_STRING: u8 = 0x1e;
+const ASN1_TAG_UNIVERSAL_STRING: u8 = 0x1c;
 const ASN1_TAG_SEQUENCE: u8 = 0x30;
 const ASN1_TAG_SET: u8 = 0x31;
 const ASN1_TAG_CONTEXT_CONSTRUCTED_0: u8 = 0xa0;
@@ -627,6 +667,15 @@ fn decode_attr_string(tag: u8, bytes: &[u8]) -> String {
             .map(|&c| u16::from_be_bytes(c))
             .collect();
         return String::from_utf16_lossy(&units);
+    }
+    // UniversalString is big-endian UCS-4 (one 32-bit code point per character).
+    if tag == ASN1_TAG_UNIVERSAL_STRING && bytes.len().is_multiple_of(4) {
+        return bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter_map(|&c| char::from_u32(u32::from_be_bytes(c)))
+            .collect();
     }
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -951,8 +1000,9 @@ pub unsafe extern "C" fn SecCertificateCopyNormalizedIssuerContent(
 /// `CFDataRef SecCertificateCopySerialNumberData(SecCertificateRef,
 /// CFErrorRef *)`.
 ///
-/// The serial number's DER `INTEGER`, tag and length included, which is what the
-/// call documents.
+/// The serial number's `INTEGER` content bytes only - no DER tag or length, as
+/// the call documents - with any leading `00` that keeps a positive number
+/// positive preserved.
 ///
 /// # Safety
 ///
@@ -970,7 +1020,13 @@ pub unsafe extern "C" fn SecCertificateCopySerialNumberData(
         return std::ptr::null();
     };
     match serial_and_issuer(der) {
-        Some((serial, _, _)) => corefoundation::collections::new_data(serial.to_vec()),
+        // `serial` is the whole `INTEGER` TLV; hand back just its content.
+        Some((serial, _, _)) => match der_tlv(serial) {
+            Some((ASN1_TAG_INTEGER, content, _)) => {
+                corefoundation::collections::new_data(content.to_vec())
+            }
+            _ => std::ptr::null(),
+        },
         None => std::ptr::null(),
     }
 }
@@ -1077,10 +1133,10 @@ pub unsafe extern "C" fn SecTrustGetCertificateCount(trust: CFTypeRef) -> isize 
 
 /// `SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef, CFIndex)`.
 ///
-/// A retained copy where Apple hands back a borrowed one: a caller that keeps
-/// this past the trust object's life gets an object that is still whole, and a
-/// caller that releases it - which Apple's documentation forbids and which this
-/// runtime tolerates - does not make the trust object's own chain dangle.
+/// Follows the "Get" rule: the returned certificate is owned by the trust and
+/// handed back borrowed (+0), so the caller must neither release it nor keep it
+/// past the trust's life. The trust caches one handle per chain entry and keeps
+/// them alive until it is deallocated, so nothing is leaked or double-freed.
 ///
 /// # Safety
 ///
@@ -1093,13 +1149,14 @@ pub unsafe extern "C" fn SecTrustGetCertificateAtIndex(
         return std::ptr::null();
     }
     // SAFETY: the caller's guarantee.
-    let Some(Payload::Trust { chain, .. }) = (unsafe { payload(trust) }) else {
+    let Some(Payload::Trust { certificates, .. }) = (unsafe { payload(trust) }) else {
         return std::ptr::null();
     };
-    match chain.get(index as usize) {
-        Some(der) => new(Payload::Certificate(der.clone())),
-        None => std::ptr::null(),
-    }
+    certificates
+        .get(index as usize)
+        .copied()
+        .filter(|certificate| !certificate.is_null())
+        .unwrap_or(std::ptr::null())
 }
 
 /// `CFArrayRef SecTrustCopyCertificateChain(SecTrustRef)`.
@@ -1122,16 +1179,16 @@ pub unsafe extern "C" fn SecTrustCopyCertificateChain(trust: CFTypeRef) -> CFTyp
 /// `trust` is null or a live object.
 unsafe fn verdict_of(trust: CFTypeRef) -> Option<u32> {
     // SAFETY: the caller's guarantee.
-    let Some(Payload::Trust {
-        chain,
-        options,
-        anchors,
-        anchors_only,
-    }) = (unsafe { payload(trust) })
-    else {
+    let Payload::Trust { chain, config, .. } = (unsafe { payload(trust) })? else {
         return None;
     };
-    Some(evaluate(chain, *options, anchors.as_deref(), *anchors_only))
+    let snapshot = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Some(evaluate(
+        chain,
+        snapshot.options,
+        snapshot.anchors.as_deref(),
+        snapshot.anchors_only,
+    ))
 }
 
 /// `OSStatus SecTrustGetResult(SecTrustRef, SecTrustResultType *, CFArrayRef *,
@@ -1222,13 +1279,9 @@ pub unsafe extern "C" fn SecTrustSetAnchorCertificates(
     certificates: CFTypeRef,
 ) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    let Some(Payload::Trust { anchors, .. }) = (unsafe { payload(trust) }) else {
+    let Some(Payload::Trust { config, .. }) = (unsafe { payload(trust) }) else {
         return PARAM;
     };
-    if certificates.is_null() {
-        *anchors = None;
-        return SUCCESS;
-    }
     let mut ders = Vec::new();
     // SAFETY: the caller's guarantee, and each element of a live array.
     for certificate in unsafe { one_or_many(certificates) } {
@@ -1239,7 +1292,8 @@ pub unsafe extern "C" fn SecTrustSetAnchorCertificates(
             None => return PARAM,
         }
     }
-    *anchors = Some(ders);
+    let anchors = (!certificates.is_null()).then(|| Arc::from(ders));
+    config.lock().unwrap_or_else(|e| e.into_inner()).anchors = anchors;
     SUCCESS
 }
 
@@ -1254,8 +1308,11 @@ pub unsafe extern "C" fn SecTrustSetAnchorCertificatesOnly(
 ) -> OSStatus {
     // SAFETY: the caller's guarantee.
     match unsafe { payload(trust) } {
-        Some(Payload::Trust { anchors_only, .. }) => {
-            *anchors_only = only;
+        Some(Payload::Trust { config, .. }) => {
+            config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .anchors_only = only;
             SUCCESS
         }
         _ => PARAM,
@@ -1264,20 +1321,19 @@ pub unsafe extern "C" fn SecTrustSetAnchorCertificatesOnly(
 
 /// `OSStatus SecTrustSetNetworkFetchAllowed(SecTrustRef, Boolean)`.
 ///
-/// Answered success and remembered nowhere: no evaluation here fetches anything,
-/// so a policy about fetching changes no answer. The alternative - refusing -
-/// would turn a caller's optimisation into a failed trust setup.
+/// Permission to fetch is not a requirement to fetch. Evaluation is local.
 ///
 /// # Safety
 ///
 /// `trust` is null or a live object.
-pub unsafe extern "C" fn SecTrustSetNetworkFetchAllowed(
-    trust: CFTypeRef,
-    _allow: bool,
-) -> OSStatus {
+pub unsafe extern "C" fn SecTrustSetNetworkFetchAllowed(trust: CFTypeRef, allow: bool) -> OSStatus {
     // SAFETY: the caller's guarantee.
     match unsafe { payload(trust) } {
-        Some(Payload::Trust { .. }) => SUCCESS,
+        Some(Payload::Trust { config, .. }) => {
+            let mut config = config.lock().unwrap_or_else(|e| e.into_inner());
+            config.network_fetch_allowed = allow;
+            SUCCESS
+        }
         _ => PARAM,
     }
 }
@@ -1396,6 +1452,26 @@ exports::exports! {
 mod tests {
     use super::*;
 
+    #[test]
+    fn decodes_multibyte_first_oid_subidentifier() {
+        // 2.999.3: the first subidentifier is 40*2+999 = 1079, a base-128 value
+        // that spans two bytes (0x88 0x37), followed by arc 3.
+        assert_eq!(decode_oid(&[0x88, 0x37, 0x03]).as_deref(), Some("2.999.3"));
+        // 1.2.840.113549, the RSA OID: 0x2a is a one-byte first subidentifier.
+        assert_eq!(
+            decode_oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d]).as_deref(),
+            Some("1.2.840.113549")
+        );
+    }
+
+    #[test]
+    fn decodes_universal_string_as_ucs4be() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x41u32.to_be_bytes()); // 'A'
+        bytes.extend_from_slice(&0x3a9u32.to_be_bytes()); // 'Ω'
+        assert_eq!(decode_attr_string(ASN1_TAG_UNIVERSAL_STRING, &bytes), "AΩ");
+    }
+
     /// Every anchor reads back as the bytes it was made from, through both
     /// spellings of the question.
     #[test]
@@ -1513,6 +1589,88 @@ mod tests {
         // SAFETY: a live slice of the stated length.
         unsafe {
             corefoundation::api::CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as _)
+        }
+    }
+
+    #[test]
+    fn evaluation_keeps_its_anchors_during_concurrent_replacement() {
+        objc::bootstrap();
+        let anchors = certificate_array(&[self_signed()]);
+        let mut trust = std::ptr::null();
+        // SAFETY: the array and trust outlive both scoped workers.
+        unsafe {
+            assert_eq!(
+                SecTrustCreateWithCertificates(anchors, std::ptr::null(), &mut trust),
+                SUCCESS
+            );
+            assert_eq!(SecTrustSetAnchorCertificatesOnly(trust, true), SUCCESS);
+            let handle = trust as usize;
+            let array = anchors as usize;
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..64 {
+                        for roots in [array as CFTypeRef, std::ptr::null()] {
+                            assert_eq!(
+                                SecTrustSetAnchorCertificates(handle as CFTypeRef, roots),
+                                SUCCESS
+                            );
+                        }
+                    }
+                });
+                start.wait();
+                for _ in 0..64 {
+                    let mut verdict = 0;
+                    assert_eq!(SecTrustEvaluate(trust, &mut verdict), SUCCESS);
+                    assert!(matches!(verdict, result::UNSPECIFIED | result::RECOVERABLE));
+                }
+            });
+            let mut verdict = 0;
+            assert_eq!(SecTrustEvaluate(trust, &mut verdict), SUCCESS);
+            assert_eq!(verdict, result::RECOVERABLE);
+            corefoundation::api::CFRelease(trust);
+            corefoundation::api::CFRelease(anchors);
+        }
+    }
+
+    /// Concurrent read-only access to one trust must not take several exclusive
+    /// borrows of its payload: every reader goes through a shared view.
+    #[test]
+    fn concurrent_reads_of_one_trust_agree() {
+        objc::bootstrap();
+        let der = self_signed();
+        let data = data(&der);
+        let mut trust: CFTypeRef = std::ptr::null();
+        // SAFETY: objects this test made; the trust outlives the reader threads.
+        unsafe {
+            let certificate = SecCertificateCreateWithData(std::ptr::null(), data);
+            assert!(!certificate.is_null());
+            let policy = SecPolicyCreateBasicX509();
+            assert_eq!(
+                SecTrustCreateWithCertificates(certificate, policy, &mut trust),
+                SUCCESS
+            );
+            let handle = trust as usize;
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(move || {
+                        let trust = handle as CFTypeRef;
+                        for _ in 0..64 {
+                            assert_eq!(SecTrustGetCertificateCount(trust), 1);
+                            let leaf = SecTrustGetCertificateAtIndex(trust, 0);
+                            assert!(!leaf.is_null());
+                        }
+                    });
+                }
+            });
+            let chain = SecTrustCopyCertificateChain(trust);
+            assert!(!chain.is_null());
+            assert_eq!(corefoundation::api::CFArrayGetCount(chain), 1);
+            corefoundation::api::CFRelease(chain);
+            for object in [trust, policy, certificate, data] {
+                corefoundation::api::CFRelease(object);
+            }
         }
     }
 }

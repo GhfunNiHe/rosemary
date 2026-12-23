@@ -36,7 +36,7 @@ impl Attributes {
 
     fn snapshot(value: Id) -> Self {
         // SAFETY: the caller supplies a dictionary or nil.
-        let pairs = unsafe { collections::dictionary(value.cast()) }
+        let pairs = unsafe { collections::dictionary_view(value.cast()) }
             .map(|d| d.entries().to_vec())
             .unwrap_or_default();
         Self::from_pairs(&pairs)
@@ -44,7 +44,7 @@ impl Attributes {
 
     fn pairs(&self) -> Vec<(CFTypeRef, CFTypeRef)> {
         // SAFETY: this wrapper owns a dictionary made above.
-        unsafe { collections::dictionary(self.0 as CFTypeRef) }
+        unsafe { collections::dictionary_view(self.0 as CFTypeRef) }
             .expect("attributes dictionary")
             .entries()
             .to_vec()
@@ -52,7 +52,7 @@ impl Attributes {
 
     fn get(&self, key: Id) -> Id {
         // SAFETY: a dictionary owned by this wrapper and the caller's key.
-        let d = unsafe { collections::dictionary(self.0 as CFTypeRef) }.unwrap();
+        let d = unsafe { collections::dictionary_view(self.0 as CFTypeRef) }.unwrap();
         d.get(key.cast()).map_or(std::ptr::null_mut(), |v| v as Id)
     }
 

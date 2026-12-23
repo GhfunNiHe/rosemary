@@ -943,9 +943,9 @@ pub unsafe extern "C" fn TECSniffTextEncoding(
     test_encodings: *mut u32,
     num_encodings: u64,
     num_errs: *mut u64,
-    _max_errs: u64,
+    max_errs: u64,
     num_features: *mut u64,
-    _max_features: u64,
+    max_features: u64,
 ) -> OSStatus {
     if sniffer.is_null()
         || test_encodings.is_null()
@@ -974,12 +974,26 @@ pub unsafe extern "C" fn TECSniffTextEncoding(
         .collect();
     // Fewest errors first, then most non-ASCII / BOM features first.
     ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+    // Each output array has its own capacity: `num_encodings` words of
+    // encodings, `max_errs` error counts and `max_features` feature counts.
+    // Write no further than each one allows, so an array shorter than another
+    // (or of zero length) is never overrun.
+    let encoding_capacity = num_encodings as usize;
+    let errs_capacity = max_errs as usize;
+    let features_capacity = max_features as usize;
     for (i, (enc, errs, feats)) in ranked.into_iter().enumerate() {
-        // SAFETY: caller supplied arrays of `num_encodings >= count` items.
+        // SAFETY: each store is guarded by its own array's capacity above, and
+        // `count <= num_encodings` bounds the iteration.
         unsafe {
-            *test_encodings.add(i) = enc;
-            *num_errs.add(i) = errs;
-            *num_features.add(i) = feats;
+            if i < encoding_capacity {
+                *test_encodings.add(i) = enc;
+            }
+            if i < errs_capacity {
+                *num_errs.add(i) = errs;
+            }
+            if i < features_capacity {
+                *num_features.add(i) = feats;
+            }
         }
     }
     NO_ERR
@@ -1565,6 +1579,66 @@ mod tests {
             assert_eq!(candidates[0], encoding::UTF8);
             assert_eq!(errs[0], 0);
             assert!(errs[1] > 0);
+            assert_eq!(TECDisposeSniffer(sniffer), NO_ERR);
+        }
+    }
+
+    #[test]
+    fn sniffer_respects_each_output_capacity() {
+        // SAFETY: the sniffer is created before use and disposed after; every
+        // array is at least as long as the capacity passed for it.
+        unsafe {
+            let mut sniffer = std::ptr::null_mut();
+            let mut candidates = [encoding::ASCII, encoding::UTF8];
+            assert_eq!(
+                TECCreateSniffer(&mut sniffer, candidates.as_ptr(), 2),
+                NO_ERR
+            );
+            let sample = "café".as_bytes();
+
+            // Zero capacities: neither the error nor the feature array is
+            // touched even though two encodings are ranked.
+            let mut errs = [0xDEAD_u64; 2];
+            let mut feats = [0xDEAD_u64; 2];
+            assert_eq!(
+                TECSniffTextEncoding(
+                    sniffer,
+                    sample.as_ptr(),
+                    sample.len() as u64,
+                    candidates.as_mut_ptr(),
+                    2,
+                    errs.as_mut_ptr(),
+                    0,
+                    feats.as_mut_ptr(),
+                    0,
+                ),
+                NO_ERR
+            );
+            assert_eq!(errs, [0xDEAD_u64; 2]);
+            assert_eq!(feats, [0xDEAD_u64; 2]);
+
+            // Unequal capacities: one error slot, no feature slot, while the
+            // encoding array still receives both encodings.
+            let mut candidates = [encoding::ASCII, encoding::UTF8];
+            let mut errs = [0xDEAD_u64; 2];
+            let mut feats = [0xDEAD_u64; 2];
+            assert_eq!(
+                TECSniffTextEncoding(
+                    sniffer,
+                    sample.as_ptr(),
+                    sample.len() as u64,
+                    candidates.as_mut_ptr(),
+                    2,
+                    errs.as_mut_ptr(),
+                    1,
+                    feats.as_mut_ptr(),
+                    0,
+                ),
+                NO_ERR
+            );
+            assert_ne!(errs[0], 0xDEAD_u64);
+            assert_eq!(errs[1], 0xDEAD_u64);
+            assert_eq!(feats, [0xDEAD_u64; 2]);
             assert_eq!(TECDisposeSniffer(sniffer), NO_ERR);
         }
     }

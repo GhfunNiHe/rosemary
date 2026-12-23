@@ -117,9 +117,15 @@ pub unsafe extern "C" fn feed(
     };
     // The lock is held across the guest's callback deliberately: `AudioUnitStop`
     // and `AudioComponentInstanceDispose` take it too, so a guest cannot free
-    // what it is being asked to fill.
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-    if !unit.running {
+    // what it is being asked to fill. A `try_lock` keeps a stop or a format
+    // change from waiting on SDL's stream lock while holding this one; a
+    // callback interrupted that way drops one slice.
+    let mut unit = match unit.try_lock() {
+        Ok(unit) => unit,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if !unit.running || unit.stopping {
         return;
     }
     let (format, callback, source) = (unit.format, unit.callback, unit.source);

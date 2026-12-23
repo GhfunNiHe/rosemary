@@ -53,6 +53,15 @@ pub fn host_features() -> bool {
     })
 }
 
+/// Drop the mirrored GL state of a destroyed context.
+///
+/// Context handles are addresses that an allocator may reuse; keeping a
+/// destroyed context's mirror would hand its successor stale PACK and buffer
+/// bindings.
+pub fn destroy_context_state(ctx: *mut core::ffi::c_void) {
+    fallback::destroy_context_state(ctx);
+}
+
 /// Whether `name` belongs to this framework, answered or not: no host library
 /// may stand in for it, as the host's GL is not the driver SDL made the
 /// context against.
@@ -90,6 +99,19 @@ fn is_gl_function(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vao_spellings_share_the_same_dispatch_group() {
+        for name in [
+            "glGenVertexArrays",
+            "glBindVertexArray",
+            "glDeleteVertexArrays",
+        ] {
+            let core = symbol(name).expect("core VAO wrapper");
+            assert_eq!(symbol(&format!("{name}APPLE")), Some(core));
+            assert!(fallback::address(name).is_none());
+        }
+    }
 
     #[test]
     fn only_gl_functions_reach_the_driver_beyond_the_list() {
@@ -183,6 +205,7 @@ mod tests {
             "glIsEnabled",
             "glIsSync",
             "glLinkProgram",
+            "glPixelStoref",
             "glPixelStorei",
             "glReadBuffer",
             "glReadPixels",

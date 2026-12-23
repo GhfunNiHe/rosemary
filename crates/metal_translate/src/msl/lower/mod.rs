@@ -15,6 +15,9 @@ mod library;
 mod matrix;
 mod pointer;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 
 use super::ast::*;
@@ -335,19 +338,38 @@ impl<'p> Context<'p> {
 
     /// The value of a constant scalar expression.
     pub(super) fn const_number(&self, expr: &Expr) -> Option<Number> {
-        self.const_number_depth(expr, 0)
+        self.const_number_depth(expr, 0, &|_| false)
     }
 
-    fn const_number_depth(&self, expr: &Expr, depth: u32) -> Option<Number> {
+    /// Body-scope names must not resolve to file-scope constants.
+    pub(super) fn const_number_in(
+        &self,
+        expr: &Expr,
+        shadowed: &dyn Fn(&str) -> bool,
+    ) -> Option<Number> {
+        self.const_number_depth(expr, 0, shadowed)
+    }
+
+    fn const_number_depth(
+        &self,
+        expr: &Expr,
+        depth: u32,
+        shadowed: &dyn Fn(&str) -> bool,
+    ) -> Option<Number> {
         const MAX_CONST_EVAL_DEPTH: u32 = 32;
         if depth > MAX_CONST_EVAL_DEPTH {
             return None;
         }
+        // A global's initializer is at file scope: no local hides its names.
+        let file_scope: &dyn Fn(&str) -> bool = &|_| false;
         Some(match &expr.kind {
             ExprKind::Int { value, .. } => Number::Int(*value as i64),
             ExprKind::Float { value, .. } => Number::Float(*value),
             ExprKind::Bool(value) => Number::Int(i64::from(*value)),
             ExprKind::Ident(name) => {
+                if shadowed(name) {
+                    return None;
+                }
                 let global = self
                     .program
                     .globals
@@ -357,15 +379,17 @@ impl<'p> Context<'p> {
                     return None;
                 }
                 let init = global.init.as_ref()?;
-                self.const_number_depth(init, depth + 1)?
+                self.const_number_depth(init, depth + 1, file_scope)?
             }
-            ExprKind::Unary("-", inner) => match self.const_number_depth(inner, depth + 1)? {
-                Number::Int(value) => Number::Int(-value),
-                Number::Float(value) => Number::Float(-value),
-            },
-            ExprKind::Unary("+", inner) => self.const_number_depth(inner, depth + 1)?,
+            ExprKind::Unary("-", inner) => {
+                match self.const_number_depth(inner, depth + 1, shadowed)? {
+                    Number::Int(value) => Number::Int(-value),
+                    Number::Float(value) => Number::Float(-value),
+                }
+            }
+            ExprKind::Unary("+", inner) => self.const_number_depth(inner, depth + 1, shadowed)?,
             ExprKind::Construct(Ty::Scalar(scalar), args) if args.len() == 1 => {
-                let value = self.const_number_depth(&args[0], depth + 1)?;
+                let value = self.const_number_depth(&args[0], depth + 1, shadowed)?;
                 match (scalar, value) {
                     (Scalar::Float { .. }, Number::Int(value)) => Number::Float(value as f64),
                     (Scalar::Int { .. } | Scalar::Bool, Number::Float(value)) => {
@@ -378,23 +402,34 @@ impl<'p> Context<'p> {
                 let ExprKind::Ident(name) = &array.kind else {
                     return None;
                 };
+                if shadowed(name) {
+                    return None;
+                }
                 let global = self
                     .program
                     .globals
                     .iter()
                     .find(|global| &global.name == name)?;
-                let Number::Int(index) = self.const_number_depth(index, depth + 1)? else {
+                if global.function_constant.is_some() {
+                    return None;
+                }
+                let Number::Int(index) = self.const_number_depth(index, depth + 1, shadowed)?
+                else {
                     return None;
                 };
                 let ExprKind::InitList(items) = &global.init.as_ref()?.kind else {
                     return None;
                 };
-                self.const_number_depth(items.get(usize::try_from(index).ok()?)?, depth + 1)?
+                self.const_number_depth(
+                    items.get(usize::try_from(index).ok()?)?,
+                    depth + 1,
+                    file_scope,
+                )?
             }
             ExprKind::Binary(op, lhs, rhs) => {
                 let (Number::Int(lhs), Number::Int(rhs)) = (
-                    self.const_number_depth(lhs, depth + 1)?,
-                    self.const_number_depth(rhs, depth + 1)?,
+                    self.const_number_depth(lhs, depth + 1, shadowed)?,
+                    self.const_number_depth(rhs, depth + 1, shadowed)?,
                 ) else {
                     return None;
                 };
@@ -809,6 +844,30 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             .last_mut()
             .expect("a scope")
             .insert(name.to_string(), binding);
+    }
+
+    fn shadows_global(&self, name: &str) -> bool {
+        self.scopes
+            .iter()
+            .rev()
+            .any(|scope| scope.contains_key(name))
+    }
+
+    fn const_number(&self, expr: &Expr) -> Option<Number> {
+        self.context
+            .const_number_in(expr, &|name| self.shadows_global(name))
+    }
+
+    fn const_index(&self, expr: &Expr) -> Result<u32> {
+        match self.const_number(expr) {
+            Some(Number::Int(value)) => {
+                u32::try_from(value).map_err(|_| syntax_error(expr.line, "an index out of range"))
+            }
+            _ => Err(syntax_error(
+                expr.line,
+                "an index must be a constant integer",
+            )),
+        }
     }
 
     pub fn lookup(&self, name: &str) -> Option<Binding> {
@@ -1787,10 +1846,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     (self.varying(next_location, None), user_name(attribute)?)
                 }
                 ("color", Stage::Fragment) => {
-                    let arg = attribute
-                        .args
-                        .first()
-                        .ok_or_else(|| syntax_error(attribute.line, "color() needs an index"))?;
+                    let arg = single(attribute)?;
                     let binding = match self.context.const_index(arg) {
                         Ok(index) => StageBinding::RenderTarget { index },
                         Err(err) => match &arg.kind {
@@ -1830,7 +1886,15 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     (StageBinding::Builtin(builtin), field.name.clone())
                 }
             };
-            found = Some(binding);
+            if found.replace(binding).is_some() {
+                return Err(syntax_error(
+                    attribute.line,
+                    format!(
+                        "multiple stage output bindings including [[{}]]",
+                        attribute.name
+                    ),
+                ));
+            }
         }
         match found {
             Some(found) => Ok(found),

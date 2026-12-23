@@ -358,6 +358,104 @@ fn msl_color_attribute_resolves_derived_function_constant() {
     assert!(!translated.entries[0].words.is_empty());
 }
 
+fn color_module(second: &str) -> Module {
+    let source = format!(
+        r#"
+            constant uint attachment [[function_constant(1)]];
+            constant uint derived = attachment & 15;
+            struct Out {{
+                float4 first [[color(0)]];
+                float4 second [[color({second})]];
+            }};
+            fragment Out frag() {{
+                Out out;
+                out.first = float4(1.0);
+                out.second = float4(2.0);
+                return out;
+            }}
+        "#
+    );
+    crate::msl::parse_msl(&source).expect("color outputs lower before specialization")
+}
+
+fn color_values(index: u32) -> FunctionConstantValues {
+    let mut values = FunctionConstantValues::new();
+    values
+        .set_index(1, MTL_DATA_TYPE_UINT, &index.to_le_bytes())
+        .unwrap();
+    values
+}
+
+#[test]
+fn duplicate_color_locations_after_specialization_are_rejected() {
+    let error = specialize(&mut color_module("derived"), &color_values(0)).unwrap_err();
+    assert_eq!(error.diagnostics[0].phase, Phase::Specialization);
+    assert!(
+        error
+            .to_string()
+            .contains("frag has duplicate color attachment location 0"),
+        "{error}"
+    );
+}
+
+#[test]
+fn out_of_range_color_locations_after_specialization_are_rejected() {
+    let error = specialize(&mut color_module("derived"), &color_values(8)).unwrap_err();
+    assert_eq!(error.diagnostics[0].phase, Phase::Specialization);
+    assert!(
+        error
+            .to_string()
+            .contains("color attachment location 8 is out of range"),
+        "{error}"
+    );
+}
+
+#[test]
+fn literal_color_locations_are_also_validated() {
+    for (index, reason) in [("0", "duplicate"), ("8", "out of range")] {
+        let error =
+            specialize(&mut color_module(index), &FunctionConstantValues::new()).unwrap_err();
+        assert_eq!(error.diagnostics[0].phase, Phase::Specialization);
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn distinct_color_locations_at_the_limit_are_accepted() {
+    let mut module = color_module("derived");
+    specialize(&mut module, &color_values(7)).unwrap();
+    assert_eq!(
+        module.entries[0].outputs[1].binding,
+        crate::ir::StageBinding::RenderTarget { index: 7 }
+    );
+}
+
+#[test]
+fn undefined_color_locations_are_deferred_to_entry_validation() {
+    let mut module = color_module("derived");
+    specialize(&mut module, &FunctionConstantValues::new()).unwrap();
+    assert!(matches!(
+        module.entries[0].outputs[1].binding,
+        crate::ir::StageBinding::RenderTargetGlobal { .. }
+    ));
+}
+
+#[test]
+fn color_location_validation_does_not_restrict_vertex_varyings() {
+    let mut module = color_module("8");
+    module.entries[0].stage = Stage::Vertex;
+    for output in &mut module.entries[0].outputs {
+        let crate::ir::StageBinding::RenderTarget { index } = output.binding else {
+            panic!("expected a color location");
+        };
+        output.binding = crate::ir::StageBinding::Location {
+            location: index,
+            interpolation: None,
+        };
+    }
+    specialize(&mut module, &FunctionConstantValues::new()).unwrap();
+}
+
 #[test]
 fn msl_conditional_builtin_parameter_compiles_with_function_constant() {
     let source = r#"

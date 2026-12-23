@@ -174,4 +174,23 @@ impl Policy {
             None => value as usize,
         }
     }
+
+    /// Lookup hashes foreign keys before comparing them.
+    pub fn comparable_with(&self, other: &Policy) -> bool {
+        self.values_comparable_with(other)
+            && match (self.hash, other.hash) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+                _ => false,
+            }
+    }
+
+    /// Values are compared directly, without a hash lookup.
+    pub fn values_comparable_with(&self, other: &Policy) -> bool {
+        match (self.equal, other.equal) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+            _ => false,
+        }
+    }
 }

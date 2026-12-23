@@ -70,13 +70,90 @@ fn host_context(
     mem: &dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<Vec<u64>> {
+    callback_record(symbol, va, words, FIRST_CALLBACK, mem, callbacks)
+}
+
+fn callback_record(
+    symbol: &str,
+    va: u64,
+    words: usize,
+    first_callback: usize,
+    mem: &dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<Vec<u64>> {
     let mut words = read_words(symbol, va, words, mem)?;
-    for callback in words.iter_mut().skip(FIRST_CALLBACK) {
+    for callback in words.iter_mut().skip(first_callback) {
         if *callback != 0 {
             *callback = callbacks.substitute(symbol, *callback)?;
         }
     }
     Ok(words)
+}
+
+// Dictionary callback records have a version word but no info pointer.
+const DICTIONARY_FIRST_CALLBACK: usize = 1;
+const KEY_WORDS: usize = size_of::<corefoundation::callbacks::KeyCallBacks>() / size_of::<u64>();
+const VALUE_WORDS: usize =
+    size_of::<corefoundation::callbacks::ValueCallBacks>() / size_of::<u64>();
+const HOST_CONTEXT_WORDS: usize = 5;
+
+fn dictionary_create(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let mutable = darwin::c_name(symbol) == "CFDictionaryCreateMutable";
+    let (keys, values) = if mutable {
+        (ctx.rdx, ctx.rcx)
+    } else {
+        (ctx.r8, ctx.r9)
+    };
+    let record = |va, words| {
+        (va != 0)
+            .then(|| callback_record(symbol, va, words, DICTIONARY_FIRST_CALLBACK, mem, callbacks))
+            .transpose()
+    };
+    let key_record = record(keys, KEY_WORDS)?;
+    let value_record = record(values, VALUE_WORDS)?;
+    let keys = key_record.as_ref().map_or(0, |r| r.as_ptr() as u64);
+    let values = value_record.as_ref().map_or(0, |r| r.as_ptr() as u64);
+    let host = builtin_or_host(symbol)?;
+    // Both constructors copy the callback records before returning.
+    ctx.rax = unsafe {
+        if mutable {
+            let create: unsafe extern "C" fn(u64, i64, u64, u64) -> u64 =
+                core::mem::transmute(host);
+            create(ctx.rdi, ctx.rsi as i64, keys, values)
+        } else {
+            let create: unsafe extern "C" fn(u64, u64, u64, i64, u64, u64) -> u64 =
+                core::mem::transmute(host);
+            create(ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx as i64, keys, values)
+        }
+    };
+    Ok(())
+}
+
+fn host_set_client(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let client = if ctx.rsi == 0 {
+        0
+    } else {
+        callbacks.substitute(symbol, ctx.rsi)?
+    };
+    let context = (ctx.rdx != 0)
+        .then(|| host_context(symbol, ctx.rdx, HOST_CONTEXT_WORDS, mem, callbacks))
+        .transpose()?;
+    let pointer = context.as_ref().map_or(0, |r| r.as_ptr() as u64);
+    // CFHost copies the context and retains its info, not the record itself.
+    let set: unsafe extern "C" fn(u64, u64, u64) -> u8 =
+        unsafe { core::mem::transmute(builtin_or_host(symbol)?) };
+    ctx.rax = u64::from(unsafe { set(ctx.rdi, client, pointer) });
+    Ok(())
 }
 
 /// A structure this runtime built for the host to read, kept alive forever.
@@ -241,6 +318,11 @@ pub type CallbackShim = super::CallbackShim;
 /// Whether `name` (underscore already stripped) is one of this module's.
 pub fn shim_for(name: &str) -> Option<CallbackShim> {
     match name {
+        "CFDictionaryCreate" => Some(bind!(callback "CFDictionaryCreate" => dictionary_create)),
+        "CFDictionaryCreateMutable" => {
+            Some(bind!(callback "CFDictionaryCreateMutable" => dictionary_create))
+        }
+        "CFHostSetClient" => Some(bind!(callback "CFHostSetClient" => host_set_client)),
         "CFAllocatorCreate" => Some(bind!(callback "CFAllocatorCreate" => allocator_create)),
         "CFRunLoopSourceCreate" => {
             Some(bind!(callback "CFRunLoopSourceCreate" => run_loop_source_create))
@@ -279,6 +361,86 @@ mod tests {
                 addr: va,
                 len: data.len(),
             })
+        }
+    }
+
+    #[test]
+    fn dictionary_and_host_records_thunk_every_non_null_callback() {
+        let callbacks = Recording(std::cell::RefCell::new(Vec::new()));
+        let keys = [0u64, 11, 12, 13, 14, 15];
+        let values = [0u64, 21, 22, 0, 24];
+        let context = [0u64, 30, 31, 32, 33];
+        for (record, words) in [
+            (keys.as_slice(), KEY_WORDS),
+            (values.as_slice(), VALUE_WORDS),
+        ] {
+            let copy = callback_record(
+                "CFDictionaryCreate",
+                record.as_ptr() as u64,
+                words,
+                DICTIONARY_FIRST_CALLBACK,
+                &Identity,
+                &callbacks,
+            )
+            .unwrap();
+            assert_eq!(copy.len(), record.len());
+            assert_eq!(copy[VERSION], 0);
+            for (&guest, host) in record.iter().zip(copy) {
+                assert_eq!(host, if guest == 0 { 0 } else { guest ^ 0xffff_0000 });
+            }
+        }
+        let copy = host_context(
+            "CFHostSetClient",
+            context.as_ptr() as u64,
+            HOST_CONTEXT_WORDS,
+            &Identity,
+            &callbacks,
+        )
+        .unwrap();
+        assert_eq!(&copy[..FIRST_CALLBACK], &context[..FIRST_CALLBACK]);
+        assert_eq!(
+            *callbacks.0.borrow(),
+            [11, 12, 13, 14, 15, 21, 22, 24, 31, 32, 33]
+        );
+    }
+
+    #[test]
+    fn nested_callback_imports_use_the_callback_shim_before_host_entry() {
+        struct Refuse;
+        impl Callbacks for Refuse {
+            fn substitute(&self, symbol: &str, va: u64) -> Result<u64> {
+                assert_eq!(va, 1);
+                Err(crate::abi::AbiError::Refused {
+                    symbol: symbol.to_owned(),
+                    reason: "no test thunk",
+                })
+            }
+        }
+        let record = [0u64, 0, 0, 0, 1];
+        for symbol in [
+            "_CFDictionaryCreate",
+            "_CFDictionaryCreateMutable",
+            "_CFHostSetClient",
+        ] {
+            assert_eq!(
+                crate::abi::classify(0, symbol),
+                crate::abi::Classification::Slow
+            );
+            let Some(crate::shims::Resolved::WithCallbacks(call)) = crate::shims::resolve(symbol)
+            else {
+                panic!("missing callback shim: {symbol}");
+            };
+            let mut ctx = RegisterContext::new();
+            let address = record.as_ptr() as u64;
+            match symbol {
+                "_CFDictionaryCreate" => ctx.r9 = address,
+                "_CFDictionaryCreateMutable" => ctx.rcx = address,
+                _ => ctx.rdx = address,
+            }
+            assert!(matches!(
+                call(&mut ctx, &mut Identity, &Refuse),
+                Err(crate::abi::AbiError::Refused { .. })
+            ));
         }
     }
 

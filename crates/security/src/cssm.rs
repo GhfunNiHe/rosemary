@@ -411,7 +411,8 @@ pub unsafe extern "C" fn CSSM_ModuleUnload(
 
 /// `CSSM_RETURN CSSM_ModuleAttach(const CSSM_GUID *, const CSSM_VERSION *,
 /// const CSSM_MEMORY_FUNCS *, uint32, CSSM_SERVICE_TYPE, CSSM_ATTACH_FLAGS,
-/// CSSM_KEY_HIERARCHY, CSSM_FUNC_NAME_ADDR *, uint32, CSSM_MODULE_HANDLE *)`.
+/// CSSM_KEY_HIERARCHY, CSSM_FUNC_NAME_ADDR *, uint32, const void *,
+/// CSSM_MODULE_HANDLE *)`.
 ///
 /// Answers a handle to this module's CSP, which is the only service behind any
 /// of the GUIDs a guest can name. A handle rather than a refusal because every
@@ -433,6 +434,7 @@ pub unsafe extern "C" fn CSSM_ModuleAttach(
     _key_hierarchy: u32,
     _function_table: *mut c_void,
     _function_table_count: u32,
+    _reserved: *const c_void,
     module_handle: *mut Handle,
 ) -> CssmReturn {
     if module_handle.is_null() {
@@ -1101,6 +1103,7 @@ mod tests {
                     0,
                     std::ptr::null_mut(),
                     0,
+                    std::ptr::null(),
                     &mut module,
                 )
             },

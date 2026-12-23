@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void};
+use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, OnceLock};
 
 use crate::driver::Entry;
@@ -41,8 +42,14 @@ const FRAMEBUFFER: u32 = 0x8D40;
 const READ_FRAMEBUFFER: u32 = 0x8CA8;
 const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
 
-/// `GL_FRAMEBUFFER_COMPLETE`.
-const FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+/// `GL_FRAMEBUFFER_UNSUPPORTED`: no renderer means no complete framebuffer.
+const FRAMEBUFFER_UNSUPPORTED: u32 = 0x8CDD;
+/// `GL_INVALID_VALUE`, raised for a PACK state no client read can honour.
+const INVALID_VALUE: u32 = 0x0501;
+/// `GL_INVALID_OPERATION`, raised when the PACK state cannot be confirmed.
+const INVALID_OPERATION: u32 = 0x0502;
+const PIXEL_PACK_BUFFER: u32 = 0x88EB;
+const PIXEL_PACK_BUFFER_BINDING: u32 = 0x88ED;
 /// `GL_ALREADY_SIGNALED` and `GL_WAIT_FAILED`, the only two fence results a
 /// driverless fence can produce.
 const ALREADY_SIGNALED: u32 = 0x911A;
@@ -107,7 +114,6 @@ const MAJOR_VERSION: u32 = 0x821B;
 const MINOR_VERSION: u32 = 0x821C;
 const NUM_EXTENSIONS: u32 = 0x821D;
 const CONTEXT_PROFILE_MASK: u32 = 0x9126;
-const CONTEXT_CORE_PROFILE_BIT: i32 = 0x1;
 
 const MAX_TEXTURE_SIZE_VALUE: i32 = 16384;
 
@@ -143,7 +149,8 @@ struct State {
     shaders: HashMap<u32, Shader>,
     syncs: HashSet<usize>,
     bound_buffers: HashMap<u32, u32>,
-    bound_textures: HashMap<u32, u32>,
+    /// Per (active texture unit, target), as GL keeps them.
+    bound_textures: HashMap<(u32, u32), u32>,
     draw_framebuffer: u32,
     read_framebuffer: u32,
     renderbuffer: u32,
@@ -155,6 +162,8 @@ struct State {
     pixel_store: HashMap<u32, i32>,
     read_buffer: u32,
     draw_buffer: u32,
+    /// The single GL error slot, cleared when `glGetError` reads it.
+    error: u32,
 }
 
 impl State {
@@ -183,6 +192,7 @@ impl State {
             pixel_store: HashMap::new(),
             read_buffer: 0x0405,
             draw_buffer: 0x0405,
+            error: 0,
         }
     }
 
@@ -248,12 +258,58 @@ impl State {
     }
 }
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-    STATE
-        .get_or_init(|| Mutex::new(State::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+/// The mirrored GL state of one context, borrowed under the table's lock.
+struct StateGuard {
+    table: std::sync::MutexGuard<'static, HashMap<usize, State>>,
+    context: usize,
+}
+
+impl Deref for StateGuard {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        self.table.get(&self.context).expect("state just inserted")
+    }
+}
+
+impl DerefMut for StateGuard {
+    fn deref_mut(&mut self) -> &mut State {
+        self.table
+            .get_mut(&self.context)
+            .expect("state just inserted")
+    }
+}
+
+fn states() -> &'static Mutex<HashMap<usize, State>> {
+    static STATES: OnceLock<Mutex<HashMap<usize, State>>> = OnceLock::new();
+    STATES.get_or_init(|| {
+        appkit::opengl::register_context_destroy_hook(destroy_context_state);
+        Mutex::new(HashMap::new())
+    })
+}
+
+/// Drop a destroyed context's mirror so a reused address starts with GL's
+/// initial state rather than the previous context's.
+pub(crate) fn destroy_context_state(ctx: *mut c_void) {
+    let mut table = states().lock().unwrap_or_else(|e| e.into_inner());
+    table.remove(&(ctx as usize));
+}
+
+/// The current context, or zero where none is current. GL state is per
+/// context: a mirror shared by every context answers another context's binds.
+fn state() -> StateGuard {
+    let mut table = states().lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: no arguments; the handle is this crate's or null.
+    let context = unsafe { appkit::opengl::CGLGetCurrentContext() } as usize;
+    table.entry(context).or_insert_with(State::new);
+    StateGuard { table, context }
+}
+
+fn set_error(code: u32) {
+    let mut state = state();
+    if state.error == 0 {
+        state.error = code;
+    }
 }
 
 fn generate(count: i32, out: *mut u32, object: Object) {
@@ -307,14 +363,17 @@ pub(crate) unsafe fn get_integerv(pname: u32, out: *mut i32) {
         MAX_DRAW_BUFFERS | MAX_COLOR_ATTACHMENTS => 8,
         MAX_SAMPLES => 4,
         MAX_SAMPLE_MASK_WORDS => 1,
-        MAJOR_VERSION => 4,
-        MINOR_VERSION => 1,
-        CONTEXT_PROFILE_MASK => CONTEXT_CORE_PROFILE_BIT,
-        NUM_EXTENSIONS => 0,
+        // No driver means no GL context to report a version or profile for.
+        MAJOR_VERSION | MINOR_VERSION | CONTEXT_PROFILE_MASK | NUM_EXTENSIONS => 0,
         ACTIVE_TEXTURE => state.active_texture as i32,
         CURRENT_PROGRAM => state.current_program as i32,
         VERTEX_ARRAY_BINDING => state.vertex_array as i32,
         ARRAY_BUFFER_BINDING => state.bound_buffers.get(&ARRAY_BUFFER).copied().unwrap_or(0) as i32,
+        PIXEL_PACK_BUFFER_BINDING => state
+            .bound_buffers
+            .get(&PIXEL_PACK_BUFFER)
+            .copied()
+            .unwrap_or(0) as i32,
         ELEMENT_ARRAY_BUFFER_BINDING => state
             .bound_buffers
             .get(&ELEMENT_ARRAY_BUFFER)
@@ -323,15 +382,19 @@ pub(crate) unsafe fn get_integerv(pname: u32, out: *mut i32) {
         DRAW_FRAMEBUFFER_BINDING => state.draw_framebuffer as i32,
         READ_FRAMEBUFFER_BINDING => state.read_framebuffer as i32,
         RENDERBUFFER_BINDING => state.renderbuffer as i32,
-        TEXTURE_BINDING_2D => state.bound_textures.get(&TEXTURE_2D).copied().unwrap_or(0) as i32,
+        TEXTURE_BINDING_2D => state
+            .bound_textures
+            .get(&(state.active_texture, TEXTURE_2D))
+            .copied()
+            .unwrap_or(0) as i32,
         TEXTURE_BINDING_RECTANGLE => state
             .bound_textures
-            .get(&TEXTURE_RECTANGLE)
+            .get(&(state.active_texture, TEXTURE_RECTANGLE))
             .copied()
             .unwrap_or(0) as i32,
         TEXTURE_BINDING_CUBE_MAP => state
             .bound_textures
-            .get(&TEXTURE_CUBE_MAP)
+            .get(&(state.active_texture, TEXTURE_CUBE_MAP))
             .copied()
             .unwrap_or(0) as i32,
         READ_BUFFER => state.read_buffer as i32,
@@ -468,41 +531,202 @@ fn pixel_bytes(format: u32, kind: u32) -> Option<usize> {
     Some(channels * width)
 }
 
+/// The byte layout of one client-side readback, after `glPixelStorei`.
+struct PixelLayout {
+    /// Valid bytes in a row, excluding the alignment padding.
+    row_bytes: usize,
+    /// Bytes between the starts of two rows.
+    stride: usize,
+    skip: usize,
+}
+
+/// The PACK state that decides where a client-side readback may write.
+struct PackState {
+    alignment: i32,
+    row_length: i32,
+    skip_rows: i32,
+    skip_pixels: i32,
+    pbo: u32,
+}
+
+fn mirrored_pack_state(state: &State) -> PackState {
+    PackState {
+        alignment: state.pixel_store.get(&PACK_ALIGNMENT).copied().unwrap_or(4),
+        row_length: state
+            .pixel_store
+            .get(&PACK_ROW_LENGTH)
+            .copied()
+            .unwrap_or(0),
+        skip_rows: state.pixel_store.get(&PACK_SKIP_ROWS).copied().unwrap_or(0),
+        skip_pixels: state
+            .pixel_store
+            .get(&PACK_SKIP_PIXELS)
+            .copied()
+            .unwrap_or(0),
+        pbo: state
+            .bound_buffers
+            .get(&PIXEL_PACK_BUFFER)
+            .copied()
+            .unwrap_or(0),
+    }
+}
+
+type ReadPixels = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+
+/// A missing query alone does not prove that software owns the PACK state.
+#[derive(Default, Clone, Copy)]
+struct PackDriver {
+    open: bool,
+    logical: bool,
+    native: bool,
+    bind: bool,
+    delete: bool,
+    store_i: bool,
+    store_f: bool,
+    get: Option<unsafe extern "C" fn(u32, *mut i32)>,
+    read: Option<ReadPixels>,
+}
+
+impl PackDriver {
+    fn current() -> Self {
+        #[cfg(test)]
+        if FORCE_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) {
+            return Self::default();
+        }
+        static GET: Entry<unsafe extern "C" fn(u32, *mut i32)> =
+            unsafe { Entry::new(c"glGetIntegerv") };
+        Self {
+            open: crate::driver::open(),
+            logical: !unsafe { appkit::opengl::CGLGetCurrentContext() }.is_null(),
+            native: !sdl3::video::gl_current_context().is_null(),
+            bind: BIND_BUFFER_ENTRY.get().is_some(),
+            delete: DELETE_BUFFERS_ENTRY.get().is_some(),
+            store_i: PIXEL_STOREI_ENTRY.get().is_some(),
+            store_f: PIXEL_STOREF_ENTRY.get().is_some(),
+            get: GET.get(),
+            read: READ_PIXELS_ENTRY.get(),
+        }
+    }
+
+    fn confirms(self, pack: &PackState) -> bool {
+        // Only a real driver with the same PBO can interpret an offset.
+        if self.read.is_none() && pack.pbo != 0 {
+            return false;
+        }
+        let capabilities = [
+            self.open,
+            self.logical,
+            self.native,
+            self.bind,
+            self.delete,
+            self.store_i,
+            self.store_f,
+        ];
+        let Some(get) = self.get else {
+            return self.read.is_none() && !capabilities.contains(&true);
+        };
+        if capabilities.contains(&false) {
+            return false;
+        }
+        for (name, expected) in [
+            (PIXEL_PACK_BUFFER_BINDING, pack.pbo as i32),
+            (PACK_ALIGNMENT, pack.alignment),
+            (PACK_ROW_LENGTH, pack.row_length),
+            (PACK_SKIP_ROWS, pack.skip_rows),
+            (PACK_SKIP_PIXELS, pack.skip_pixels),
+        ] {
+            let mut value = -1;
+            // SAFETY: one writable word for a scalar query in the current context.
+            unsafe { get(name, &mut value) };
+            if value < 0 || value != expected {
+                return false;
+            }
+        }
+        true
+    }
+
+    unsafe fn read_pixels(self, rect: [i32; 4], format: u32, kind: u32, data: *mut c_void) {
+        let [x, y, width, height] = rect;
+        // Release the table lock before querying a potentially reentrant driver.
+        let pack = mirrored_pack_state(&state());
+        if !self.confirms(&pack) {
+            set_error(INVALID_OPERATION);
+        } else if let Some(real) = self.read {
+            // SAFETY: the driver agrees on both the layout and the meaning of data.
+            unsafe { real(x, y, width, height, format, kind, data) };
+        } else if let Err(code) = unsafe { clear_pixels(&pack, width, height, format, kind, data) }
+        {
+            set_error(code);
+        }
+    }
+}
+
+/// Resolve PACK state into rows, refusing anything that cannot be computed.
+fn pixel_layout(width: i32, height: i32, bytes: usize, pack: &PackState) -> Option<PixelLayout> {
+    let alignment = pack.alignment;
+    let row_length = pack.row_length;
+    let skip_rows = pack.skip_rows;
+    let skip_pixels = pack.skip_pixels;
+    if !matches!(alignment, 1 | 2 | 4 | 8) || row_length < 0 || skip_rows < 0 || skip_pixels < 0 {
+        return None;
+    }
+    let alignment = alignment as usize;
+    // GL_PACK_ROW_LENGTH of zero means the read's own width. A shorter length
+    // makes rows overlap, which is legal and is why rows are written apart.
+    let columns = if row_length == 0 {
+        width as usize
+    } else {
+        row_length as usize
+    };
+    let stride = columns.checked_mul(bytes)?.checked_add(alignment - 1)? & !(alignment - 1);
+    let skip_row_bytes = (skip_rows as usize).checked_mul(stride)?;
+    let skip_pixel_bytes = (skip_pixels as usize).checked_mul(bytes)?;
+    let skip = skip_row_bytes.checked_add(skip_pixel_bytes)?;
+    let row_bytes = (width as usize).checked_mul(bytes)?;
+    let last_end = (height as usize - 1)
+        .checked_mul(stride)?
+        .checked_add(skip)?
+        .checked_add(row_bytes)?;
+    // Guard the span a guest can ask for with a few words of state.
+    const LIMIT: usize = 64 * 1024 * 1024;
+    (last_end <= LIMIT).then_some(PixelLayout {
+        row_bytes,
+        stride,
+        skip,
+    })
+}
+
 /// # Safety
 ///
-/// `data` is null or points to a buffer sized for at least tightly packed
-/// `width * height` pixels of `format` and `kind`.
-unsafe fn clear_pixels(width: i32, height: i32, format: u32, kind: u32, data: *mut c_void) {
+/// `data` is null or points to a buffer sized for the confirmed client layout.
+unsafe fn clear_pixels(
+    pack: &PackState,
+    width: i32,
+    height: i32,
+    format: u32,
+    kind: u32,
+    data: *mut c_void,
+) -> Result<(), u32> {
     if data.is_null() || width <= 0 || height <= 0 {
-        return;
+        return Err(INVALID_VALUE);
     }
     let Some(bytes) = pixel_bytes(format, kind) else {
-        return;
+        return Err(INVALID_VALUE);
     };
-    const PIXEL_PACK_BUFFER: u32 = 0x88EB;
-    // When a pixel pack buffer is bound, `data` is a byte offset into the
-    // buffer object rather than a host pointer; never write through it.
-    if state()
-        .bound_buffers
-        .get(&PIXEL_PACK_BUFFER)
-        .copied()
-        .unwrap_or(0)
-        != 0
-    {
-        return;
-    }
-    let Some(total) = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(bytes))
-    else {
-        return;
+    let Some(layout) = pixel_layout(width, height, bytes, pack) else {
+        return Err(INVALID_VALUE);
     };
-    const LIMIT: usize = 64 * 1024 * 1024;
-    if total > LIMIT {
-        return;
+    let base = data.cast::<u8>();
+    for row in 0..height as usize {
+        let start = row
+            .checked_mul(layout.stride)
+            .and_then(|at| at.checked_add(layout.skip))
+            .ok_or(INVALID_VALUE)?;
+        // SAFETY: `start + row_bytes` is inside the span checked above, and
+        // `base` is the guest's buffer of that layout. Padding is not touched.
+        unsafe { base.add(start).write_bytes(0, layout.row_bytes) };
     }
-    // SAFETY: the caller's pixel buffer, as described above.
-    unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, total) };
+    Ok(())
 }
 
 // --- Entry points not specialized elsewhere in the crate. -----------------
@@ -535,13 +759,20 @@ unsafe extern "C" fn attach_shader(program: u32, shader: u32) {
 
 static BIND_BUFFER_ENTRY: Entry<unsafe extern "C" fn(u32, u32)> =
     unsafe { Entry::new(c"glBindBuffer") };
+/// Mirror a buffer binding in the current context, including after a driver
+/// call, so a driverless readback cannot mistake a PBO offset for a pointer.
+fn mirror_buffer_binding(target: u32, buffer: u32) {
+    state().bound_buffers.insert(target, buffer);
+}
+
 unsafe extern "C" fn bind_buffer(target: u32, buffer: u32) {
     if let Some(real) = lookup(&BIND_BUFFER_ENTRY) {
         // SAFETY: the guest's call, passed on.
         unsafe { real(target, buffer) };
+        mirror_buffer_binding(target, buffer);
         return;
     }
-    state().bound_buffers.insert(target, buffer);
+    mirror_buffer_binding(target, buffer);
 }
 
 static BIND_RENDERBUFFER_ENTRY: Entry<unsafe extern "C" fn(u32, u32)> =
@@ -557,14 +788,7 @@ unsafe extern "C" fn bind_renderbuffer(target: u32, renderbuffer: u32) {
     }
 }
 
-static BIND_VERTEX_ARRAY_ENTRY: Entry<unsafe extern "C" fn(u32)> =
-    unsafe { Entry::new(c"glBindVertexArray") };
-unsafe extern "C" fn bind_vertex_array(array: u32) {
-    if let Some(real) = lookup(&BIND_VERTEX_ARRAY_ENTRY) {
-        // SAFETY: the guest's call, passed on.
-        unsafe { real(array) };
-        return;
-    }
+pub(crate) fn bind_vertex_array_software(array: u32) {
     state().vertex_array = array;
 }
 
@@ -575,7 +799,10 @@ unsafe extern "C" fn check_framebuffer_status(target: u32) -> u32 {
         // SAFETY: the guest's call, passed on.
         return unsafe { real(target) };
     }
-    FRAMEBUFFER_COMPLETE
+    // FIXME (ACCURACY): there is no renderer to validate attachments with, so
+    // claiming completeness would let a guest draw into a context that has no
+    // framebuffer at all.
+    FRAMEBUFFER_UNSUPPORTED
 }
 
 static CLIENT_WAIT_SYNC_ENTRY: Entry<unsafe extern "C" fn(*mut c_void, u32, u64) -> u32> =
@@ -600,8 +827,11 @@ unsafe extern "C" fn compile_shader(shader: u32) {
         unsafe { real(shader) };
         return;
     }
+    // FIXME (ACCURACY): no GLSL compiler is available without a driver. Leave
+    // `GL_FALSE` in the query instead of claiming a source that was never
+    // compiled succeeded.
     if let Some(shader) = state().shaders.get_mut(&shader) {
-        shader.compiled = true;
+        shader.compiled = false;
     }
 }
 
@@ -640,13 +870,13 @@ unsafe extern "C" fn create_shader(kind: u32) -> u32 {
 static DELETE_BUFFERS_ENTRY: Entry<unsafe extern "C" fn(i32, *const u32)> =
     unsafe { Entry::new(c"glDeleteBuffers") };
 unsafe extern "C" fn delete_buffers(count: i32, buffers: *const u32) {
+    // Deleting a bound pack buffer also restores the client pointer binding.
+    // SAFETY: the guest's array of `count` names, before the driver can unmap it.
+    unsafe { delete(count, buffers, Object::Buffer) };
     if let Some(real) = lookup(&DELETE_BUFFERS_ENTRY) {
         // SAFETY: the guest's call, passed on.
         unsafe { real(count, buffers) };
-        return;
     }
-    // SAFETY: the guest's array of `count` names.
-    unsafe { delete(count, buffers, Object::Buffer) };
 }
 
 static DELETE_FRAMEBUFFERS_ENTRY: Entry<unsafe extern "C" fn(i32, *const u32)> =
@@ -717,14 +947,10 @@ unsafe extern "C" fn delete_sync(sync: *mut c_void) {
     }
 }
 
-static DELETE_VERTEX_ARRAYS_ENTRY: Entry<unsafe extern "C" fn(i32, *const u32)> =
-    unsafe { Entry::new(c"glDeleteVertexArrays") };
-unsafe extern "C" fn delete_vertex_arrays(count: i32, arrays: *const u32) {
-    if let Some(real) = lookup(&DELETE_VERTEX_ARRAYS_ENTRY) {
-        // SAFETY: the guest's call, passed on.
-        unsafe { real(count, arrays) };
-        return;
-    }
+/// # Safety
+///
+/// `arrays` is null or points to `count` readable names.
+pub(crate) unsafe fn delete_vertex_arrays_software(count: i32, arrays: *const u32) {
     // SAFETY: the guest's array of `count` names.
     unsafe { delete(count, arrays, Object::VertexArray) };
 }
@@ -815,14 +1041,10 @@ unsafe extern "C" fn gen_textures(count: i32, textures: *mut u32) {
     generate(count, textures, Object::Texture);
 }
 
-static GEN_VERTEX_ARRAYS_ENTRY: Entry<unsafe extern "C" fn(i32, *mut u32)> =
-    unsafe { Entry::new(c"glGenVertexArrays") };
-unsafe extern "C" fn gen_vertex_arrays(count: i32, arrays: *mut u32) {
-    if let Some(real) = lookup(&GEN_VERTEX_ARRAYS_ENTRY) {
-        // SAFETY: the guest's call, passed on.
-        unsafe { real(count, arrays) };
-        return;
-    }
+/// # Safety
+///
+/// `arrays` is null or writable for `count` names.
+pub(crate) unsafe fn gen_vertex_arrays_software(count: i32, arrays: *mut u32) {
     generate(count, arrays, Object::VertexArray);
 }
 
@@ -880,11 +1102,16 @@ unsafe extern "C" fn get_attrib_location(program: u32, name: *const c_char) -> i
 
 static GET_ERROR_ENTRY: Entry<unsafe extern "C" fn() -> u32> = unsafe { Entry::new(c"glGetError") };
 unsafe extern "C" fn get_error() -> u32 {
-    if let Some(real) = lookup(&GET_ERROR_ENTRY) {
-        // SAFETY: the guest's call, passed on.
-        return unsafe { real() };
+    // A partial driver can have glGetError but no glReadPixels.
+    let pending = std::mem::take(&mut state().error);
+    if pending != 0 {
+        return pending;
     }
-    0
+    match lookup(&GET_ERROR_ENTRY) {
+        // SAFETY: the guest's call, passed on.
+        Some(real) => unsafe { real() },
+        None => 0,
+    }
 }
 
 static GET_PROGRAMIV_ENTRY: Entry<unsafe extern "C" fn(u32, u32, *mut i32)> =
@@ -949,20 +1176,51 @@ unsafe extern "C" fn link_program(program: u32) {
         unsafe { real(program) };
         return;
     }
+    // FIXME (ACCURACY): a program cannot link without a renderer; report the
+    // failure rather than handing a guest a program that never compiled.
     if let Some(program) = state().programs.get_mut(&program) {
-        program.linked = true;
+        program.linked = false;
     }
 }
 
 static PIXEL_STOREI_ENTRY: Entry<unsafe extern "C" fn(u32, i32)> =
     unsafe { Entry::new(c"glPixelStorei") };
+/// Mirror a driver's PACK setting in the current context.
+fn mirror_pack_param(pname: u32, param: i32) {
+    if matches!(
+        pname,
+        PACK_ALIGNMENT | PACK_ROW_LENGTH | PACK_SKIP_ROWS | PACK_SKIP_PIXELS
+    ) {
+        state().pixel_store.insert(pname, param);
+    }
+}
+
 unsafe extern "C" fn pixel_storei(pname: u32, param: i32) {
     if let Some(real) = lookup(&PIXEL_STOREI_ENTRY) {
         // SAFETY: the guest's call, passed on.
         unsafe { real(pname, param) };
+        mirror_pack_param(pname, param);
         return;
     }
     state().pixel_store.insert(pname, param);
+}
+
+static PIXEL_STOREF_ENTRY: Entry<unsafe extern "C" fn(u32, f32)> =
+    unsafe { Entry::new(c"glPixelStoref") };
+unsafe extern "C" fn pixel_storef(pname: u32, param: f32) {
+    // Integer pixel storage modes round to the nearest integer, not toward zero.
+    let rounded = f64::from(param).round();
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+        set_error(INVALID_VALUE);
+        return;
+    }
+    if let Some(real) = lookup(&PIXEL_STOREF_ENTRY) {
+        // SAFETY: the guest's call, passed on.
+        unsafe { real(pname, param) };
+        mirror_pack_param(pname, rounded as i32);
+    } else {
+        state().pixel_store.insert(pname, rounded as i32);
+    }
 }
 
 static READ_BUFFER_ENTRY: Entry<unsafe extern "C" fn(u32)> = unsafe { Entry::new(c"glReadBuffer") };
@@ -975,8 +1233,7 @@ unsafe extern "C" fn read_buffer(read: u32) {
     state().read_buffer = read;
 }
 
-static READ_PIXELS_ENTRY: Entry<unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void)> =
-    unsafe { Entry::new(c"glReadPixels") };
+static READ_PIXELS_ENTRY: Entry<ReadPixels> = unsafe { Entry::new(c"glReadPixels") };
 unsafe extern "C" fn read_pixels(
     x: i32,
     y: i32,
@@ -986,13 +1243,8 @@ unsafe extern "C" fn read_pixels(
     kind: u32,
     data: *mut c_void,
 ) {
-    if let Some(real) = lookup(&READ_PIXELS_ENTRY) {
-        // SAFETY: the guest's call, passed on.
-        unsafe { real(x, y, width, height, format, kind, data) };
-        return;
-    }
-    // SAFETY: the guest's pixel buffer.
-    unsafe { clear_pixels(width, height, format, kind, data) };
+    // SAFETY: the guest supplies a pixel buffer or PBO offset for this layout.
+    unsafe { PackDriver::current().read_pixels([x, y, width, height], format, kind, data) };
 }
 
 static SCISSOR_ENTRY: Entry<unsafe extern "C" fn(i32, i32, i32, i32)> =
@@ -1171,7 +1423,9 @@ no_op!(
 // --- Helpers shared with the specialized wrappers in surface.rs and profile.rs.
 
 pub(crate) fn bind_texture(target: u32, texture: u32) {
-    state().bound_textures.insert(target, texture);
+    let mut state = state();
+    let unit = state.active_texture;
+    state.bound_textures.insert((unit, target), texture);
 }
 
 /// # Safety
@@ -1202,7 +1456,6 @@ pub fn address(name: &str) -> Option<u64> {
         "glAttachShader" => attach_shader as *const (),
         "glBindBuffer" => bind_buffer as *const (),
         "glBindRenderbuffer" => bind_renderbuffer as *const (),
-        "glBindVertexArray" => bind_vertex_array as *const (),
         "glBlendColor" => blend_color as *const (),
         "glBlendEquation" => blend_equation as *const (),
         "glBlendFunc" => blend_func as *const (),
@@ -1225,7 +1478,6 @@ pub fn address(name: &str) -> Option<u64> {
         "glDeleteRenderbuffers" => delete_renderbuffers as *const (),
         "glDeleteShader" => delete_shader as *const (),
         "glDeleteSync" => delete_sync as *const (),
-        "glDeleteVertexArrays" => delete_vertex_arrays as *const (),
         "glDepthFunc" => depth_func as *const (),
         "glDepthMask" => depth_mask as *const (),
         "glDepthRange" => depth_range as *const (),
@@ -1243,7 +1495,6 @@ pub fn address(name: &str) -> Option<u64> {
         "glGenFramebuffers" => gen_framebuffers as *const (),
         "glGenRenderbuffers" => gen_renderbuffers as *const (),
         "glGenTextures" => gen_textures as *const (),
-        "glGenVertexArrays" => gen_vertex_arrays as *const (),
         "glGetActiveAttrib" => get_active_attrib as *const (),
         "glGetActiveUniform" => get_active_uniform as *const (),
         "glGetAttribLocation" => get_attrib_location as *const (),
@@ -1254,6 +1505,7 @@ pub fn address(name: &str) -> Option<u64> {
         "glIsEnabled" => is_enabled as *const (),
         "glIsSync" => is_sync as *const (),
         "glLinkProgram" => link_program as *const (),
+        "glPixelStoref" => pixel_storef as *const (),
         "glPixelStorei" => pixel_storei as *const (),
         "glReadBuffer" => read_buffer as *const (),
         "glReadPixels" => read_pixels as *const (),
@@ -1347,7 +1599,7 @@ mod tests {
             let renderbuffer = name[0];
             gen_textures(1, name.as_mut_ptr());
             let texture = name[0];
-            gen_vertex_arrays(1, name.as_mut_ptr());
+            gen_vertex_arrays_software(1, name.as_mut_ptr());
             let vertex_array = name[0];
 
             {
@@ -1360,7 +1612,7 @@ mod tests {
 
             delete_framebuffers(1, &framebuffer);
             delete_renderbuffers(1, &renderbuffer);
-            delete_vertex_arrays(1, &vertex_array);
+            delete_vertex_arrays_software(1, &vertex_array);
             delete_textures(1, &texture);
             let state = state();
             assert!(state.framebuffers.is_empty());
@@ -1391,11 +1643,11 @@ mod tests {
             get_integerv(MAX_TEXTURE_SIZE, &mut out[0]);
             assert_eq!(out[0], 16384);
             get_integerv(MAJOR_VERSION, &mut out[0]);
-            assert_eq!(out[0], 4);
+            assert_eq!(out[0], 0, "no driver means no GL version");
             get_integerv(MINOR_VERSION, &mut out[0]);
-            assert_eq!(out[0], 1);
+            assert_eq!(out[0], 0);
             get_integerv(CONTEXT_PROFILE_MASK, &mut out[0]);
-            assert_eq!(out[0], CONTEXT_CORE_PROFILE_BIT);
+            assert_eq!(out[0], 0, "no driver means no core profile");
             get_integerv(0xdead_beef, &mut out[0]);
             assert_eq!(out[0], 0);
 
@@ -1433,7 +1685,7 @@ mod tests {
             bind_texture(TEXTURE_2D, textures[0]);
             bind_texture(TEXTURE_RECTANGLE, textures[1]);
             bind_renderbuffer(RENDERBUFFER, 42);
-            bind_vertex_array(5);
+            bind_vertex_array_software(5);
             bind_framebuffer(FRAMEBUFFER, 3);
             active_texture(0x84C1);
 
@@ -1441,7 +1693,13 @@ mod tests {
             get_integerv(ELEMENT_ARRAY_BUFFER_BINDING, &mut out[1]);
             get_integerv(TEXTURE_BINDING_2D, &mut out[2]);
             get_integerv(TEXTURE_BINDING_RECTANGLE, &mut out[3]);
+            // Active texture is now unit 1, which has no textures bound yet.
+            assert_eq!(out, [7, 9, 0, 0]);
+            active_texture(0x84C0);
+            get_integerv(TEXTURE_BINDING_2D, &mut out[2]);
+            get_integerv(TEXTURE_BINDING_RECTANGLE, &mut out[3]);
             assert_eq!(out, [7, 9, textures[0] as i32, textures[1] as i32]);
+            active_texture(0x84C1);
 
             get_integerv(RENDERBUFFER_BINDING, &mut out[0]);
             get_integerv(VERTEX_ARRAY_BINDING, &mut out[1]);
@@ -1470,14 +1728,14 @@ mod tests {
 
             // Deleting the bound vertex array resets the binding.
             let vertex_array = 5_u32;
-            delete_vertex_arrays(1, &vertex_array);
+            delete_vertex_arrays_software(1, &vertex_array);
             get_integerv(VERTEX_ARRAY_BINDING, &mut out[0]);
             assert_eq!(out[0], 0);
         }
     }
 
     #[test]
-    fn shaders_and_programs_link_in_software() {
+    fn shaders_and_programs_report_no_link_in_software() {
         let _guard = fresh();
         // SAFETY: the wrappers write only through pointers this test owns.
         unsafe {
@@ -1492,16 +1750,16 @@ mod tests {
 
             let mut answer = [0_i32; 1];
             get_shaderiv(shader, COMPILE_STATUS, answer.as_mut_ptr());
-            assert_eq!(answer[0], 1);
+            assert_eq!(answer[0], 0);
             get_shaderiv(shader, SHADER_TYPE, answer.as_mut_ptr());
             assert_eq!(answer[0], 0x8B31);
             get_shaderiv(shader, INFO_LOG_LENGTH, answer.as_mut_ptr());
             assert_eq!(answer[0], 0);
 
             get_programiv(program, LINK_STATUS, answer.as_mut_ptr());
-            assert_eq!(answer[0], 1);
+            assert_eq!(answer[0], 0);
             get_programiv(program, VALIDATE_STATUS, answer.as_mut_ptr());
-            assert_eq!(answer[0], 1);
+            assert_eq!(answer[0], 0);
             get_programiv(program, ATTACHED_SHADERS, answer.as_mut_ptr());
             assert_eq!(answer[0], 1);
             get_programiv(program, ACTIVE_UNIFORMS, answer.as_mut_ptr());
@@ -1560,7 +1818,10 @@ mod tests {
         // SAFETY: no pointers are passed here.
         unsafe {
             assert_eq!(get_error(), 0);
-            assert_eq!(check_framebuffer_status(FRAMEBUFFER), FRAMEBUFFER_COMPLETE);
+            assert_eq!(
+                check_framebuffer_status(FRAMEBUFFER),
+                FRAMEBUFFER_UNSUPPORTED
+            );
             assert_eq!(is_enabled(0x0BE2), 0);
             enable(0x0BE2);
             assert_eq!(is_enabled(0x0BE2), 1);
@@ -1649,6 +1910,337 @@ mod tests {
     }
 
     #[test]
+    fn read_pixels_honours_pack_layout_and_refuses_unsafe_state() {
+        let _guard = fresh();
+        // SAFETY: the pixel buffers are this test's own arrays.
+        unsafe {
+            // Four-byte alignment pads two valid bytes out to a four-byte
+            // stride; one skipped row and one skipped pixel shift the start.
+            pixel_storei(PACK_ALIGNMENT, 4);
+            pixel_storei(PACK_ROW_LENGTH, 2);
+            pixel_storei(PACK_SKIP_ROWS, 1);
+            pixel_storei(PACK_SKIP_PIXELS, 1);
+            let mut pixels = [0xAA_u8; 16];
+            read_pixels(
+                0,
+                0,
+                2,
+                2,
+                0x1903,
+                0x1401,
+                pixels.as_mut_ptr().cast::<c_void>(),
+            );
+            assert_eq!(&pixels[..5], &[0xAA; 5]);
+            assert_eq!(&pixels[5..7], &[0; 2]);
+            assert_eq!(&pixels[7..9], &[0xAA; 2]);
+            assert_eq!(&pixels[9..11], &[0; 2]);
+            assert_eq!(&pixels[11..], &[0xAA; 5]);
+
+            // A row length shorter than the read makes rows overlap. Only
+            // valid pixels are written, and the last row stays inside.
+            pixel_storei(PACK_ALIGNMENT, 1);
+            pixel_storei(PACK_ROW_LENGTH, 1);
+            pixel_storei(PACK_SKIP_ROWS, 0);
+            pixel_storei(PACK_SKIP_PIXELS, 0);
+            let mut overlap = [0xAA_u8; 8];
+            read_pixels(
+                0,
+                0,
+                3,
+                3,
+                0x1903,
+                0x1401,
+                overlap.as_mut_ptr().cast::<c_void>(),
+            );
+            assert_eq!(&overlap[..5], &[0; 5]);
+            assert_eq!(&overlap[5..], &[0xAA; 3]);
+
+            // An alignment no GL accepts raises an error and writes nothing.
+            pixel_storei(PACK_ALIGNMENT, 3);
+            let mut untouched = [0x55_u8; 8];
+            read_pixels(
+                0,
+                0,
+                1,
+                1,
+                0x1908,
+                0x1401,
+                untouched.as_mut_ptr().cast::<c_void>(),
+            );
+            assert_eq!(untouched, [0x55; 8]);
+            assert_eq!(get_error(), INVALID_VALUE);
+            assert_eq!(get_error(), 0, "glGetError clears the error flag");
+
+            // A bound pixel pack buffer makes `data` an offset, not a pointer.
+            pixel_storei(PACK_ALIGNMENT, 4);
+            pixel_storei(PACK_ROW_LENGTH, 0);
+            bind_buffer(PIXEL_PACK_BUFFER, 7);
+            let mut offset = [0xAA_u8; 8];
+            read_pixels(
+                0,
+                0,
+                1,
+                1,
+                0x1908,
+                0x1401,
+                offset.as_mut_ptr().cast::<c_void>(),
+            );
+            assert_eq!(offset, [0xAA; 8]);
+            assert_eq!(get_error(), INVALID_OPERATION);
+            bind_buffer(PIXEL_PACK_BUFFER, 0);
+            read_pixels(
+                0,
+                0,
+                1,
+                1,
+                0x1908,
+                0x1401,
+                offset.as_mut_ptr().cast::<c_void>(),
+            );
+            assert_eq!(&offset[..4], &[0; 4]);
+        }
+    }
+
+    #[test]
+    fn float_pixel_store_changes_the_readback_layout() {
+        let _guard = fresh();
+        let mut pixels = [0xAA_u8; 8];
+        unsafe {
+            pixel_storef(PACK_ALIGNMENT, 1.0);
+            pixel_storef(PACK_ROW_LENGTH, 2.8);
+            pixel_storef(PACK_SKIP_PIXELS, 0.75);
+            read_pixels(0, 0, 1, 2, 0x1903, 0x1401, pixels.as_mut_ptr().cast());
+            assert_eq!(get_error(), 0);
+        }
+        assert_eq!(pixels, [0xAA, 0, 0xAA, 0xAA, 0, 0xAA, 0xAA, 0xAA]);
+    }
+
+    #[test]
+    fn partial_or_inconsistent_pack_driver_never_writes_client_memory() {
+        let _guard = fresh();
+        unsafe extern "C" fn defaults(name: u32, out: *mut i32) {
+            unsafe { out.write(if name == PACK_ALIGNMENT { 4 } else { 0 }) };
+        }
+        unsafe extern "C" fn bound(name: u32, out: *mut i32) {
+            if name == PIXEL_PACK_BUFFER_BINDING {
+                unsafe { out.write(1) };
+            } else {
+                unsafe { defaults(name, out) };
+            }
+        }
+        unsafe extern "C" fn unanswered(_: u32, _: *mut i32) {}
+        unsafe extern "C" fn real(
+            _: i32,
+            _: i32,
+            _: i32,
+            _: i32,
+            _: u32,
+            _: u32,
+            data: *mut c_void,
+        ) {
+            // Mark a forwarded call, even when the argument represents an offset.
+            unsafe { data.cast::<u8>().write(0xBB) };
+        }
+        let complete = PackDriver {
+            open: true,
+            logical: true,
+            native: true,
+            bind: true,
+            delete: true,
+            store_i: true,
+            store_f: true,
+            get: Some(defaults),
+            read: None,
+        };
+        let read = |driver: PackDriver, pixels: &mut [u8; 8]| unsafe {
+            driver.read_pixels([0, 0, 1, 1], 0x1908, 0x1401, pixels.as_mut_ptr().cast());
+            get_error()
+        };
+        let mut pixels = [0xAA; 8];
+        for driver in [
+            PackDriver {
+                get: None,
+                ..complete
+            },
+            PackDriver {
+                bind: false,
+                ..complete
+            },
+            PackDriver {
+                store_f: false,
+                ..complete
+            },
+            PackDriver {
+                store_i: false,
+                ..complete
+            },
+            PackDriver {
+                native: false,
+                ..complete
+            },
+            PackDriver {
+                get: Some(bound),
+                ..complete
+            },
+            PackDriver {
+                get: Some(unanswered),
+                ..complete
+            },
+        ] {
+            for read_fn in [None, Some(real as ReadPixels)] {
+                let driver = PackDriver {
+                    read: read_fn,
+                    ..driver
+                };
+                assert_eq!(read(driver, &mut pixels), INVALID_OPERATION);
+                assert_eq!(pixels, [0xAA; 8]);
+            }
+        }
+        let forwarding = PackDriver {
+            read: Some(real),
+            ..complete
+        };
+        mirror_pack_param(PACK_ALIGNMENT, 1);
+        for driver in [complete, forwarding] {
+            assert_eq!(read(driver, &mut pixels), INVALID_OPERATION);
+            assert_eq!(pixels, [0xAA; 8]);
+        }
+        mirror_pack_param(PACK_ALIGNMENT, 4);
+        mirror_buffer_binding(PIXEL_PACK_BUFFER, 7);
+        assert_eq!(read(forwarding, &mut pixels), INVALID_OPERATION);
+        let with_pbo = PackDriver {
+            get: Some(bound),
+            ..forwarding
+        };
+        assert_eq!(read(with_pbo, &mut pixels), INVALID_OPERATION);
+        assert_eq!(pixels, [0xAA; 8]);
+        mirror_buffer_binding(PIXEL_PACK_BUFFER, 1);
+        assert_eq!(read(with_pbo, &mut pixels), 0);
+        assert_eq!(pixels[0], 0xBB);
+        mirror_buffer_binding(PIXEL_PACK_BUFFER, 0);
+        assert_eq!(read(complete, &mut pixels), 0);
+        assert_eq!(&pixels[..4], &[0; 4]);
+        assert_eq!(read(forwarding, &mut pixels), 0);
+        assert_eq!(pixels[0], 0xBB);
+    }
+
+    #[test]
+    fn driver_state_sync_drives_driverless_readback() {
+        let _guard = fresh();
+        // SAFETY: the pixel buffer is this test's own array.
+        unsafe {
+            // The same mirroring used after a driver call must be honoured by
+            // a fallback readback in that context.
+            mirror_pack_param(PACK_ALIGNMENT, 1);
+            mirror_pack_param(PACK_ROW_LENGTH, 2);
+            let mut pixels = [0xAA_u8; 4];
+            read_pixels(
+                0,
+                0,
+                1,
+                1,
+                0x1903,
+                0x1401,
+                pixels.as_mut_ptr().cast::<c_void>(),
+            );
+            assert_eq!(pixels, [0, 0xAA, 0xAA, 0xAA]);
+            assert_eq!(get_error(), 0);
+
+            mirror_pack_param(PACK_ALIGNMENT, 3);
+            let mut untouched = [0x55_u8; 4];
+            read_pixels(
+                0,
+                0,
+                1,
+                1,
+                0x1908,
+                0x1401,
+                untouched.as_mut_ptr().cast::<c_void>(),
+            );
+            assert_eq!(untouched, [0x55; 4]);
+            assert_eq!(get_error(), INVALID_VALUE);
+
+            mirror_buffer_binding(PIXEL_PACK_BUFFER, 9);
+            read_pixels(
+                0,
+                0,
+                1,
+                1,
+                0x1908,
+                0x1401,
+                untouched.as_mut_ptr().cast::<c_void>(),
+            );
+            assert_eq!(untouched, [0x55; 4]);
+            assert_eq!(get_error(), INVALID_OPERATION);
+        }
+    }
+
+    #[test]
+    fn destroy_context_state_clears_the_mirror_for_that_address() {
+        let _guard = fresh();
+        // SAFETY: no arguments; the mirror uses the current context key.
+        let ctx = unsafe { appkit::opengl::CGLGetCurrentContext() };
+        *state() = State::new();
+        // SAFETY: no pointers are read or written by these state updates.
+        unsafe {
+            pixel_storei(PACK_ALIGNMENT, 1);
+            bind_buffer(PIXEL_PACK_BUFFER, 7);
+        }
+        let before = state().pixel_store.get(&PACK_ALIGNMENT).copied();
+        assert_eq!(before, Some(1));
+        assert_eq!(state().bound_buffers.get(&PIXEL_PACK_BUFFER), Some(&7));
+
+        crate::destroy_context_state(ctx);
+        assert_eq!(state().pixel_store.get(&PACK_ALIGNMENT), None);
+        assert_eq!(state().bound_buffers.get(&PIXEL_PACK_BUFFER), None);
+    }
+
+    #[test]
+    fn texture_bindings_are_per_unit_and_target() {
+        let _guard = fresh();
+        // SAFETY: the wrappers write only through pointers this test owns.
+        unsafe {
+            let mut names = [0_u32; 2];
+            gen_textures(2, names.as_mut_ptr());
+            let mut out = [0_i32; 1];
+
+            bind_texture(TEXTURE_2D, names[0]);
+            active_texture(TEXTURE0 + 1);
+            get_integerv(TEXTURE_BINDING_2D, out.as_mut_ptr());
+            assert_eq!(out[0], 0, "unit 1 has no binding yet");
+            bind_texture(TEXTURE_2D, names[1]);
+            get_integerv(TEXTURE_BINDING_2D, out.as_mut_ptr());
+            assert_eq!(out[0], names[1] as i32);
+
+            active_texture(TEXTURE0);
+            get_integerv(TEXTURE_BINDING_2D, out.as_mut_ptr());
+            assert_eq!(out[0], names[0] as i32);
+            // Deleting on one unit must clear that unit's binding only.
+            delete_textures(1, names.as_ptr().add(1));
+            active_texture(TEXTURE0 + 1);
+            get_integerv(TEXTURE_BINDING_2D, out.as_mut_ptr());
+            assert_eq!(out[0], 0);
+            active_texture(TEXTURE0);
+            get_integerv(TEXTURE_BINDING_2D, out.as_mut_ptr());
+            assert_eq!(out[0], names[0] as i32);
+        }
+    }
+
+    #[test]
+    fn software_vertex_arrays_round_trip() {
+        let _guard = fresh();
+        // SAFETY: the wrappers write only through pointers this test owns.
+        unsafe {
+            let mut names = [0_u32; 2];
+            gen_vertex_arrays_software(2, names.as_mut_ptr());
+            assert!(names.iter().all(|&name| name != 0));
+            assert!(state().vertex_arrays.contains(&names[0]));
+            delete_vertex_arrays_software(1, names.as_ptr());
+            assert!(!state().vertex_arrays.contains(&names[0]));
+        }
+    }
+
+    #[test]
     fn no_op_entries_accept_calls_without_a_driver() {
         let _guard = fresh();
         // SAFETY: pointer arguments are null and the driverless path never
@@ -1708,7 +2300,6 @@ mod tests {
             "glAttachShader",
             "glBindBuffer",
             "glBindRenderbuffer",
-            "glBindVertexArray",
             "glBlendColor",
             "glBlendEquation",
             "glBlendFunc",
@@ -1731,7 +2322,6 @@ mod tests {
             "glDeleteRenderbuffers",
             "glDeleteShader",
             "glDeleteSync",
-            "glDeleteVertexArrays",
             "glDepthFunc",
             "glDepthMask",
             "glDepthRange",
@@ -1749,7 +2339,6 @@ mod tests {
             "glGenFramebuffers",
             "glGenRenderbuffers",
             "glGenTextures",
-            "glGenVertexArrays",
             "glGetActiveAttrib",
             "glGetActiveUniform",
             "glGetAttribLocation",
@@ -1760,6 +2349,7 @@ mod tests {
             "glIsEnabled",
             "glIsSync",
             "glLinkProgram",
+            "glPixelStoref",
             "glPixelStorei",
             "glReadBuffer",
             "glReadPixels",

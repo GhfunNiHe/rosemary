@@ -65,7 +65,7 @@ fn write(object: CFTypeRef, out: &mut Vec<u8>, options: usize, depth: usize) -> 
         if let Some(array) = corefoundation::collections::array_view(object) {
             return write_array(array.values, out, options, depth);
         }
-        if let Some(dictionary) = corefoundation::collections::dictionary(object) {
+        if let Some(dictionary) = corefoundation::collections::dictionary_view(object) {
             return write_dictionary(dictionary.entries(), out, options, depth);
         }
     }
@@ -465,7 +465,7 @@ fn is_container(object: CFTypeRef) -> bool {
     // SAFETY: a live object; both accessors are type-checked.
     unsafe {
         corefoundation::collections::array_view(object).is_some()
-            || corefoundation::collections::dictionary(object).is_some()
+            || corefoundation::collections::dictionary_view(object).is_some()
     }
 }
 

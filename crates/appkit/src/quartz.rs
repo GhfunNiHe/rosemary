@@ -71,10 +71,8 @@ pub(crate) struct GState {
     pub ctm: CGAffineTransform,
     pub fill: Ink,
     pub stroke: Ink,
-    /// The components a colour set with `CGContextSetFillColor` has, from the
-    /// last colour space set: 3 for RGB, 1 for gray, 0 for patterns.
-    pub fill_components: usize,
-    pub stroke_components: usize,
+    pub fill_space: crate::graphics::PaintSpace,
+    pub stroke_space: crate::graphics::PaintSpace,
     pub alpha: f64,
     pub blend: sk::BlendMode,
     pub quality: sk::FilterQuality,
@@ -97,8 +95,8 @@ impl Default for GState {
             ctm: IDENTITY,
             fill: Ink::Color([0.0, 0.0, 0.0, 1.0]),
             stroke: Ink::Color([0.0, 0.0, 0.0, 1.0]),
-            fill_components: 3,
-            stroke_components: 3,
+            fill_space: crate::graphics::PaintSpace::Color(3),
+            stroke_space: crate::graphics::PaintSpace::Color(3),
             alpha: 1.0,
             blend: sk::BlendMode::SourceOver,
             quality: sk::FilterQuality::Bilinear,
@@ -625,6 +623,10 @@ pub(crate) fn source_for(ink: &Ink, state: &GState, frame: &Frame) -> Option<Sou
     match ink {
         Ink::Color([r, g, b, a]) => Some(Source::Solid([*r, *g, *b, a * state.alpha])),
         Ink::Pattern(pattern, rgba) => {
+            let opacity = rgba[3].clamp(0.0, 1.0) * state.alpha;
+            if !opacity.is_finite() || opacity <= 0.0 {
+                return None;
+            }
             let (phase_x, phase_y) = state.pattern_phase;
             let placed = crate::cgpaint::pattern_matrix(pattern.0)?.then(CGAffineTransform {
                 tx: phase_x,
@@ -643,7 +645,7 @@ pub(crate) fn source_for(ink: &Ink, state: &GState, frame: &Frame) -> Option<Sou
                 to_device: tile.to_pattern.then(pattern_to_device),
                 spread: sk::SpreadMode::Repeat,
                 quality: state.quality,
-                opacity: state.alpha as f32,
+                opacity: opacity as f32,
             })
         }
     }
@@ -809,8 +811,12 @@ pub(crate) fn stroke(context: CFTypeRef, path: &Elements) {
         let style = stroke_style(&state.line);
         let transform = geometry.sk();
         let clip = clip_for(&state, pixmap.width(), pixmap.height());
-        match clip.is_some() && !clips_by_scaling_source(paint.blend_mode) {
-            // The outline, filled, so `fill_clipped` can honour the clip.
+        let use_outline = (clip.is_some() && !clips_by_scaling_source(paint.blend_mode))
+            || pixmap.width() <= 2
+            || pixmap.height() <= 2;
+        match use_outline {
+            // The outline, filled, so `fill_clipped` can honour the clip and avoid
+            // tiny-skia's hairline `clip.inset(1, 1)` returning None on <=2px targets.
             true => {
                 let scale = sk::PathStroker::compute_resolution_scale(&transform);
                 let dashed = match &style.dash {

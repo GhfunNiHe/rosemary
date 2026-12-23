@@ -1024,9 +1024,44 @@ impl Drop for ThreadBinding {
     fn drop(&mut self) {
         let receiver = self.0.replace(std::ptr::null_mut());
         if !receiver.is_null() {
+            let _ = CURRENT.try_with(|current| {
+                if current.get() == receiver {
+                    current.set(std::ptr::null_mut());
+                }
+            });
+            let _ = LINGERING.try_with(|lingering| {
+                if lingering.get() == receiver {
+                    lingering.set(std::ptr::null_mut());
+                }
+            });
             let_go(receiver);
+            objc::arc::release(receiver);
         }
     }
+}
+
+/// Retain `receiver` for this thread's native GL binding until [`let_go`]
+/// releases it, keeping active and lingering bindings valid across destruction.
+fn set_binding(receiver: Id) {
+    BINDING.with(|binding| {
+        let previous = binding.0.get();
+        if previous == receiver {
+            return;
+        }
+        if !receiver.is_null() {
+            objc::arc::retain(receiver);
+        }
+        binding.0.set(receiver);
+        if !previous.is_null() {
+            objc::arc::release(previous);
+        }
+    });
+}
+
+fn take_binding() -> Id {
+    BINDING
+        .try_with(|binding| binding.0.replace(std::ptr::null_mut()))
+        .unwrap_or(std::ptr::null_mut())
 }
 
 thread_local! {
@@ -1124,16 +1159,47 @@ pub(crate) fn retired_drawable_count_for_tests() -> usize {
         .len()
 }
 
+fn take_bound_locked(
+    bound: &mut Vec<(std::thread::ThreadId, usize, usize)>,
+    thread: std::thread::ThreadId,
+) -> Vec<Id> {
+    let mut removed = Vec::new();
+    let mut i = 0;
+    while i < bound.len() {
+        if bound[i].0 == thread {
+            let (_, _, context) = bound.swap_remove(i);
+            removed.push(context as Id);
+        } else {
+            i += 1;
+        }
+    }
+    removed
+}
+
+fn release_bound_contexts(contexts: Vec<Id>) {
+    for context in contexts {
+        if !context.is_null() {
+            objc::arc::release(context);
+        }
+    }
+}
+
 /// Record a completed native binding while the retirement gate is held.
+/// Retains `receiver` for the `BOUND` entry and returns replaced contexts to
+/// release after dropping `BOUND`.
 fn note_bound_locked(
     bound: &mut Vec<(std::thread::ThreadId, usize, usize)>,
     receiver: Id,
     window: sdl3::Window,
-) {
+) -> Vec<Id> {
     let me = std::thread::current().id();
-    bound.retain(|(thread, _, _)| *thread != me);
+    if !receiver.is_null() {
+        objc::arc::retain(receiver);
+    }
+    let removed = take_bound_locked(bound, me);
     bound.push((me, window as usize, receiver as usize));
     release_retired_drawables(me, Some(window as usize));
+    removed
 }
 
 /// Native binding and publication must be indivisible to a family retirement.
@@ -1142,15 +1208,19 @@ fn bind_native_context(
     window: sdl3::Window,
     native: sdl3::GlContext,
 ) -> Option<bool> {
-    let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
-    let already =
-        sdl3::video::gl_current_context() == native && sdl3::video::gl_current_window() == window;
-    if !already && !sdl3::video::gl_make_current(window, native) {
-        return None;
-    }
-    #[cfg(test)]
-    pause_native_bind_for_test(window);
-    note_bound_locked(&mut bound, receiver, window);
+    let (already, removed) = {
+        let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        let already = sdl3::video::gl_current_context() == native
+            && sdl3::video::gl_current_window() == window;
+        if !already && !sdl3::video::gl_make_current(window, native) {
+            return None;
+        }
+        #[cfg(test)]
+        pause_native_bind_for_test(window);
+        let removed = note_bound_locked(&mut bound, receiver, window);
+        (already, removed)
+    };
+    release_bound_contexts(removed);
     Some(already)
 }
 
@@ -1238,8 +1308,9 @@ pub(crate) fn popup_rehomed(old: sdl3::Window, new: sdl3::Window) {
         return;
     };
     if sdl3::video::gl_make_current(new, native) {
-        note_bound_locked(&mut bound, receiver, new);
+        let removed = note_bound_locked(&mut bound, receiver, new);
         drop(bound);
+        release_bound_contexts(removed);
         restore_popup_swap_interval(receiver, native, new);
         chrome_blit::fit_viewport(drawable_window(context_of(receiver)), new, native);
     } else {
@@ -1289,14 +1360,35 @@ fn restore_current_drawable(receiver: Id) {
     }
 }
 
-/// Unbind whatever SDL has current on this thread.
-fn unbind_here() {
+#[cfg(test)]
+thread_local! {
+    static TEST_FAIL_UNBIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Unbind whatever SDL has current on this thread, returning any `BOUND`
+/// context references removed so the caller can release them with locks free.
+fn unbind_here_collecting() -> Vec<Id> {
     let me = std::thread::current().id();
     let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
-    if sdl3::video::gl_make_current(std::ptr::null_mut(), std::ptr::null_mut()) {
-        bound.retain(|(thread, _, _)| *thread != me);
+    #[cfg(test)]
+    let forced_failure = TEST_FAIL_UNBIND.with(|flag| flag.get());
+    #[cfg(not(test))]
+    let forced_failure = false;
+    if !forced_failure
+        && (sdl3::video::gl_make_current(std::ptr::null_mut(), std::ptr::null_mut())
+            || sdl3::video::gl_current_context().is_null())
+    {
+        let removed = take_bound_locked(&mut bound, me);
         release_retired_drawables(me, None);
+        removed
+    } else {
+        Vec::new()
     }
+}
+
+/// Unbind whatever SDL has current on this thread.
+fn unbind_here() {
+    release_bound_contexts(unbind_here_collecting());
 }
 
 /// Wait for any other thread that has `window` bound through a context other
@@ -1306,43 +1398,55 @@ fn unbind_here() {
 /// by name if the other thread still has it.
 fn claim_window(receiver: Id, window: sdl3::Window) {
     let me = std::thread::current().id();
-    let holder = BOUND
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(thread, held, context)| {
-            *thread != me && *held == window as usize && *context != receiver as usize
-        })
-        .map(|(thread, _, context)| (*thread, *context as Id));
+    let holder = {
+        let bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        bound
+            .iter()
+            .find(|(thread, held, context)| {
+                *thread != me && *held == window as usize && *context != receiver as usize
+            })
+            .map(|(thread, _, context)| {
+                let context = *context as Id;
+                objc::arc::retain(context);
+                (*thread, context)
+            })
+    };
     let Some((thread, context)) = holder else {
         return;
     };
-    let cell = shared_of(context_of(context));
-    let mut state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
-    if state.owner != Some(thread) {
-        return;
+    {
+        let cell = shared_of(context_of(context));
+        let mut state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owner == Some(thread) {
+            state.set_wanted(true);
+            let (mut state, wait) = cell
+                .released
+                .wait_timeout_while(state, HANDOFF, |state| state.owner == Some(thread))
+                .unwrap_or_else(|e| e.into_inner());
+            if wait.timed_out() {
+                state.set_wanted(false);
+            }
+        }
     }
-    state.set_wanted(true);
-    let (mut state, wait) = cell
-        .released
-        .wait_timeout_while(state, HANDOFF, |state| state.owner == Some(thread))
-        .unwrap_or_else(|e| e.into_inner());
-    if wait.timed_out() {
-        state.set_wanted(false);
-    }
+    objc::arc::release(context);
 }
 
 /// Unbind whatever SDL has current on this thread, and give `receiver`'s SDL
 /// context back if this thread held it, waking a thread waiting for it.
 fn let_go(receiver: Id) {
     unbind_here();
-    let _ = BINDING.try_with(|binding| binding.0.set(std::ptr::null_mut()));
-    let cell = shared_of(context_of(receiver));
-    let mut state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
-    if state.owner == Some(std::thread::current().id()) {
-        state.owner = None;
-        state.set_wanted(false);
-        cell.released.notify_all();
+    let held = take_binding();
+    {
+        let cell = shared_of(context_of(receiver));
+        let mut state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owner == Some(std::thread::current().id()) {
+            state.owner = None;
+            state.set_wanted(false);
+            cell.released.notify_all();
+        }
+    }
+    if !held.is_null() {
+        objc::arc::release(held);
     }
 }
 
@@ -1429,17 +1533,24 @@ pub fn release_for_other_threads() {
     if receiver.is_null() {
         return;
     }
-    let cell = shared_of(context_of(receiver));
-    let mut state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
-    if !state.wanted || state.owner != Some(std::thread::current().id()) {
-        return;
+    let (held, removed) = {
+        let cell = shared_of(context_of(receiver));
+        let mut state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.wanted || state.owner != Some(std::thread::current().id()) {
+            return;
+        }
+        let removed = unbind_here_collecting();
+        let held = take_binding();
+        state.owner = None;
+        state.set_wanted(false);
+        CURRENT.set(std::ptr::null_mut());
+        cell.released.notify_all();
+        (held, removed)
+    };
+    release_bound_contexts(removed);
+    if !held.is_null() {
+        objc::arc::release(held);
     }
-    unbind_here();
-    BINDING.with(|binding| binding.0.set(std::ptr::null_mut()));
-    state.owner = None;
-    state.set_wanted(false);
-    CURRENT.set(std::ptr::null_mut());
-    cell.released.notify_all();
 }
 
 /// The idle hook: a guest thread is about to sleep, block or yield.
@@ -1571,7 +1682,7 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
     drop(state);
 
     CURRENT.set(receiver);
-    BINDING.with(|binding| binding.0.set(receiver));
+    set_binding(receiver);
 }
 
 /// `ROSEMARY_GL_DEBUG`: report every message the GL driver has about the calls
@@ -1652,6 +1763,27 @@ unsafe extern "C" fn cgl_context(receiver: Id, _sel: Sel) -> CGLContextObj {
 /// Only handles this implementation published may reach its SDL contexts.
 static HANDLES: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
     std::sync::Mutex::new(None);
+
+/// Optional teardown hook installed by `opengl` so per-context GL mirrors are
+/// dropped when a context is destroyed or deallocated.
+static CONTEXT_DESTROY_HOOK: std::sync::Mutex<Option<fn(*mut c_void)>> =
+    std::sync::Mutex::new(None);
+
+/// Register the callback run when a context handle is destroyed.
+pub fn register_context_destroy_hook(hook: fn(*mut c_void)) {
+    *CONTEXT_DESTROY_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+fn notify_context_destroyed(ctx: *mut c_void) {
+    let hook = *CONTEXT_DESTROY_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(hook) = hook {
+        hook(ctx);
+    }
+}
 
 fn handle_out(receiver: Id) -> CGLContextObj {
     HANDLES
@@ -2045,8 +2177,20 @@ pub unsafe extern "C" fn CGLDestroyContext(ctx: CGLContextObj) -> i32 {
     if let Some(live) = HANDLES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         live.remove(&(ctx as usize));
     }
+    notify_context_destroyed(ctx);
     objc::arc::release(receiver);
     0
+}
+
+unsafe extern "C" fn context_dealloc(receiver: Id, _sel: Sel) {
+    if let Some(live) = HANDLES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        live.remove(&(receiver as usize));
+    }
+    if CURRENT.get() == receiver {
+        CURRENT.set(std::ptr::null_mut());
+    }
+    notify_context_destroyed(receiver.cast());
+    objc::arc::finalize(receiver);
 }
 
 /// `void CGLReleaseContext(CGLContextObj)`.
@@ -2428,6 +2572,7 @@ pub(crate) fn install() {
         "flushBuffer" => flush_buffer, c"v16@0:8";
         "update" => update, c"v16@0:8";
         "setValues:forParameter:" => set_values, c"v32@0:8^i16q24";
+        "dealloc" => context_dealloc, c"v16@0:8";
     });
 
     let view = objc::class::lookup(c"NSOpenGLView").expect("declared before its methods");
@@ -3267,6 +3412,81 @@ mod tests {
         assert!(unsafe { CGLGetCurrentContext() }.is_null());
         assert!(CURRENT.get().is_null());
         LINGERING.set(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn lingering_binding_keeps_destroyed_context_alive_until_released() {
+        // Exercise: make current -> CGLSetCurrentContext(NULL) (lingering) ->
+        // CGLDestroyContext (last external reference) -> idle / thread exit.
+        for exit_via_thread in [false, true] {
+            let worker = std::thread::spawn(move || {
+                let receiver = test_context();
+                CURRENT.set(receiver);
+                set_binding(receiver);
+                let handle = handle_out(receiver);
+                unsafe {
+                    CGLSetCurrentContext(std::ptr::null_mut());
+                    assert_eq!(LINGERING.get(), receiver);
+                    assert_eq!(CGLDestroyContext(handle), 0);
+                }
+                assert_eq!(handle_in(handle), None);
+                if !exit_via_thread {
+                    going_idle(darwin::idle::Idle::Wait);
+                    assert!(LINGERING.get().is_null());
+                }
+                // On `exit_via_thread`, `ThreadBinding::drop` runs `let_go`
+                // and releases the final retained binding without UAF.
+            });
+            worker.join().expect("thread exits cleanly without UAF");
+        }
+    }
+
+    #[test]
+    fn bound_entry_retains_context_when_unbind_fails() {
+        let fake_window_addr = 0x1234usize;
+        let fake_window = fake_window_addr as sdl3::Window;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let receiver = test_context();
+            let worker_id = std::thread::current().id();
+            CURRENT.set(receiver);
+            set_binding(receiver);
+            let removed = {
+                let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+                note_bound_locked(&mut bound, receiver, fake_window_addr as sdl3::Window)
+            };
+            release_bound_contexts(removed);
+            let handle = handle_out(receiver);
+            // Drop external reference while `BINDING` and `BOUND` retain it.
+            assert_eq!(unsafe { CGLDestroyContext(handle) }, 0);
+            assert_eq!(objc::arc::retain_count(receiver), 2);
+
+            // Simulate SDL unbind failure: `let_go` and thread exit drop
+            // `BINDING`, while `BOUND` must keep the context alive.
+            TEST_FAIL_UNBIND.with(|flag| flag.set(true));
+            tx.send((worker_id, receiver as usize)).unwrap();
+            // Thread exits here; `ThreadBinding::drop` runs `let_go` with
+            // `TEST_FAIL_UNBIND = true` and releases `BINDING`'s reference.
+        });
+        let (worker_id, context_addr) = rx.recv().unwrap();
+        worker.join().expect("worker thread exits cleanly");
+
+        let context = context_addr as Id;
+        // `BOUND` still holds its own strong reference, so `claim_window` on
+        // another thread sees a live object rather than a dangling pointer.
+        assert_eq!(objc::arc::retain_count(context), 1);
+        let other = test_context();
+        claim_window(other, fake_window);
+        assert_eq!(objc::arc::retain_count(context), 1);
+
+        // Clean up the simulated stuck `BOUND` entry and release its reference.
+        let removed = {
+            let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+            take_bound_locked(&mut bound, worker_id)
+        };
+        assert_eq!(removed, vec![context]);
+        release_bound_contexts(removed);
+        objc::arc::release(other);
     }
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {

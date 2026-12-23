@@ -16,6 +16,12 @@ use crate::stack::GuestStack;
 use crate::thread::Redirect;
 use crate::thunk::ThunkTable;
 
+// The guest's swiftself is r13 even when the host uses x20.
+fn dispatch_color_destroyer(callee: u64, ctx: &RegisterContext) -> bool {
+    // SAFETY: a matching heap destroyer is called by Swift on final release.
+    unsafe { swiftui::color::try_destroy_box(callee, ctx.r13 as *mut swiftui::color::ColorBox) }
+}
+
 /// Anything that stops the guest.
 #[derive(Debug)]
 pub enum VmError {
@@ -988,12 +994,18 @@ impl Vm {
                             .import_at(pc)
                             .or_else(|| self.program.import_by_target(pc)),
                     };
-                    if let Some(site) = site {
+                    let returned = if let Some(site) = site {
                         crate::stats::record_tail_import();
                         ctx.imported_function_va = pc;
                         if self.service_site_as(site, ctx, true, Some(state))? != Redirect::None {
                             continue;
                         }
+                        true
+                    } else {
+                        // swift_release may tail-jump to the metadata destroyer.
+                        known.is_none() && dispatch_color_destroyer(pc, ctx)
+                    };
+                    if returned {
                         let mut ret = [0u8; 8];
                         self.view
                             .read(ctx.rsp, &mut ret)
@@ -1412,6 +1424,11 @@ impl Vm {
             }
             // `service_site_as`, not `call_site`.
             return self.service_site_as(site, ctx, false, state);
+        }
+
+        // Swift loads this private entry from the heap header, not an import.
+        if dispatch_color_destroyer(callee, ctx) {
+            return Ok(Redirect::None);
         }
 
         // A host `IMP` the runtime handed the guest, called as a function.
@@ -1922,6 +1939,48 @@ impl crate::abi::Callbacks for Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_color_release_dispatches_the_heap_entry_with_guest_swiftself() {
+        let color = swiftui::color::color_black();
+        assert!(!color.is_null());
+        // SAFETY: Swift loads the destroyer two words before the metadata address point.
+        let destroy = unsafe { *(*color).metadata.cast::<u64>().sub(2) };
+        let mut ctx = RegisterContext::new();
+        ctx.r13 = color as u64;
+        ctx.rdi = 0;
+        assert!(!dispatch_color_destroyer(0, &ctx));
+        assert!(dispatch_color_destroyer(destroy, &ctx));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_swift_release_accepts_the_last_color_reference() {
+        // SAFETY: resolve the system Swift runtime's C ARC entry points.
+        unsafe {
+            let core = libc::dlopen(
+                c"/usr/lib/swift/libswiftCore.dylib".as_ptr(),
+                libc::RTLD_NOW,
+            );
+            assert!(!core.is_null());
+            let retain = libc::dlsym(core, c"swift_retain".as_ptr());
+            let release = libc::dlsym(core, c"swift_release".as_ptr());
+            assert!(!retain.is_null() && !release.is_null());
+            use swiftui::color::ColorBox;
+            let retain: unsafe extern "C" fn(*mut ColorBox) -> *mut ColorBox =
+                std::mem::transmute(retain);
+            let release: unsafe extern "C" fn(*mut ColorBox) = std::mem::transmute(release);
+            let color = swiftui::color::color_black();
+            assert!(!color.is_null());
+            let initial = (*color).refcounts.load(Ordering::Relaxed);
+            assert_eq!(retain(color), color);
+            assert_ne!((*color).refcounts.load(Ordering::Relaxed), initial);
+            release(color);
+            assert_eq!((*color).refcounts.load(Ordering::Relaxed), initial);
+            release(color);
+            libc::dlclose(core);
+        }
+    }
 
     /// The binary search must agree with the linear scan it replaced, including on the
     /// two cases a `partition_point` is easy to get wrong.

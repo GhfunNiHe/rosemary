@@ -160,11 +160,21 @@ pub(crate) unsafe extern "C" fn PMSessionBeginCGDocumentNoDialog(
     let Some(sess) = (unsafe { objects::session(session) }) else {
         return K_PM_INVALID_PRINT_SESSION;
     };
-    if unsafe { objects::print_settings(print_settings) }.is_none() {
+    let Some(settings) = (unsafe { objects::print_settings(print_settings) }) else {
         return K_PM_INVALID_PRINT_SETTINGS;
-    }
+    };
     if unsafe { objects::page_format(page_format) }.is_none() {
         return K_PM_INVALID_PAGE_FORMAT;
+    }
+    if settings.destination_type != K_PM_DESTINATION_PRINTER {
+        // FIXME (ACCURACY): there is no renderer or print backend behind a
+        // file/FAX/preview destination; accepting the job would silently drop
+        // every page, so refuse it at the point the guest can still react.
+        eprintln!(
+            "rosemary: PrintCore: destination {} has no rendering backend; printing refused",
+            settings.destination_type
+        );
+        return K_PM_GENERAL_ERROR;
     }
     sess.doc_settings = Retained::retain(print_settings);
     sess.doc_page_format = Retained::retain(page_format);
@@ -199,6 +209,9 @@ pub(crate) unsafe extern "C" fn PMSessionBeginPageNoDialog(
     let Some(sess) = (unsafe { objects::session(session) }) else {
         return K_PM_INVALID_PRINT_SESSION;
     };
+    if !sess.document_started {
+        return K_PM_GENERAL_ERROR;
+    }
     if unsafe { objects::page_format(page_format) }.is_none() {
         return K_PM_INVALID_PAGE_FORMAT;
     }
@@ -232,9 +245,14 @@ pub(crate) unsafe extern "C" fn PMSessionGetCGGraphicsContext(
     if context_out.is_null() {
         return PARAM_ERR;
     }
+    // SAFETY: always publish a defined null on error.
+    unsafe { *context_out = std::ptr::null() };
     let Some(sess) = (unsafe { objects::session(session) }) else {
         return K_PM_INVALID_PRINT_SESSION;
     };
+    if !sess.document_started {
+        return K_PM_GENERAL_ERROR;
+    }
     if sess.cg_context.is_null() {
         appkit::bootstrap();
         // SAFETY: appkit's bootstrap registered `__CGContext`; a null backing buffer
@@ -826,6 +844,136 @@ mod tests {
         assert!(!live.document_started);
         assert!(!live.page_started);
         assert!(live.cg_context.is_null());
+
+        release(format);
+        release(settings);
+        release(session);
+    }
+
+    #[test]
+    fn a_file_destination_is_refused_without_a_renderer() {
+        let session = create_session();
+        let settings = create_settings();
+        let format = create_page_format();
+        assert_eq!(
+            unsafe {
+                PMSessionSetDestination(
+                    session,
+                    settings,
+                    K_PM_DESTINATION_FILE,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            NO_ERR
+        );
+        assert_eq!(
+            unsafe { PMSessionBeginCGDocumentNoDialog(session, settings, format) },
+            K_PM_GENERAL_ERROR
+        );
+        // SAFETY: a live session this test made.
+        let live = unsafe { objects::session(session) }.expect("session");
+        assert!(!live.document_started);
+        assert!(live.doc_settings.is_null());
+
+        // The printer destination still starts a document.
+        assert_eq!(
+            unsafe {
+                PMSessionSetDestination(
+                    session,
+                    settings,
+                    K_PM_DESTINATION_PRINTER,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            NO_ERR
+        );
+        assert_eq!(
+            unsafe { PMSessionBeginCGDocumentNoDialog(session, settings, format) },
+            NO_ERR
+        );
+        assert_eq!(unsafe { PMSessionEndDocumentNoDialog(session) }, NO_ERR);
+
+        release(format);
+        release(settings);
+        release(session);
+    }
+
+    #[test]
+    fn page_and_context_require_a_started_document() {
+        let session = create_session();
+        let settings = create_settings();
+        let format = create_page_format();
+        let mut context = 1usize as CFTypeRef;
+
+        // Neither a page nor a 1x1 graphics context exists before a document.
+        assert_eq!(
+            unsafe { PMSessionBeginPageNoDialog(session, format, std::ptr::null()) },
+            K_PM_GENERAL_ERROR
+        );
+        assert_eq!(
+            unsafe { PMSessionGetCGGraphicsContext(session, &mut context) },
+            K_PM_GENERAL_ERROR
+        );
+        assert!(context.is_null());
+
+        // Refusing a file destination must not leave a started document behind.
+        assert_eq!(
+            unsafe {
+                PMSessionSetDestination(
+                    session,
+                    settings,
+                    K_PM_DESTINATION_FILE,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            NO_ERR
+        );
+        assert_eq!(
+            unsafe { PMSessionBeginCGDocumentNoDialog(session, settings, format) },
+            K_PM_GENERAL_ERROR
+        );
+        assert_eq!(
+            unsafe { PMSessionBeginPageNoDialog(session, format, std::ptr::null()) },
+            K_PM_GENERAL_ERROR
+        );
+        context = 1usize as CFTypeRef;
+        assert_eq!(
+            unsafe { PMSessionGetCGGraphicsContext(session, &mut context) },
+            K_PM_GENERAL_ERROR
+        );
+        assert!(context.is_null());
+
+        // After ending a valid document, neither call succeeds again.
+        assert_eq!(
+            unsafe {
+                PMSessionSetDestination(
+                    session,
+                    settings,
+                    K_PM_DESTINATION_PRINTER,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            NO_ERR
+        );
+        assert_eq!(
+            unsafe { PMSessionBeginCGDocumentNoDialog(session, settings, format) },
+            NO_ERR
+        );
+        assert_eq!(unsafe { PMSessionEndDocumentNoDialog(session) }, NO_ERR);
+        assert_eq!(
+            unsafe { PMSessionBeginPageNoDialog(session, format, std::ptr::null()) },
+            K_PM_GENERAL_ERROR
+        );
+        context = 1usize as CFTypeRef;
+        assert_eq!(
+            unsafe { PMSessionGetCGGraphicsContext(session, &mut context) },
+            K_PM_GENERAL_ERROR
+        );
+        assert!(context.is_null());
 
         release(format);
         release(settings);

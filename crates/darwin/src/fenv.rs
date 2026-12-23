@@ -202,6 +202,7 @@ mod arch {
         let raised = read_fpsr() & FE_ALL_EXCEPT;
         install(env);
         if raised != 0 {
+            // FIXME (ACCURACY): FPSR restores flags but does not deliver enabled traps.
             write_fpsr(read_fpsr() | raised);
         }
     }
@@ -284,11 +285,18 @@ mod tests {
     /// The overrun that smashed the JVM's stack canary.
     #[test]
     fn fegetenv_stays_inside_the_callers_environment() {
-        let mut buffer = [0xa5u8; 32];
-        // SAFETY: the buffer holds a `Fenv`; `u8` imposes no alignment `Fenv`
-        // needs beyond what the array start gives on this target.
-        unsafe { fegetenv(buffer.as_mut_ptr().cast()) };
-        assert!(buffer[16..].iter().all(|&b| b == 0xa5));
+        #[repr(C)]
+        struct Guarded {
+            env: std::mem::MaybeUninit<Fenv>,
+            sentinel: [u8; 16],
+        }
+        let mut buffer = Guarded {
+            env: std::mem::MaybeUninit::uninit(),
+            sentinel: [0xa5; 16],
+        };
+        // SAFETY: MaybeUninit provides Fenv's size and alignment.
+        unsafe { fegetenv(buffer.env.as_mut_ptr()) };
+        assert_eq!(buffer.sentinel, [0xa5; 16]);
     }
 
     #[cfg(target_arch = "x86_64")]

@@ -34,12 +34,35 @@ fn shape_class() -> &'static Class {
     unsafe { &*(pointer as *const Class) }
 }
 
+/// The header `corefoundation::boxed::make` gives every boxed object.
+///
+/// Mirrored here because the shared accessor in `corefoundation` is crate
+/// private, and a read-only shape must not create an exclusive `&mut` borrow.
+#[repr(C)]
+struct BoxedShape {
+    isa: *const Class,
+    contents: *mut HIShape,
+}
+
 fn shape_of(shape: CFTypeRef) -> Option<HIShape> {
     if shape.is_null() {
         return None;
     }
     // SAFETY: null or a live CoreFoundation object; wrong types answer None.
-    unsafe { boxed::contents::<HIShape>(shape, shape_class()) }.map(|shape| *shape)
+    if !unsafe { corefoundation::base::is_kind_of(shape, shape_class()) } {
+        return None;
+    }
+    let body = shape as *const BoxedShape;
+    // SAFETY: an instance of `shape_class` is a `boxed::Body<HIShape>`: `isa`
+    // first and the boxed contents second. `addr_of!` reads the pointer
+    // without making a reference to a value another caller may be reading.
+    let contents = unsafe { std::ptr::addr_of!((*body).contents).read() };
+    if contents.is_null() {
+        return None;
+    }
+    // SAFETY: the contents of a live boxed shape, shared rather than mutably
+    // borrowed, and copied out so no reference outlives this call.
+    unsafe { contents.as_ref() }.copied()
 }
 
 /// `HIShapeRef HIShapeCreateWithRect(const CGRect *inRect)`
@@ -146,6 +169,15 @@ mod tests {
         assert!(unsafe { HIShapeCreateWithRect(std::ptr::null()) }.is_null());
         // SAFETY: null shape answers empty.
         assert_eq!(unsafe { HIShapeIsEmpty(std::ptr::null()) }, 1);
+    }
+
+    #[test]
+    fn a_different_cf_type_is_not_borrowed_as_a_shape() {
+        let wrong = crate::cf::cf_string("not a shape");
+        assert!(shape_of(wrong.as_ptr()).is_none());
+        // SAFETY: a live CFString, which `shape_of` must refuse before
+        // reading any boxed contents out of it.
+        assert_eq!(unsafe { HIShapeIsEmpty(wrong.as_ptr()) }, 1);
     }
 
     #[test]

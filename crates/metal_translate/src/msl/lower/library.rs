@@ -892,7 +892,7 @@ impl Lowerer<'_, '_> {
                             "a depth texture gather has no component",
                         ));
                     }
-                    let index = self.context.const_index(arg)?;
+                    let index = self.const_index(arg)?;
                     if index > 3 {
                         return Err(syntax_error(line, "a gather component is out of range"));
                     }
@@ -1066,11 +1066,7 @@ impl Lowerer<'_, '_> {
             }
             (true, []) => return Err(syntax_error(line, "an array write needs a slice")),
             (false, []) => None,
-            (false, [level])
-                if matches!(self.context.const_number(level), Some(Number::Int(0))) =>
-            {
-                None
-            }
+            (false, [level]) if matches!(self.const_number(level), Some(Number::Int(0))) => None,
             _ => return Err(syntax_error(line, "a write to a level other than zero")),
         };
         self.emit_void(InstructionKind::TextureWrite {

@@ -172,7 +172,7 @@ impl Lowerer<'_, '_> {
             return Ok(None);
         };
         if let Some(index) = index
-            && self.context.const_index(index).ok() != Some(0)
+            && self.const_index(index).ok() != Some(0)
         {
             return Err(syntax_error(
                 expr.line,
@@ -194,7 +194,7 @@ impl Lowerer<'_, '_> {
             ExprKind::Index(object, index) => match self.handle_path(object)? {
                 LValue::Handles(items, _) => items
                     .into_iter()
-                    .nth(self.context.const_index(index).ok()? as usize),
+                    .nth(self.const_index(index).ok()? as usize),
                 _ => None,
             },
             ExprKind::Member(object, member) => match self.handle_path(object)? {

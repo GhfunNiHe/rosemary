@@ -746,17 +746,22 @@ const KCC_INVALID_KEY: i32 = -4311;
 
 /// CommonCrypto algorithm selectors, as declared in `CommonDigest.h` / `CommonHMAC.h`.
 ///
-/// These are ABI: a guest passes Apple's numbers to `CCHmac*`. Apple's enum is
-/// one-based and not in digest-name order, so the names matter more than the
-/// values - SHA-1 is 1 and MD5 is 2, not the other way round.
-const KCC_HMAC_ALG_SHA1: u32 = 1;
-const KCC_HMAC_ALG_MD5: u32 = 2;
-const KCC_HMAC_ALG_SHA256: u32 = 3;
-const KCC_HMAC_ALG_SHA384: u32 = 4;
-const KCC_HMAC_ALG_SHA512: u32 = 5;
-const KCC_HMAC_ALG_SHA224: u32 = 6;
+/// These zero-based selectors are distinct from PBKDF2's one-based PRF enum.
+const KCC_HMAC_ALG_SHA1: u32 = 0;
+const KCC_HMAC_ALG_MD5: u32 = 1;
+const KCC_HMAC_ALG_SHA256: u32 = 2;
+const KCC_HMAC_ALG_SHA384: u32 = 3;
+const KCC_HMAC_ALG_SHA512: u32 = 4;
+const KCC_HMAC_ALG_SHA224: u32 = 5;
 
 const KCC_PBKDF2: u32 = 2;
+
+// CCPseudoRandomAlgorithm from CommonKeyDerivation.h, not CCHmacAlgorithm.
+const KCC_PRF_HMAC_ALG_SHA1: u32 = 1;
+const KCC_PRF_HMAC_ALG_SHA224: u32 = 2;
+const KCC_PRF_HMAC_ALG_SHA256: u32 = 3;
+const KCC_PRF_HMAC_ALG_SHA384: u32 = 4;
+const KCC_PRF_HMAC_ALG_SHA512: u32 = 5;
 
 const KCC_ENCRYPT: u32 = 0;
 const KCC_DECRYPT: u32 = 1;
@@ -1707,11 +1712,11 @@ unsafe extern "C" fn hmac(
 
 unsafe extern "C" fn key_derivation_pbkdf(
     algorithm: u32,
-    prf: u32,
     password: *const c_void,
     password_length: usize,
     salt: *const c_void,
     salt_length: usize,
+    prf: u32,
     rounds: u32,
     output: *mut u8,
     output_length: usize,
@@ -1726,12 +1731,11 @@ unsafe extern "C" fn key_derivation_pbkdf(
         return KCC_PARAM_ERROR;
     }
     let hmac_algorithm = match prf {
-        0 | 6 => KCC_HMAC_ALG_MD5,
-        1 => KCC_HMAC_ALG_SHA1,
-        2 => KCC_HMAC_ALG_SHA224,
-        3 => KCC_HMAC_ALG_SHA256,
-        4 => KCC_HMAC_ALG_SHA384,
-        5 => KCC_HMAC_ALG_SHA512,
+        KCC_PRF_HMAC_ALG_SHA1 => KCC_HMAC_ALG_SHA1,
+        KCC_PRF_HMAC_ALG_SHA224 => KCC_HMAC_ALG_SHA224,
+        KCC_PRF_HMAC_ALG_SHA256 => KCC_HMAC_ALG_SHA256,
+        KCC_PRF_HMAC_ALG_SHA384 => KCC_HMAC_ALG_SHA384,
+        KCC_PRF_HMAC_ALG_SHA512 => KCC_HMAC_ALG_SHA512,
         _ => return KCC_PARAM_ERROR,
     };
     let digest_len = hash_len(hmac_algorithm).unwrap() as usize;
@@ -1970,11 +1974,11 @@ mod tests {
             unsafe {
                 key_derivation_pbkdf(
                     KCC_PBKDF2,
-                    KCC_HMAC_ALG_SHA1,
                     c"password".as_ptr().cast(),
                     8,
                     c"salt".as_ptr().cast(),
                     4,
+                    1, // kCCPRFHmacAlgSHA1, not kCCHmacAlgSHA1.
                     1,
                     derived.as_mut_ptr(),
                     derived.len(),
@@ -1994,14 +1998,13 @@ mod tests {
     #[test]
     fn hmac_matches_rfc_vectors_by_apple_algorithm_number() {
         // The numbers are Apple's `kCCHmacAlg*` enum, passed literally so this
-        // pins the ABI a guest actually sends: SHA1=1, MD5=2, SHA256=3,
-        // SHA384=4, SHA512=5, SHA224=6.
-        const SHA1: u32 = 1;
-        const MD5: u32 = 2;
-        const SHA256: u32 = 3;
-        const SHA384: u32 = 4;
-        const SHA512: u32 = 5;
-        const SHA224: u32 = 6;
+        // pins CommonHMAC.h independently of the implementation constants.
+        const SHA1: u32 = 0;
+        const MD5: u32 = 1;
+        const SHA256: u32 = 2;
+        const SHA384: u32 = 3;
+        const SHA512: u32 = 4;
+        const SHA224: u32 = 5;
         let key = [0x0bu8; 20];
         // RFC 2202's MD5 vector repeats 0x0b sixteen times; the SHA vectors
         // above use twenty bytes.
@@ -2065,7 +2068,7 @@ mod tests {
             ),
         ];
         for (algorithm, length, expected) in vectors {
-            let mut digest = [0u8; 64];
+            let mut digest = vec![0u8; *length];
             let key: &[u8] = if *algorithm == MD5 { &md5_key } else { &key };
             // SAFETY: a live key, message and digest of the stated sizes.
             unsafe {
@@ -2078,7 +2081,30 @@ mod tests {
                     digest.as_mut_ptr(),
                 );
             }
-            assert_eq!(&digest[..*length], *expected, "algorithm {algorithm}");
+            assert_eq!(digest.as_slice(), *expected, "algorithm {algorithm}");
+            let mut context = [0u32; 96];
+            let mut streamed = vec![0u8; *length];
+            // SAFETY: Darwin-sized context and exact SDK digest output size.
+            unsafe {
+                hmac_init(
+                    context.as_mut_ptr().cast(),
+                    *algorithm,
+                    key.as_ptr().cast(),
+                    key.len(),
+                );
+                hmac_update(context.as_mut_ptr().cast(), message.as_ptr().cast(), 2);
+                hmac_update(
+                    context.as_mut_ptr().cast(),
+                    message[2..].as_ptr().cast(),
+                    message.len() - 2,
+                );
+                hmac_final(context.as_mut_ptr().cast(), streamed.as_mut_ptr());
+            }
+            assert_eq!(
+                streamed.as_slice(),
+                *expected,
+                "streamed algorithm {algorithm}"
+            );
         }
     }
 
@@ -2216,6 +2242,28 @@ mod tests {
     }
 
     #[test]
+    fn pbkdf2_rejects_undeclared_prfs_without_writing_output() {
+        for prf in [0, 6] {
+            let mut output = [0xa5; CC_SHA1_DIGEST_LENGTH];
+            let status = unsafe {
+                key_derivation_pbkdf(
+                    KCC_PBKDF2,
+                    c"input".as_ptr().cast(),
+                    5,
+                    c"salt".as_ptr().cast(),
+                    4,
+                    prf,
+                    1,
+                    output.as_mut_ptr(),
+                    output.len(),
+                )
+            };
+            assert_eq!(status, KCC_PARAM_ERROR, "PRF {prf}");
+            assert_eq!(output, [0xa5; CC_SHA1_DIGEST_LENGTH]);
+        }
+    }
+
+    #[test]
     fn pbkdf2_accepts_null_password_or_salt_when_length_is_zero() {
         let mut from_null = [0u8; 20];
         let mut from_empty = [0u8; 20];
@@ -2223,11 +2271,11 @@ mod tests {
         let rc = unsafe {
             key_derivation_pbkdf(
                 KCC_PBKDF2,
-                1,
                 std::ptr::null(),
                 0,
                 c"salt".as_ptr().cast(),
                 4,
+                1, // kCCPRFHmacAlgSHA1.
                 1,
                 from_null.as_mut_ptr(),
                 from_null.len(),
@@ -2238,11 +2286,11 @@ mod tests {
         let rc = unsafe {
             key_derivation_pbkdf(
                 KCC_PBKDF2,
-                1,
                 c"".as_ptr().cast(),
                 0,
                 c"salt".as_ptr().cast(),
                 4,
+                1, // kCCPRFHmacAlgSHA1.
                 1,
                 from_empty.as_mut_ptr(),
                 from_empty.len(),
@@ -2258,11 +2306,11 @@ mod tests {
         let rc = unsafe {
             key_derivation_pbkdf(
                 KCC_PBKDF2,
-                1,
                 c"password".as_ptr().cast(),
                 8,
                 std::ptr::null(),
                 0,
+                1, // kCCPRFHmacAlgSHA1.
                 1,
                 salt_null.as_mut_ptr(),
                 salt_null.len(),
@@ -2273,11 +2321,11 @@ mod tests {
         let rc = unsafe {
             key_derivation_pbkdf(
                 KCC_PBKDF2,
-                1,
                 c"password".as_ptr().cast(),
                 8,
                 c"".as_ptr().cast(),
                 0,
+                1, // kCCPRFHmacAlgSHA1.
                 1,
                 salt_empty.as_mut_ptr(),
                 salt_empty.len(),
@@ -2291,11 +2339,11 @@ mod tests {
         let rc = unsafe {
             key_derivation_pbkdf(
                 KCC_PBKDF2,
-                1,
                 std::ptr::null(),
                 8,
                 c"salt".as_ptr().cast(),
                 4,
+                1, // kCCPRFHmacAlgSHA1.
                 1,
                 from_null.as_mut_ptr(),
                 from_null.len(),
@@ -2306,11 +2354,11 @@ mod tests {
         let rc = unsafe {
             key_derivation_pbkdf(
                 KCC_PBKDF2,
-                1,
                 c"password".as_ptr().cast(),
                 8,
                 std::ptr::null(),
                 4,
+                1, // kCCPRFHmacAlgSHA1.
                 1,
                 from_null.as_mut_ptr(),
                 from_null.len(),

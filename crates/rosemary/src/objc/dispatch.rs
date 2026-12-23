@@ -1377,6 +1377,23 @@ fn deliver(
                      return class",
         });
     }
+    if foundation::exception::is_assertion_failure(imp as host::Imp) {
+        let (_, format) = rendered_format.ok_or_else(|| AbiError::Refused {
+            symbol: symbol.to_string(),
+            reason: "NSAssertionHandler requires a readable description format",
+        })?;
+        // Keep the throwing frame in the guest. Only exception_throw preprocesses.
+        let exception = unsafe {
+            foundation::exception::rendered_assertion_exception(format as objc::object::Id)
+        };
+        let mut throwing = RegisterContext {
+            rdi: exception as u64,
+            ..*ctx
+        };
+        exception_throw(symbol, &mut throwing, mem)?;
+        *ctx = throwing;
+        return Ok(());
+    }
     // Everything fallible happens before `rdi` moves, so a refusal leaves the
     // guest context exactly as it was found - the guarantee every other refusal
     // in this project makes.

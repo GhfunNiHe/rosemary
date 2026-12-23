@@ -57,6 +57,8 @@ struct Request {
     method: String,
     /// A retained `CFURLRef`, or null.
     url: CFTypeRef,
+    /// Raw request target from `AppendBytes` or derived from `url`.
+    target: Option<String>,
     version: String,
 }
 
@@ -228,8 +230,13 @@ fn remove_header(message: &mut HttpMessage, name: &str) {
         .retain(|(field, _)| !field.eq_ignore_ascii_case(name));
 }
 
+/// Strip any `#fragment` component from a request target or URL path.
+fn strip_fragment(s: &str) -> &str {
+    s.split('#').next().unwrap_or(s)
+}
+
 /// The request target to serialize for `url`: the path and query of an absolute
-/// URL, or `/` when there is none.
+/// URL (with any `#fragment` removed), or `/` when there is none.
 fn request_target(url: CFTypeRef) -> String {
     if url.is_null() {
         return "/".to_string();
@@ -239,19 +246,28 @@ fn request_target(url: CFTypeRef) -> String {
     let Some(full) = text_of(text) else {
         return "/".to_string();
     };
-    // Skip `scheme://authority`, then keep from the first `/` of the path on.
-    let path = full
-        .find("://")
-        .and_then(|scheme| {
-            full[scheme + 3..]
-                .find('/')
-                .map(|slash| &full[scheme + 3 + slash..])
-        })
-        .unwrap_or("/");
-    if path.is_empty() {
-        "/".to_string()
-    } else {
-        path.to_string()
+    let full = strip_fragment(&full);
+    // Skip `scheme://authority`, then start the target at the earliest `/`
+    // (the path) or `?` (a query with no path). A query before any slash still
+    // needs the leading `/`, as in `https://h?q=/x` -> `/?q=/x`, not `/x`.
+    let Some(scheme) = full.find("://") else {
+        return if full.is_empty() {
+            "/".to_string()
+        } else {
+            full.to_string()
+        };
+    };
+    let after_authority = &full[scheme + 3..];
+    let first_break = [after_authority.find('/'), after_authority.find('?')]
+        .into_iter()
+        .flatten()
+        .min();
+    match first_break {
+        Some(at) if after_authority.as_bytes()[at] == b'?' => {
+            format!("/{}", &after_authority[at..])
+        }
+        Some(at) => after_authority[at..].to_string(),
+        None => "/".to_string(),
     }
 }
 
@@ -261,7 +277,11 @@ fn serialize(message: &HttpMessage) -> Vec<u8> {
     if let Some(request) = &message.request {
         out.extend_from_slice(request.method.as_bytes());
         out.push(b' ');
-        out.extend_from_slice(request_target(request.url).as_bytes());
+        let target = match request.target.as_deref() {
+            Some(t) if !t.is_empty() => strip_fragment(t).to_string(),
+            _ => request_target(request.url),
+        };
+        out.extend_from_slice(target.as_bytes());
         out.push(b' ');
         out.extend_from_slice(request.version.as_bytes());
         out.extend_from_slice(b"\r\n");
@@ -296,15 +316,33 @@ fn parse_headers(message: &mut HttpMessage, bytes: &[u8]) -> Option<usize> {
         let method = parts.next().unwrap_or("");
         let target = parts.next().unwrap_or("");
         let version = parts.next().unwrap_or("");
+        let target_clean = strip_fragment(target);
         let request = message.request.as_mut()?;
         request.method = method.to_string();
         request.version = version.to_string();
-        // The URL is not reconstructed here; a message built up by
-        // `AppendBytes` has no header complete flag until now, and callers that
-        // need the target read it off the start line through `CopyRequestURL`,
-        // which stays null. `CopyRequestMethod` and `CopyVersion` are the ones
-        // the runtime's callers rely on.
-        let _ = target;
+        request.target = if target_clean.is_empty() {
+            None
+        } else {
+            Some(target_clean.to_string())
+        };
+        if !request.url.is_null() {
+            // SAFETY: release any previous URL owned by this request.
+            unsafe { corefoundation::api::CFRelease(request.url) };
+            request.url = std::ptr::null();
+        }
+        if !target_clean.is_empty() {
+            let target_str = string(target_clean);
+            // SAFETY: `target_str` is a valid CFStringRef we own.
+            let url = unsafe {
+                corefoundation::api::CFURLCreateWithString(
+                    std::ptr::null(),
+                    target_str,
+                    std::ptr::null(),
+                )
+            };
+            release(target_str);
+            request.url = url;
+        }
     } else if let Some(response) = message.response.as_mut() {
         let mut parts = start.splitn(3, ' ');
         let version = parts.next().unwrap_or("");
@@ -556,6 +594,7 @@ pub unsafe extern "C" fn CFHTTPMessageCreateRequest(
         request: Some(Request {
             method: text_of(method).unwrap_or_default(),
             url: retained,
+            target: None,
             version: text_of(version).unwrap_or_else(|| "HTTP/1.1".to_string()),
         }),
         response: None,
@@ -576,6 +615,7 @@ pub unsafe extern "C" fn CFHTTPMessageCreateEmpty(
             Some(Request {
                 method: String::new(),
                 url: std::ptr::null(),
+                target: None,
                 version: String::new(),
             }),
             None,
@@ -1032,7 +1072,81 @@ mod tests {
                 Some("a.example")
             );
             release(field);
+            let copied_url = CFHTTPMessageCopyRequestURL(message);
+            assert!(!copied_url.is_null());
+            let url_text = text_of(corefoundation::api::CFURLGetString(copied_url));
+            assert_eq!(url_text.as_deref(), Some("/submit"));
+            release(copied_url);
             release(message);
+        }
+    }
+
+    #[test]
+    fn request_round_trip_preserves_query_and_strips_fragment() {
+        objc::bootstrap();
+        unsafe {
+            let message = CFHTTPMessageCreateEmpty(std::ptr::null(), 1);
+            let wire = b"GET /a?q=1#frag HTTP/1.1\r\nHost: example.com\r\n\r\n";
+            assert_eq!(
+                CFHTTPMessageAppendBytes(message, wire.as_ptr(), wire.len() as CFIndex),
+                1
+            );
+            let copied_url = CFHTTPMessageCopyRequestURL(message);
+            assert!(!copied_url.is_null());
+            assert_eq!(
+                text_of(corefoundation::api::CFURLGetString(copied_url)).as_deref(),
+                Some("/a?q=1")
+            );
+            release(copied_url);
+            let serialized = CFHTTPMessageCopySerializedMessage(message);
+            let bytes = data_of(serialized).expect("a data");
+            release(serialized);
+            assert_eq!(
+                String::from_utf8(bytes).unwrap(),
+                "GET /a?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
+            );
+            release(message);
+
+            let method = string("GET");
+            let location = url("https://example.com?q=1#frag");
+            let version = string("HTTP/1.1");
+            let req = CFHTTPMessageCreateRequest(std::ptr::null(), method, location, version);
+            release(method);
+            release(location);
+            release(version);
+            let serialized = CFHTTPMessageCopySerializedMessage(req);
+            let bytes = data_of(serialized).expect("a data");
+            release(serialized);
+            assert_eq!(
+                String::from_utf8(bytes).unwrap(),
+                "GET /?q=1 HTTP/1.1\r\n\r\n"
+            );
+            release(req);
+        }
+    }
+
+    #[test]
+    fn a_query_before_any_path_keeps_the_leading_slash() {
+        objc::bootstrap();
+        // SAFETY: the entry point, called as a guest would; objects released.
+        unsafe {
+            let method = string("GET");
+            // The query value itself contains a slash, which must not be taken
+            // for the start of the path.
+            let location = url("https://h?q=/x#frag");
+            let version = string("HTTP/1.1");
+            let req = CFHTTPMessageCreateRequest(std::ptr::null(), method, location, version);
+            release(method);
+            release(location);
+            release(version);
+            let serialized = CFHTTPMessageCopySerializedMessage(req);
+            let bytes = data_of(serialized).expect("a data");
+            release(serialized);
+            assert_eq!(
+                String::from_utf8(bytes).unwrap(),
+                "GET /?q=/x HTTP/1.1\r\n\r\n"
+            );
+            release(req);
         }
     }
 

@@ -1227,7 +1227,7 @@ unsafe extern "C" fn dictionary_enumerate(
         return unsafe { enumerate(state, keys) };
     }
     // SAFETY: a dictionary.
-    let Some(dictionary) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(dictionary) = (unsafe { collections::dictionary_view(receiver as CFTypeRef) }) else {
         return 0;
     };
     if state.is_null() || buffer.is_null() || len == 0 {
@@ -1507,41 +1507,37 @@ unsafe extern "C" fn object_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
 
 unsafe extern "C" fn set_object_for_key(receiver: Id, _sel: Sel, object: Id, key: Id) {
     // SAFETY: a dictionary.
-    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(d) = (unsafe { collections::dictionary_view(receiver as CFTypeRef) }) else {
         return;
     };
-    if !d.mutable {
+    if !d.mutable() {
         immutable("NSDictionary", "setObject:forKey:");
     }
-    d.set(key as CFTypeRef, object as CFTypeRef);
+    unsafe {
+        collections::dictionary_set(receiver as CFTypeRef, key as CFTypeRef, object as CFTypeRef)
+    };
 }
 
 unsafe extern "C" fn remove_object_for_key(receiver: Id, _sel: Sel, key: Id) {
     // SAFETY: a dictionary.
-    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(d) = (unsafe { collections::dictionary_view(receiver as CFTypeRef) }) else {
         return;
     };
-    if !d.mutable {
+    if !d.mutable() {
         immutable("NSDictionary", "removeObjectForKey:");
     }
-    d.discard(key as CFTypeRef);
+    unsafe { collections::dictionary_discard(receiver as CFTypeRef, key as CFTypeRef) };
 }
 
 unsafe extern "C" fn dictionary_remove_all_objects(receiver: Id, _sel: Sel) {
     // SAFETY: a dictionary.
-    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(d) = (unsafe { collections::dictionary_view(receiver as CFTypeRef) }) else {
         return;
     };
-    if !d.mutable {
+    if !d.mutable() {
         immutable("NSDictionary", "removeAllObjects");
     }
-    // Taken first: a release can run a guest `dealloc` that reads this
-    // dictionary again.
-    let (keys, values) = (d.keys, d.values);
-    for (key, value) in d.take_all() {
-        keys.release(key);
-        values.release(value);
-    }
+    unsafe { collections::dictionary_remove_all(receiver as CFTypeRef) };
 }
 
 /// A snapshot of `other`'s pairs, for the methods that read one dictionary
@@ -1571,7 +1567,7 @@ fn entries_of(other: Id, what: &str) -> Option<Vec<(CFTypeRef, CFTypeRef)>> {
 /// `dictionary` is null or a live object.
 pub unsafe fn pairs_of(dictionary: Id) -> Option<Vec<(CFTypeRef, CFTypeRef)>> {
     // SAFETY: the caller's guarantee.
-    if let Some(own) = unsafe { collections::dictionary(dictionary as CFTypeRef) } {
+    if let Some(own) = unsafe { collections::dictionary_view(dictionary as CFTypeRef) } {
         return Some(own.entries().to_vec());
     }
     if let Some((keys, values)) =
@@ -1614,37 +1610,45 @@ pub unsafe fn pairs_of(dictionary: Id) -> Option<Vec<(CFTypeRef, CFTypeRef)>> {
 /// the value of a key already present and keeping the receiver's key object.
 unsafe extern "C" fn add_entries_from_dictionary(receiver: Id, _sel: Sel, other: Id) {
     // SAFETY: a dictionary.
-    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(d) = (unsafe { collections::dictionary_view(receiver as CFTypeRef) }) else {
         return;
     };
-    if !d.mutable {
+    if !d.mutable() {
         immutable("NSDictionary", "addEntriesFromDictionary:");
+    }
+    if receiver == other {
+        return;
     }
     let Some(entries) = entries_of(other, "-[NSMutableDictionary addEntriesFromDictionary:]")
     else {
         return;
     };
     for (key, value) in entries {
-        d.set(key, value);
+        unsafe { collections::dictionary_set(receiver as CFTypeRef, key, value) };
     }
 }
 
 /// `-setDictionary:`: the receiver's pairs become the argument's.
 unsafe extern "C" fn set_dictionary(receiver: Id, _sel: Sel, other: Id) {
     // SAFETY: a dictionary.
-    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(d) = (unsafe { collections::dictionary_view(receiver as CFTypeRef) }) else {
         return;
     };
-    if !d.mutable {
+    if !d.mutable() {
         immutable("NSDictionary", "setDictionary:");
     }
+    if receiver == other {
+        return;
+    }
     let entries = entries_of(other, "-[NSMutableDictionary setDictionary:]").unwrap_or_default();
-    // The old pairs are released only after the new ones are in, since the
-    // argument may be the receiver or share its objects.
-    let (keys, values) = (d.keys, d.values);
-    let old = d.take_all();
+    // Keep old references alive until the new entries have been retained.
+    let (old, keys, values) = {
+        let d = unsafe { collections::dictionary(receiver as CFTypeRef) }.expect("a dictionary");
+        let (keys, values) = (d.keys, d.values);
+        (d.take_all(), keys, values)
+    };
     for (key, value) in entries {
-        d.set(key, value);
+        unsafe { collections::dictionary_set(receiver as CFTypeRef, key, value) };
     }
     for (key, value) in old {
         keys.release(key);
@@ -1655,10 +1659,10 @@ unsafe extern "C" fn set_dictionary(receiver: Id, _sel: Sel, other: Id) {
 /// `-removeObjectsForKeys:`: keys not present are ignored.
 unsafe extern "C" fn remove_objects_for_keys(receiver: Id, _sel: Sel, keys: Id) {
     // SAFETY: a dictionary.
-    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(d) = (unsafe { collections::dictionary_view(receiver as CFTypeRef) }) else {
         return;
     };
-    if !d.mutable {
+    if !d.mutable() {
         immutable("NSDictionary", "removeObjectsForKeys:");
     }
     if keys.is_null() {
@@ -1670,7 +1674,7 @@ unsafe extern "C" fn remove_objects_for_keys(receiver: Id, _sel: Sel, keys: Id) 
     };
     let doomed = array.values.to_vec();
     for key in doomed {
-        d.discard(key);
+        unsafe { collections::dictionary_discard(receiver as CFTypeRef, key) };
     }
 }
 
@@ -1742,10 +1746,11 @@ unsafe extern "C" fn dictionary_with_objects_for_keys(
 unsafe extern "C" fn all_keys_for_object(receiver: Id, _sel: Sel, object: Id) -> Id {
     // SAFETY: a dictionary.
     let keys: Vec<CFTypeRef> =
-        if let Some(d) = unsafe { collections::dictionary(receiver as CFTypeRef) } {
+        if let Some(d) = unsafe { collections::dictionary_view(receiver as CFTypeRef) } {
+            let values = d.values();
             d.entries()
                 .iter()
-                .filter(|(_, v)| d.values.equal(*v, object as CFTypeRef))
+                .filter(|(_, v)| values.equal(*v, object as CFTypeRef))
                 .map(|(k, _)| *k)
                 .collect()
         } else if let Some(entries) = unsafe { pairs_of(receiver) } {
@@ -1780,7 +1785,7 @@ unsafe extern "C" fn objects_for_keys_not_found_marker(
         objc::fail!("-[NSDictionary objectsForKeys:notFoundMarker:]: the keys are not an array");
     };
     let values: Vec<CFTypeRef> =
-        if let Some(d) = unsafe { collections::dictionary(receiver as CFTypeRef) } {
+        if let Some(d) = unsafe { collections::dictionary_view(receiver as CFTypeRef) } {
             keys.iter()
                 .map(|key| d.get(*key).unwrap_or(marker as CFTypeRef))
                 .collect()
@@ -1813,14 +1818,31 @@ unsafe extern "C" fn is_equal_to_dictionary(receiver: Id, _sel: Sel, other: Id) 
         return false;
     }
     // SAFETY: dictionaries if they are ours.
-    if let (Some(a), Some(b)) = (
-        unsafe { collections::dictionary(receiver as CFTypeRef) },
-        unsafe { collections::dictionary(other as CFTypeRef) },
-    ) {
+    let own = unsafe { collections::dictionary_view(receiver as CFTypeRef) };
+    let theirs = unsafe { collections::dictionary_view(other as CFTypeRef) };
+    if let (Some(a), Some(b)) = (own.as_ref(), theirs.as_ref()) {
+        // A null-callback dictionary holds raw pointers; looking one up in an
+        // object dictionary would send `-isEqual:` to the integer. Comparing
+        // the two is only defined when each side's callbacks accept what the
+        // other holds.
+        if !a.keys().comparable_with(&b.keys()) || !a.values().values_comparable_with(&b.values()) {
+            return false;
+        }
         return a.len() == b.len()
             && a.entries()
                 .iter()
-                .all(|(k, v)| b.get(*k).is_some_and(|w| a.values.equal(*v, w)));
+                .all(|(k, v)| b.get(*k).is_some_and(|w| a.values().equal(*v, w)));
+    }
+    // At most one side is a heap dictionary here, so the comparison runs
+    // through `-objectForKey:` and `CFEqual` on every pair. A side of raw
+    // pointers cannot survive that, and the object side cannot be compared
+    // with a policy that never meant to see objects.
+    let objects = Policy::from_type_callbacks();
+    for side in [own.as_ref(), theirs.as_ref()].into_iter().flatten() {
+        if !side.keys().comparable_with(&objects) || !side.values().values_comparable_with(&objects)
+        {
+            return false;
+        }
     }
     let (Some(a), Some(b)) = (unsafe { pairs_of(receiver) }, unsafe { pairs_of(other) }) else {
         return false;
@@ -1851,8 +1873,14 @@ unsafe extern "C" fn dictionary_is_equal(receiver: Id, sel: Sel, other: Id) -> b
     unsafe { is_equal_to_dictionary(receiver, sel, other) }
 }
 
-unsafe extern "C" fn dictionary_hash(receiver: Id, sel: Sel) -> usize {
-    unsafe { dictionary_count(receiver, sel) }
+unsafe extern "C" fn dictionary_hash(receiver: Id, _sel: Sel) -> usize {
+    // Dispatched, not read from our own storage: a subclass of `NSDictionary`
+    // keeps its pairs elsewhere and answers `-count` from them, and its hash
+    // has to follow. `NSConstantDictionary` is one such subclass.
+    // SAFETY: `-count` is `NSUInteger (*)(id, SEL)` on any dictionary.
+    let count: unsafe extern "C" fn(Id, Sel) -> usize =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    unsafe { count(receiver, objc::sel::get("count")) }
 }
 
 /// `-keyEnumerator`: a snapshot, so the dictionary may change under it.
@@ -1870,7 +1898,7 @@ unsafe extern "C" fn dictionary_object_enumerator(receiver: Id, sel: Sel) -> Id 
 /// `-allKeys`, which is an `NSArray` of the keys in insertion order.
 unsafe extern "C" fn all_keys(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a dictionary.
-    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(d) = (unsafe { collections::dictionary_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
     let keys: Vec<CFTypeRef> = d.entries().iter().map(|(k, _)| *k).collect();
@@ -1886,7 +1914,7 @@ unsafe extern "C" fn all_keys(receiver: Id, _sel: Sel) -> Id {
 
 unsafe extern "C" fn all_values(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a dictionary.
-    let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(d) = (unsafe { collections::dictionary_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
     let values: Vec<CFTypeRef> = d.entries().iter().map(|(_, v)| *v).collect();
@@ -1904,12 +1932,8 @@ unsafe extern "C" fn all_values(receiver: Id, _sel: Sel) -> Id {
 /// Always a new one, even for an immutable receiver, because a receiver that
 /// is really an `NSMutableArray` must not change under the copy.
 fn copy_array(receiver: Id, mutable: bool) -> Id {
-    // SAFETY: the receiver is an array.
-    let Some(array) = (unsafe { collections::array_view(receiver as CFTypeRef) }) else {
-        return std::ptr::null_mut();
-    };
-    let values = array.values.to_vec();
-    collections::new_array(&values, Policy::from_type_callbacks(), mutable) as Id
+    // SAFETY: the receiver is an array, possibly holding raw CFRange pointers.
+    unsafe { collections::copy_array(receiver as CFTypeRef, mutable) as Id }
 }
 
 unsafe extern "C" fn array_copy(receiver: Id, _sel: Sel) -> Id {
@@ -1938,11 +1962,13 @@ unsafe extern "C" fn dictionary_mutable_copy(receiver: Id, _sel: Sel) -> Id {
 
 fn copy_dictionary(receiver: Id, mutable: bool) -> Id {
     // SAFETY: the receiver is a dictionary.
-    let Some(dictionary) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
+    let Some(dictionary) = (unsafe { collections::dictionary_view(receiver as CFTypeRef) }) else {
         return std::ptr::null_mut();
     };
+    // A snapshot: a guest retain callback can re-enter and change the source.
+    let entries = dictionary.entries().to_vec();
     collections::new_dictionary(
-        dictionary.entries(),
+        &entries,
         Policy::from_key_callbacks(),
         Policy::from_type_callbacks(),
         mutable,
@@ -2028,7 +2054,7 @@ unsafe extern "C" fn init_mutable_array_with_capacity(
 
 unsafe extern "C" fn init_mutable_dictionary(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an object of this class.
-    let known = unsafe { collections::dictionary(receiver as CFTypeRef) }.is_some();
+    let known = unsafe { collections::dictionary_view(receiver as CFTypeRef) }.is_some();
     // SAFETY: as above, with a fresh empty dictionary.
     unsafe {
         cluster_init(receiver, known, c"NSMutableDictionary", || {

@@ -876,7 +876,11 @@ mod tests {
         );
         assert_eq!(orientation, K_PM_LANDSCAPE);
 
-        assert_eq!(unsafe { PMRetain(source) }, source);
+        assert_eq!(unsafe { PMRetain(source) }, NO_ERR);
+        assert_eq!(
+            unsafe { PMRetain(std::ptr::null()) },
+            crate::print_core::types::PARAM_ERR
+        );
         assert_eq!(unsafe { PMRelease(source) }, NO_ERR);
         assert_eq!(unsafe { PMRelease(source) }, NO_ERR);
         assert_eq!(unsafe { PMRelease(target) }, NO_ERR);

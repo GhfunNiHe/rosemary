@@ -692,6 +692,10 @@ pub unsafe extern "C" fn FSMoveObjectToTrashSync(
 static FORKS: Mutex<Option<HashMap<i16, std::fs::File>>> = Mutex::new(None);
 static NEXT_FORK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The number of `FSIORefNum` slots a fork table cycles through: reference
+/// numbers `1..=FORK_SLOTS` as positive `i16`.
+const FORK_SLOTS: u32 = 30_000;
+
 /// `errFSBadForkRef` and `eofErr`.
 const BAD_FORK_REF: i16 = -1402;
 const EOF_ERR: i16 = -39;
@@ -745,13 +749,27 @@ pub unsafe extern "C" fn FSOpenFork(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FNF_ERR as i16,
         Err(_) => return IO_ERR as i16,
     };
-    let raw = NEXT_FORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let id = ((raw % 30_000) as i16) + 1;
-    FORKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(id, file);
+    let mut held = FORKS.lock().unwrap_or_else(|e| e.into_inner());
+    let table = held.get_or_insert_with(HashMap::new);
+    // Find an unused `FSIORefNum` while holding the lock, so a wrapped counter
+    // never hands back an id that a live handle still occupies. Take the
+    // counter modulo the slot count first, then step through every slot, so a
+    // counter near `u32::MAX` still visits each one exactly once. Exhausting
+    // the range is a real error, not a ref to overwrite.
+    let start = NEXT_FORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = start % FORK_SLOTS;
+    let mut id = None;
+    for offset in 0..FORK_SLOTS {
+        let candidate = ((base + offset) % FORK_SLOTS) as i16 + 1;
+        if !table.contains_key(&candidate) {
+            id = Some(candidate);
+            break;
+        }
+    }
+    let Some(id) = id else {
+        return IO_ERR as i16;
+    };
+    table.insert(id, file);
     // SAFETY: checked non-null above.
     unsafe { *fork_ref_num = id };
     NO_ERR as i16

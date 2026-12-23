@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use hashbrown::HashTable;
 
@@ -34,6 +34,8 @@ pub struct ArrayContents {
     /// is a field, and a mutation of an immutable array is refused *by name*
     /// rather than quietly allowed - which is what Apple's raise amounts to.
     pub mutable: bool,
+    /// Find-result pointers stay valid even after the source array is released.
+    storage: Arc<[crate::api::CFRange]>,
 }
 
 impl Drop for ArrayContents {
@@ -70,6 +72,59 @@ pub fn new_array(values: &[CFTypeRef], policy: Policy, mutable: bool) -> CFTypeR
             values,
             policy,
             mutable,
+            storage: Arc::from([]),
+        },
+    )
+}
+
+/// Build an immutable array of pointers to `ranges`, which it keeps alive.
+///
+/// The elements are not objects: they are addresses of the `CFRange`s copied
+/// into the array's own storage, which is what
+/// `CFStringCreateArrayWithFindResults` documents and what its caller reads
+/// with `CFArrayGetValueAtIndex`. The null policy is what stops the array
+/// trying to retain, release or compare them as objects.
+pub fn new_range_array(ranges: &[crate::api::CFRange]) -> CFTypeRef {
+    let storage: Arc<[crate::api::CFRange]> = Arc::from(ranges);
+    let values: Vec<CFTypeRef> = storage
+        .iter()
+        .map(|range| range as *const crate::api::CFRange as CFTypeRef)
+        .collect();
+    make(
+        array_class(),
+        ArrayContents {
+            values,
+            policy: Policy::NONE,
+            mutable: false,
+            storage,
+        },
+    )
+}
+
+/// Copy values and their backing without treating raw pointers as objects.
+///
+/// # Safety
+///
+/// `object` must be null or a live array.
+pub unsafe fn copy_array(object: CFTypeRef, mutable: bool) -> CFTypeRef {
+    let snapshot = if let Some(a) =
+        unsafe { crate::boxed::contents_ref::<ArrayContents>(object, array_class()) }
+    {
+        (a.values.clone(), a.policy, Arc::clone(&a.storage))
+    } else if let Some(a) = unsafe { array_view(object) } {
+        (a.values.to_vec(), a.policy, Arc::from([]))
+    } else {
+        return std::ptr::null();
+    };
+    let (values, policy, storage) = snapshot;
+    let values = values.into_iter().map(|v| policy.retain(v)).collect();
+    make(
+        array_class(),
+        ArrayContents {
+            values,
+            policy,
+            mutable,
+            storage,
         },
     )
 }
@@ -542,15 +597,6 @@ impl DictionaryContents {
         Some(self.entries.swap_remove(at))
     }
 
-    /// Remove and release the pair whose key is equal to `key`. The pair is out
-    /// of the dictionary before a release can run guest code.
-    pub fn discard(&mut self, key: CFTypeRef) {
-        if let Some((key, value)) = self.remove(key) {
-            self.keys.release(key);
-            self.values.release(value);
-        }
-    }
-
     /// Take out every pair. The caller owns the references the dictionary held.
     pub fn take_all(&mut self) -> Vec<(CFTypeRef, CFTypeRef)> {
         self.index.clear();
@@ -561,9 +607,17 @@ impl DictionaryContents {
 pub fn dictionary_class() -> &'static Class {
     static CLASS: OnceLock<usize> = OnceLock::new();
     let p = *CLASS.get_or_init(|| {
-        objc::class::ptr(register::<DictionaryContents>(
+        // `NSDictionary` is the type, not `NSMutableDictionary`: a constant or
+        // guest-emitted dictionary reports `CFDictionaryGetTypeID()` because it
+        // descends from `NSDictionary`, and the heap dictionary has to report
+        // the same one.
+        let base = crate::base::abstract_class(c"NSDictionary", None);
+        crate::base::note_type_class(base);
+        let mutable = crate::base::abstract_class(c"NSMutableDictionary", Some(base));
+        objc::class::ptr(crate::boxed::register::<DictionaryContents>(
             c"__NSCFDictionary",
-            crate::base::mutable_pair(c"NSDictionary", c"NSMutableDictionary"),
+            Some(mutable),
+            false,
         )) as usize
     });
     // SAFETY: a leaked `Class` this crate registered.
@@ -588,6 +642,153 @@ pub fn new_dictionary(
 /// As [`contents`].
 pub unsafe fn dictionary<'a>(object: CFTypeRef) -> Option<&'a mut DictionaryContents> {
     unsafe { contents(object, dictionary_class()) }
+}
+
+/// A shared borrow of a heap dictionary, for the queries that only read.
+///
+/// A read-only question still went through [`dictionary`], which hands out
+/// `&mut`; two threads reading one dictionary, or a read inside a callback a
+/// release ran, then held two `&mut` to the same contents, which is undefined
+/// even though neither writes. Mirrors [`ArrayView`].
+pub struct DictionaryView<'a> {
+    contents: &'a DictionaryContents,
+}
+
+impl DictionaryView<'_> {
+    pub fn entries(&self) -> &[(CFTypeRef, CFTypeRef)] {
+        self.contents.entries()
+    }
+
+    pub fn len(&self) -> usize {
+        self.contents.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.contents.is_empty()
+    }
+
+    pub fn get(&self, key: CFTypeRef) -> Option<CFTypeRef> {
+        self.contents.get(key)
+    }
+
+    pub fn keys(&self) -> Policy {
+        self.contents.keys
+    }
+
+    pub fn values(&self) -> Policy {
+        self.contents.values
+    }
+
+    /// Whether the object was created mutable. A field set at creation, so
+    /// reading it through a shared borrow is as sound as any other field.
+    pub fn mutable(&self) -> bool {
+        self.contents.mutable
+    }
+}
+
+/// Borrow a heap dictionary's contents without claiming exclusive access.
+///
+/// # Safety
+///
+/// `object` must be null or a live object. Its contents must remain valid and
+/// unmodified for `'a`.
+pub unsafe fn dictionary_view<'a>(object: CFTypeRef) -> Option<DictionaryView<'a>> {
+    let contents =
+        unsafe { crate::boxed::contents_ref::<DictionaryContents>(object, dictionary_class()) }?;
+    Some(DictionaryView { contents })
+}
+
+/// Find a key without borrowing the dictionary across callbacks.
+///
+/// # Safety
+///
+/// `object` must be a live dictionary; callbacks must not mutate its keys.
+pub unsafe fn dictionary_position(object: CFTypeRef, key: CFTypeRef) -> Option<usize> {
+    let policy = unsafe { dictionary_view(object) }?.keys();
+    let hash = HashIndex::mix(policy.hash(key));
+    let candidates: Vec<_> = {
+        let view = unsafe { dictionary_view(object) }?;
+        view.contents
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| view.contents.index.hashes[*at] == hash)
+            .map(|(at, &(stored, _))| (at, stored))
+            .collect()
+    };
+    candidates
+        .into_iter()
+        .find_map(|(at, stored)| policy.equal(stored, key).then_some(at))
+}
+
+/// Mutate only between callbacks, so callbacks can read the same dictionary.
+///
+/// # Safety
+///
+/// As [`dictionary_position`].
+pub unsafe fn dictionary_set(object: CFTypeRef, key: CFTypeRef, value: CFTypeRef) {
+    let Some((keys, values)) = (unsafe { dictionary_view(object) })
+        .filter(|d| d.mutable())
+        .map(|d| (d.keys(), d.values()))
+    else {
+        return;
+    };
+    let value = values.retain(value);
+    if let Some(at) = unsafe { dictionary_position(object, key) } {
+        let old = {
+            let d = unsafe { dictionary(object) }.expect("a dictionary");
+            std::mem::replace(&mut d.entries[at].1, value)
+        };
+        values.release(old);
+    } else {
+        let key = keys.retain(key);
+        let hash = HashIndex::mix(keys.hash(key));
+        let d = unsafe { dictionary(object) }.expect("a dictionary");
+        d.entries.push((key, value));
+        d.index.push(hash);
+    }
+}
+
+/// # Safety
+///
+/// As [`dictionary_position`].
+pub unsafe fn dictionary_discard(object: CFTypeRef, key: CFTypeRef) {
+    if !unsafe { dictionary_view(object) }.is_some_and(|d| d.mutable()) {
+        return;
+    }
+    let Some(at) = (unsafe { dictionary_position(object, key) }) else {
+        return;
+    };
+    let (key, value, keys, values) = {
+        let d = unsafe { dictionary(object) }.expect("a dictionary");
+        d.index.swap_remove(at);
+        let (key, value) = d.entries.swap_remove(at);
+        (key, value, d.keys, d.values)
+    };
+    keys.release(key);
+    values.release(value);
+}
+
+/// Remove all entries before invoking any release callback.
+///
+/// # Safety
+///
+/// `object` must be null or a live dictionary.
+pub unsafe fn dictionary_remove_all(object: CFTypeRef) {
+    let Some((entries, keys, values)) =
+        (unsafe { dictionary(object) })
+            .filter(|d| d.mutable)
+            .map(|d| {
+                let (keys, values) = (d.keys, d.values);
+                (d.take_all(), keys, values)
+            })
+    else {
+        return;
+    };
+    for (key, value) in entries {
+        keys.release(key);
+        values.release(value);
+    }
 }
 
 /// The compiler's constant dictionary layout, as `Foundation` registers

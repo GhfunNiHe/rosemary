@@ -20,6 +20,17 @@ pub struct PatternCallbacks {
     release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
+#[cfg(test)]
+impl PatternCallbacks {
+    pub(crate) fn drawing(draw: unsafe extern "C" fn(*mut c_void, CFTypeRef)) -> Self {
+        Self {
+            version: 0,
+            draw: Some(draw),
+            release: None,
+        }
+    }
+}
+
 /// A rendered tile, kept so a pattern drawn many times at one scale calls its
 /// program back once.
 struct Tile {
@@ -39,7 +50,7 @@ struct Pattern {
     y_step: f64,
     colored: bool,
     callbacks: PatternCallbacks,
-    cache: *mut Option<Tile>,
+    cache: *mut std::sync::Mutex<Option<Tile>>,
 }
 
 /// `CGFunctionCallbacks`.
@@ -107,14 +118,14 @@ pub fn install() {
     );
 }
 
-fn object_of<'a, T>(object: CFTypeRef, class: &std::ffi::CStr) -> Option<&'a mut T> {
+fn object_of<'a, T>(object: CFTypeRef, class: &std::ffi::CStr) -> Option<&'a T> {
     let class = objc::class::lookup(class)?;
     // SAFETY: null or an object a guest received from this runtime.
     if object.is_null() || !unsafe { corefoundation::base::is_kind_of(object, class) } {
         return None;
     }
     // SAFETY: checked to be an instance of the class whose body is `T`.
-    Some(unsafe { &mut *(object as *mut T) })
+    Some(unsafe { &*(object as *const T) })
 }
 
 fn allocate<T>(class: &std::ffi::CStr) -> *mut T {
@@ -128,7 +139,7 @@ unsafe extern "C" fn pattern_dealloc(receiver: objc::object::Id, _sel: objc::sel
     unsafe {
         let pattern = &mut *(receiver as *mut Pattern);
         if let Some(release) = pattern.callbacks.release {
-            release(pattern.info);
+            darwin::call_as_darwin!(release(pattern.info));
         }
         if !pattern.cache.is_null() {
             drop(Box::from_raw(pattern.cache));
@@ -206,7 +217,7 @@ pub unsafe extern "C" fn CGPatternCreate(
         };
         (*pattern).colored = colored;
         (*pattern).callbacks = *callbacks;
-        (*pattern).cache = Box::into_raw(Box::new(None));
+        (*pattern).cache = Box::into_raw(Box::new(std::sync::Mutex::new(None)));
     }
     pattern as CFTypeRef
 }
@@ -229,6 +240,12 @@ pub unsafe extern "C" fn CGPatternRetain(pattern: CFTypeRef) -> CFTypeRef {
 /// The pattern's matrix: pattern space to the context's base space.
 pub(crate) fn pattern_matrix(pattern: CFTypeRef) -> Option<CGAffineTransform> {
     object_of::<Pattern>(pattern, c"__CGPattern").map(|p| p.matrix)
+}
+
+/// Whether a pattern draws its own colours (`isColored`), or `None` for
+/// something that is not a pattern.
+pub(crate) fn pattern_is_colored(pattern: CFTypeRef) -> Option<bool> {
+    object_of::<Pattern>(pattern, c"__CGPattern").map(|p| p.colored)
 }
 
 pub(crate) struct RenderedTile {
@@ -257,11 +274,17 @@ pub(crate) fn render_tile(
     let width = (x_step * scale).ceil().clamp(1.0, LIMIT) as u32;
     let height = (y_step * scale).ceil().clamp(1.0, LIMIT) as u32;
     // SAFETY: the cache this pattern was created with.
-    let cache = unsafe { &mut *p.cache };
-    if cache
+    let cache = unsafe { &*p.cache };
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_none_or(|t| (t.width, t.height) != (width, height))
-    {
+        .filter(|t| (t.width, t.height) == (width, height))
+        .map(|t| t.rgba.clone());
+    // Never hold the cache lock across a guest callback.
+    let mut pixels = if let Some(pixels) = cached {
+        pixels
+    } else {
         let draw = p.callbacks.draw?;
         // SAFETY: a context over its own storage; the callback is the
         // program's own, called as Quartz calls it, with the context then
@@ -284,24 +307,23 @@ pub(crate) fn render_tile(
                 f64::from(width) / x_step,
                 f64::from(height) / y_step,
             );
-            draw(p.info, context);
+            darwin::call_as_darwin!(draw(p.info, context));
             let data = crate::cgcontext::CGBitmapContextGetData(context) as *const u8;
             let rgba = std::slice::from_raw_parts(data, (width * height * 4) as usize).to_vec();
             crate::cgcontext::CGContextRelease(context);
             rgba
         };
-        *cache = Some(Tile {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(Tile {
             width,
             height,
-            rgba,
+            rgba: rgba.clone(),
         });
-    }
-    let tile = cache.as_ref()?;
-    let mut pixels = tile.rgba.clone();
+        rgba
+    };
     if !p.colored {
-        // An uncoloured pattern is a stencil: its coverage in the colour given.
+        // The stencil supplies coverage; both kinds get paint alpha at compositing.
         for pixel in pixels.as_chunks_mut::<4>().0 {
-            let a = f64::from(pixel[3]) / 255.0 * color[3].clamp(0.0, 1.0);
+            let a = f64::from(pixel[3]) / 255.0;
             let c = |v: f64| (v.clamp(0.0, 1.0) * a * 255.0).round() as u8;
             pixel.copy_from_slice(&[
                 c(color[0]),

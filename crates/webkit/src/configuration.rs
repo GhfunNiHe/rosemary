@@ -399,6 +399,21 @@ pub unsafe fn webpage_preferences_of(configuration: Id) -> Id {
     }
 }
 
+/// Returns a fresh owned (+1) copy of the configuration's default
+/// `WKWebpagePreferences` so a navigation delegate mutating it does not pollute
+/// the configuration's default instance.
+///
+/// # Safety
+///
+/// `configuration` must be a configuration.
+pub unsafe fn copy_webpage_preferences_of(configuration: Id) -> Id {
+    let default_prefs = unsafe { webpage_preferences_of(configuration) };
+    let snapshot = unsafe { webpage_preferences(default_prefs) }
+        .cloned()
+        .unwrap_or_default();
+    boxed::make(webpage_preferences_class(), snapshot)
+}
+
 /// The name the guest asked to have appended to the user agent.
 ///
 /// # Safety

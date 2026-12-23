@@ -4,14 +4,15 @@
 use std::ffi::c_void;
 use std::sync::atomic::AtomicU64;
 
-use crate::metadata::{ENUM_VWT, ENVIRONMENT_VALUES_SIZE, MetadataBlock, STRUCT_VWT};
+use crate::metadata::{
+    CONTEXT_KIND_ENUM, CONTEXT_KIND_STRUCT, ENUM_VWT, ENVIRONMENT_VALUES_SIZE, METADATA_KIND_ENUM,
+    METADATA_KIND_STRUCT, MetadataBlock, MetadataResponse, NominalDescriptor, STRUCT_VWT,
+};
 
-/// Swift's inline `RefCountBitsT` word for strong count 2: one permanent pin
-/// held by this crate plus the +1 reference returned to the guest. Balanced
-/// `swift_retain`/`swift_release` calls leave the pin at 1, so `libswiftCore`
-/// never reaches its dealloc slow path for an opaque box without real Swift
-/// class metadata.
-const PINNED_REFCOUNTS: u64 = 0x3 | (1u64 << 33);
+// Swift stores the strong count minus one, plus the implicit unowned reference.
+const PURE_SWIFT_DEALLOC: u64 = 1;
+const INITIAL_UNOWNED: u64 = 1 << 1;
+const INITIAL_REFCOUNTS: u64 = PURE_SWIFT_DEALLOC | INITIAL_UNOWNED;
 
 /// `Color.RGBColorSpace.sRGB` tag value (4-byte Swift resilient enum global).
 pub static RGB_COLOR_SPACE_SRGB: u32 = 0;
@@ -20,34 +21,81 @@ pub static RGB_COLOR_SPACE_SRGB: u32 = 0;
 pub static COLOR_SCHEME_LIGHT: u32 = 0;
 pub static COLOR_SCHEME_DARK: u32 = 1;
 
-/// Readable placeholder for the nominal type descriptors and witness table
-/// `FluentUI.framework` imports as data symbols.
-#[repr(C, align(16))]
-pub struct DataBlob(pub [usize; 16]);
-
-pub static COLOR_NOMINAL_TYPE_DESCRIPTOR: DataBlob = DataBlob([0; 16]);
-pub static COLOR_RESOLVED_NOMINAL_TYPE_DESCRIPTOR: DataBlob = DataBlob([0; 16]);
-pub static COLOR_RESOLVED_SHAPE_STYLE_WITNESS_TABLE: DataBlob = DataBlob([0; 16]);
+pub static COLOR_NOMINAL_TYPE_DESCRIPTOR: NominalDescriptor =
+    NominalDescriptor::new(CONTEXT_KIND_STRUCT);
+pub static COLOR_RESOLVED_NOMINAL_TYPE_DESCRIPTOR: NominalDescriptor =
+    NominalDescriptor::new(CONTEXT_KIND_STRUCT);
 
 /// Static readable metadata pointed to by every [`ColorBox`]'s first word.
 #[repr(C, align(16))]
 struct BoxMetadata {
-    _pad: usize,
+    // HeapMetadataHeader::destroy is two words before the metadata address point.
+    destroy: unsafe extern "C" fn(),
     _vwt: usize,
     kind: usize,
     _extra: [usize; 16],
 }
 
+// The Swift heap destroyer receives its object in the swiftself register.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn destroy_box() {
+    core::arch::naked_asm!("mov x0, x20", "b {imp}", imp = sym destroy_box_impl);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn destroy_box() {
+    core::arch::naked_asm!("mov rdi, r13", "jmp {imp}", imp = sym destroy_box_impl);
+}
+
+unsafe extern "C" fn destroy_box_impl(color: *mut ColorBox) {
+    // SAFETY: final strong release of a private, component-only allocation.
+    unsafe { objc::allocator::guest_free(color.cast()) };
+}
+
+/// Emulation cannot enter the native swiftself adapter in the heap header.
+///
+/// # Safety
+/// For the box destroyer, `color` must be the object on its final strong release.
+#[inline]
+pub unsafe fn try_destroy_box(callee: u64, color: *mut ColorBox) -> bool {
+    if callee != BOX_METADATA.destroy as *const () as u64 || !unsafe { is_our_box(color) } {
+        return false;
+    }
+    // SAFETY: the caller supplies swiftself, and its metadata matches this box.
+    unsafe { destroy_box_impl(color) };
+    true
+}
+
 static BOX_METADATA: BoxMetadata = BoxMetadata {
-    _pad: 0,
+    destroy: destroy_box,
     _vwt: 0,
     kind: 0,
     _extra: [0; 16],
 };
 
-pub static RGB_COLOR_SPACE_METADATA: MetadataBlock = MetadataBlock::new(&ENUM_VWT as *const _);
-pub static COLOR_SCHEME_METADATA: MetadataBlock = MetadataBlock::new(&ENUM_VWT as *const _);
-pub static ENVIRONMENT_VALUES_METADATA: MetadataBlock = MetadataBlock::new(&STRUCT_VWT as *const _);
+/// Minimal context descriptors for the enum and struct metadata blocks.
+static RGB_COLOR_SPACE_DESCRIPTOR: NominalDescriptor = NominalDescriptor::new(CONTEXT_KIND_ENUM);
+static COLOR_SCHEME_DESCRIPTOR: NominalDescriptor = NominalDescriptor::new(CONTEXT_KIND_ENUM);
+static ENVIRONMENT_VALUES_DESCRIPTOR: NominalDescriptor =
+    NominalDescriptor::new(CONTEXT_KIND_STRUCT);
+
+pub static RGB_COLOR_SPACE_METADATA: MetadataBlock = MetadataBlock::new(
+    &ENUM_VWT as *const _,
+    METADATA_KIND_ENUM,
+    &RGB_COLOR_SPACE_DESCRIPTOR,
+);
+pub static COLOR_SCHEME_METADATA: MetadataBlock = MetadataBlock::new(
+    &ENUM_VWT as *const _,
+    METADATA_KIND_ENUM,
+    &COLOR_SCHEME_DESCRIPTOR,
+);
+pub static ENVIRONMENT_VALUES_METADATA: MetadataBlock = MetadataBlock::new(
+    &STRUCT_VWT as *const _,
+    METADATA_KIND_STRUCT,
+    &ENVIRONMENT_VALUES_DESCRIPTOR,
+);
 
 /// `SwiftUI.Color` is a 1-word struct holding a pointer to an opaque
 /// `AnyColorBox` Swift object. The first two words match Swift's `HeapObject`
@@ -57,10 +105,7 @@ pub static ENVIRONMENT_VALUES_METADATA: MetadataBlock = MetadataBlock::new(&STRU
 pub struct ColorBox {
     pub metadata: *const c_void,
     pub refcounts: AtomicU64,
-    /// Retained `NSColor` (+1), when created from one.
-    pub ns_color: *mut c_void,
-    /// Retained `CGColorRef` (+1), when created from one.
-    pub cg_color: *mut c_void,
+    // Source colors are resolved eagerly; the box owns no external references.
     pub red: f64,
     pub green: f64,
     pub blue: f64,
@@ -88,8 +133,6 @@ fn alloc_color_box(
     blue: f64,
     opacity: f64,
     color_space: u32,
-    ns_color: *mut c_void,
-    cg_color: *mut c_void,
 ) -> *mut ColorBox {
     // SAFETY: `guest_malloc` returns `size_of::<ColorBox>()` writable bytes or
     // null; guest memory is addressable by the host on both backends.
@@ -102,9 +145,7 @@ fn alloc_color_box(
     unsafe {
         raw.write(ColorBox {
             metadata: box_metadata_ptr(),
-            refcounts: AtomicU64::new(PINNED_REFCOUNTS),
-            ns_color,
-            cg_color,
+            refcounts: AtomicU64::new(INITIAL_REFCOUNTS),
             red,
             green,
             blue,
@@ -169,26 +210,6 @@ fn cg_color_components(cg_color: *mut c_void) -> (f64, f64, f64, f64) {
     }
 }
 
-fn retain_ns_color(ns_color: *mut c_void) -> *mut c_void {
-    if ns_color.is_null() {
-        std::ptr::null_mut()
-    } else {
-        // SAFETY: the caller passes an `NSColor` object.
-        objc::arc::retain(ns_color as objc::object::Id)
-    }
-}
-
-fn retain_cg_color(cg_color: *mut c_void) -> *mut c_void {
-    if cg_color.is_null() {
-        std::ptr::null_mut()
-    } else {
-        appkit::bootstrap();
-        // SAFETY: the caller passes a `CGColorRef`; `CGColorRetain` forwards to
-        // CoreFoundation's retain.
-        unsafe { appkit::cgcontext::CGColorRetain(cg_color) as *mut c_void }
-    }
-}
-
 pub(crate) fn ns_color_from_components(
     red: f64,
     green: f64,
@@ -228,57 +249,35 @@ pub(crate) fn ns_color_from_components(
 }
 
 /// `SwiftUI.Color.init(_ nsColor: NSColor)` and `init(nsColor: NSColor)`.
+///
+/// Resolving eagerly keeps the box independent of the source object's lifetime.
 pub unsafe extern "C" fn color_init_ns_color(ns_color: *mut c_void) -> *mut ColorBox {
     let (red, green, blue, opacity) = ns_color_components(ns_color);
-    let owned_ns = retain_ns_color(ns_color);
-    alloc_color_box(red, green, blue, opacity, 0, owned_ns, std::ptr::null_mut())
+    alloc_color_box(red, green, blue, opacity, 0)
 }
 
 /// `SwiftUI.Color.init(_ cgColor: CGColor)`.
+///
+/// As in [`color_init_ns_color`], no source object is retained.
 pub unsafe extern "C" fn color_init_cg_color(cg_color: *mut c_void) -> *mut ColorBox {
     let (red, green, blue, opacity) = cg_color_components(cg_color);
-    let owned_cg = retain_cg_color(cg_color);
-    alloc_color_box(red, green, blue, opacity, 0, std::ptr::null_mut(), owned_cg)
+    alloc_color_box(red, green, blue, opacity, 0)
 }
 
 /// `SwiftUI.Color.black`.
 pub extern "C" fn color_black() -> *mut ColorBox {
-    alloc_color_box(
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-        0,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    )
+    alloc_color_box(0.0, 0.0, 0.0, 1.0, 0)
 }
 
 /// `SwiftUI.Color.clear`.
 pub extern "C" fn color_clear() -> *mut ColorBox {
-    alloc_color_box(
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    )
+    alloc_color_box(0.0, 0.0, 0.0, 0.0, 0)
 }
 
 /// `SwiftUI.Color.opacity(_:)`.
 pub unsafe extern "C" fn color_opacity(color: *mut ColorBox, opacity: f64) -> *mut ColorBox {
     let (red, green, blue, alpha) = unsafe { components_of(color) }.unwrap_or((0.0, 0.0, 0.0, 1.0));
-    alloc_color_box(
-        red,
-        green,
-        blue,
-        alpha * opacity,
-        0,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    )
+    alloc_color_box(red, green, blue, alpha * opacity, 0)
 }
 
 /// `SwiftUI.Color.init(_ colorSpace: RGBColorSpace, red: Double, green: Double, blue: Double, opacity: Double)`.
@@ -298,20 +297,12 @@ pub unsafe extern "C" fn color_init_rgb(
         // SAFETY: the caller passes a buffer holding a 4-byte `RGBColorSpace`.
         unsafe { *color_space }
     };
-    alloc_color_box(
-        red,
-        green,
-        blue,
-        opacity,
-        space,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    )
+    alloc_color_box(red, green, blue, opacity, space)
 }
 
 /// `SwiftUI.Color.RGBColorSpace` type metadata accessor.
-pub extern "C" fn rgb_color_space_metadata(_request: *mut c_void) -> *mut c_void {
-    RGB_COLOR_SPACE_METADATA.ptr()
+pub extern "C" fn rgb_color_space_metadata(_request: *mut c_void) -> MetadataResponse {
+    RGB_COLOR_SPACE_METADATA.response()
 }
 
 /// `SwiftUI.Color.==`.
@@ -360,32 +351,15 @@ pub extern "C" fn color_init_resolved(resolved: ColorResolved) -> *mut ColorBox 
         resolved.blue as f64,
         resolved.opacity as f64,
         0,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
     )
 }
 
 /// `SwiftUI.Color.init<Style: ShapeStyle & Hashable>(_ style: Style)`.
 ///
-/// A minimal stub: the style value is opaque without its witness tables, so a
-/// clean opaque colour box is returned instead of interpreting it.
-pub unsafe extern "C" fn color_init_shape_style(
-    _style: *const c_void,
-    _metadata: *const c_void,
-    _style_witness: *const c_void,
-    _hashable_witness: *const c_void,
-) -> *mut ColorBox {
-    alloc_color_box(
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-        0,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    )
-}
-
+/// The generic `ShapeStyle` witness table is not implemented. Rather than
+/// returning a null `Color` from a non-failable initializer - which the caller
+/// cannot tell from a real value - the symbol is not exported, so a guest that
+/// imports it fails to resolve instead of silently producing a broken color.
 /// `NSColor.init(_ color: SwiftUI.Color)` from SwiftUI's AppKit extension.
 pub unsafe extern "C" fn ns_color_init_with_color(color: *mut ColorBox) -> *mut c_void {
     let (red, green, blue, opacity) =
@@ -394,8 +368,8 @@ pub unsafe extern "C" fn ns_color_init_with_color(color: *mut ColorBox) -> *mut 
 }
 
 /// `SwiftUI.ColorScheme` type metadata accessor.
-pub extern "C" fn color_scheme_metadata(_request: *mut c_void) -> *mut c_void {
-    COLOR_SCHEME_METADATA.ptr()
+pub extern "C" fn color_scheme_metadata(_request: *mut c_void) -> MetadataResponse {
+    COLOR_SCHEME_METADATA.response()
 }
 
 /// `SwiftUI.ColorScheme.==`.
@@ -408,8 +382,8 @@ pub unsafe extern "C" fn color_scheme_eq(a: *const u32, b: *const u32) -> bool {
 }
 
 /// `SwiftUI.EnvironmentValues` type metadata accessor.
-pub extern "C" fn environment_values_metadata(_request: *mut c_void) -> *mut c_void {
-    ENVIRONMENT_VALUES_METADATA.ptr()
+pub extern "C" fn environment_values_metadata(_request: *mut c_void) -> MetadataResponse {
+    ENVIRONMENT_VALUES_METADATA.response()
 }
 
 pub(crate) unsafe fn env_values_init_impl(out: *mut u8) {

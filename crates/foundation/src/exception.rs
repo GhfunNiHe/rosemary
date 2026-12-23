@@ -173,6 +173,30 @@ unsafe extern "C" fn report_method(
     unsafe { report_failure(&location, file, line, format, arguments) }
 }
 
+unsafe fn assertion_exception(reason: Id) -> Id {
+    let class = objc::class::lookup(c"NSException").expect("NSException");
+    unsafe {
+        exception_with(
+            objc::class::ptr(class) as Id,
+            objc::sel::get("exceptionWithName:reason:userInfo:"),
+            interned_name("NSInternalInconsistencyException") as Id,
+            reason,
+            std::ptr::null_mut(),
+        )
+    }
+}
+
+/// Build an unprocessed exception for the guest's objc_exception_throw.
+///
+/// # Safety
+///
+/// `format` must be a live string escaped by the variadic message bridge.
+pub unsafe fn rendered_assertion_exception(format: Id) -> Id {
+    let bytes = crate::string::unescape_rendered(&unsafe { crate::string::bytes(format) });
+    let reason = objc::arc::autorelease(corefoundation::string::from_bytes(&bytes, false) as Id);
+    unsafe { assertion_exception(reason) }
+}
+
 unsafe fn report_failure(
     location: &str,
     file: Id,
@@ -197,16 +221,7 @@ unsafe fn report_failure(
             objc::arc::autorelease(corefoundation::string::from_bytes(&rendered, false) as Id)
         }
     };
-    let class = objc::class::lookup(c"NSException").expect("NSException");
-    let exception = unsafe {
-        exception_with(
-            objc::class::ptr(class) as Id,
-            objc::sel::get("exceptionWithName:reason:userInfo:"),
-            interned_name("NSInternalInconsistencyException") as Id,
-            reason,
-            std::ptr::null_mut(),
-        )
-    };
+    let exception = unsafe { assertion_exception(reason) };
     let preprocess = objc::api::exception_preprocessor();
     let thrown = unsafe { darwin::call_as_darwin!(preprocess(exception)) };
     let file = unsafe { crate::string::bytes(file) };
@@ -290,6 +305,28 @@ mod tests {
         assert_ne!(other, 0);
         assert_ne!(first as usize, other);
         assert_eq!(first, handler());
+    }
+
+    #[test]
+    fn translated_assertion_builds_an_exception_without_reinterpreting_percent_signs() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let format = crate::string::from_str("progress: 50%% (%%@)");
+        unsafe {
+            let object = rendered_assertion_exception(format);
+            let exception = exception_of(object).unwrap();
+            assert_eq!(
+                crate::string::bytes(exception.name),
+                b"NSInternalInconsistencyException"
+            );
+            assert_eq!(
+                crate::string::bytes(exception.reason),
+                b"progress: 50% (%@)"
+            );
+            assert!(exception.user_info.is_null());
+        }
+        objc::arc::release(format);
+        objc::arc::pool_pop(pool);
     }
 
     #[test]

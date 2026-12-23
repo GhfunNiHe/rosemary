@@ -893,9 +893,11 @@ mod tests {
             for (name, mutable) in [(c"NSDictionary", false), (c"NSMutableDictionary", true)] {
                 let d = with(class(name), sel, value, key);
                 assert_eq!(
-                    corefoundation::collections::dictionary(d as corefoundation::base::CFTypeRef)
-                        .expect("a dictionary")
-                        .mutable,
+                    corefoundation::collections::dictionary_view(
+                        d as corefoundation::base::CFTypeRef
+                    )
+                    .expect("a dictionary")
+                    .mutable(),
                     mutable,
                     "{name:?}"
                 );

@@ -141,13 +141,23 @@ struct CreatedBlock {
 struct BlockState {
     inner: u64,
     cancelled: AtomicBool,
-    started: AtomicBool,
     done: Mutex<bool>,
+    notifications: Mutex<Vec<(u64, u64)>>,
     wake: Condvar,
 }
 
 impl Drop for BlockState {
     fn drop(&mut self) {
+        for (queue, block) in self
+            .notifications
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            release(block);
+            // SAFETY: each pending notification owns a queue reference.
+            unsafe { super::object::release(queue) };
+        }
         if self.inner != 0 {
             release(self.inner);
         }
@@ -158,7 +168,15 @@ impl BlockState {
     fn complete(&self) {
         let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         *done = true;
+        let notifications =
+            std::mem::take(&mut *self.notifications.lock().unwrap_or_else(|e| e.into_inner()));
         self.wake.notify_all();
+        drop(done);
+        for (queue, block) in notifications {
+            super::queue::async_owned(queue, block);
+            // SAFETY: submission takes its own reference before this one ends.
+            unsafe { super::object::release(queue) };
+        }
     }
 }
 
@@ -214,11 +232,6 @@ unsafe extern "C" fn created_invoke(block: u64) {
         state.complete();
         return;
     }
-    state.started.store(true, Ordering::Release);
-    if state.cancelled.load(Ordering::Acquire) {
-        state.complete();
-        return;
-    }
     // SAFETY: the caller's block was copied when this block was created, and
     // its code pointers are callable on this thread.
     unsafe { invoke(state.inner) };
@@ -253,8 +266,8 @@ pub unsafe extern "C" fn block_create(_flags: u64, block: u64) -> u64 {
     let state = Arc::new(BlockState {
         inner,
         cancelled: AtomicBool::new(false),
-        started: AtomicBool::new(false),
         done: Mutex::new(false),
+        notifications: Mutex::new(Vec::new()),
         wake: Condvar::new(),
     });
     let raw_state = Arc::into_raw(state);
@@ -302,9 +315,6 @@ pub unsafe extern "C" fn block_cancel(handle: u64) {
     // SAFETY: the state pointer is a live `Arc` allocation for this block.
     let state = unsafe { &*block.state };
     state.cancelled.store(true, Ordering::Release);
-    if !state.started.load(Ordering::Acquire) {
-        state.complete();
-    }
 }
 
 /// `long dispatch_block_testcancel(dispatch_block_t)`.
@@ -373,36 +383,20 @@ pub unsafe extern "C" fn block_notify(handle: u64, queue: u64, notification: u64
     let Some(copied) = copy(notification) else {
         return;
     };
-    let state_ptr = block.state;
-    // SAFETY: the state pointer is a live `Arc` allocation for this block.
-    let state = unsafe { &*state_ptr };
-    let complete = *state.done.lock().unwrap_or_else(|e| e.into_inner());
-    if complete {
+    // SAFETY: the state pointer is a live Arc allocation for this block.
+    let state = unsafe { &*block.state };
+    let done = state.done.lock().unwrap_or_else(|e| e.into_inner());
+    if *done {
+        drop(done);
         super::queue::async_owned(queue, copied);
-        return;
-    }
-    // SAFETY: the waiting thread takes a reference of its own.
-    unsafe { Arc::increment_strong_count(state_ptr) };
-    let state_addr = state_ptr as usize;
-    let spawned = std::thread::Builder::new()
-        .name("dispatch-block-notify".into())
-        .spawn(move || {
-            // SAFETY: the reference taken above.
-            let state = unsafe { Arc::from_raw(state_addr as *const BlockState) };
-            {
-                let mut done = state.done.lock().unwrap_or_else(|e| e.into_inner());
-                while !*done {
-                    done = state.wake.wait(done).unwrap_or_else(|e| e.into_inner());
-                }
-            }
-            super::queue::async_owned(queue, copied);
-        });
-    if spawned.is_err() {
-        // SAFETY: no waiter took the reference; drop it and the block copy.
-        unsafe {
-            Arc::decrement_strong_count(state_addr as *const BlockState);
-        }
-        release(copied);
+    } else {
+        // Registration and completion use the same lock to avoid lost wakeups.
+        super::object::retain(queue);
+        state
+            .notifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((queue, copied));
     }
 }
 
@@ -502,6 +496,7 @@ mod tests {
     /// `invoke` must be found at the ABI's offset and called with the block itself.
     #[test]
     fn a_block_is_invoked_through_its_literal() {
+        let _guard = RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         RAN.store(0, Ordering::Release);
         let literal = Literal {
             isa: 0,
@@ -547,12 +542,40 @@ mod tests {
         assert_ne!(cancelled, 0);
         unsafe { block_cancel(cancelled) };
         assert_ne!(unsafe { block_testcancel(cancelled) }, 0);
+        assert_ne!(unsafe { block_wait(cancelled, 0) }, 0);
         // SAFETY: a cancelled block simply does not run its caller's block.
         unsafe { invoke(cancelled) };
         assert_eq!(RAN.load(Ordering::SeqCst), 1);
 
         assert_eq!(unsafe { block_wait(cancelled, 0) }, 0);
         release(cancelled);
+        release(created);
+    }
+
+    #[test]
+    fn cancelling_a_suspended_submission_does_not_complete_it() {
+        let _guard = test_runtime();
+        RAN.store(0, Ordering::SeqCst);
+        let inner = stack_literal();
+        let created = unsafe { block_create(0, &inner as *const Literal as u64) };
+        assert_ne!(created, 0);
+        let queue = super::super::queue::create_serial("cancel suspended block");
+        unsafe extern "C" fn fence(_: *mut c_void) {}
+        unsafe {
+            super::super::queue::suspend(queue);
+            super::super::queue::async_(queue, created);
+            block_notify(created, queue, &inner as *const Literal as u64);
+            block_cancel(created);
+            assert_ne!(block_wait(created, 0), 0);
+            assert_eq!(RAN.load(Ordering::SeqCst), 0);
+            super::super::queue::resume(queue);
+            // The first fence follows execution; the second follows its notification.
+            super::super::queue::sync_f(queue, 0, fence as *const () as u64);
+            super::super::queue::sync_f(queue, 0, fence as *const () as u64);
+            assert_eq!(block_wait(created, 0), 0);
+            assert_eq!(RAN.load(Ordering::SeqCst), 1);
+            super::super::object::release(queue);
+        }
         release(created);
     }
 
@@ -606,9 +629,11 @@ mod tests {
         let notification = stack_literal();
         // SAFETY: the queue is live and the block is only read by our wrapper.
         unsafe { block_notify(created, queue, &notification as *const Literal as u64) };
+        assert_eq!(super::super::object::retain_count(queue), 2);
+        // Only the pending notification now keeps the queue alive.
+        unsafe { super::super::object::release(queue) };
         // Run the created block; the notification is then queued and runs.
         unsafe { invoke(created) };
-        assert_eq!(RAN.load(Ordering::SeqCst), 1);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while RAN.load(Ordering::SeqCst) < 2 {
             assert!(
@@ -617,8 +642,6 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        // SAFETY: giving up the create reference.
-        unsafe { super::super::object::release(queue) };
         release(created);
     }
 
@@ -635,6 +658,7 @@ mod tests {
         static SUM: AtomicU64 = AtomicU64::new(0);
         static REGION: AtomicU64 = AtomicU64::new(0);
         unsafe extern "C" fn add_index(_block: u64, index: u64) {
+            assert_eq!(unsafe { super::super::queue::get_specific(1) }, 42);
             SUM.fetch_add(index, Ordering::SeqCst);
         }
         unsafe extern "C" fn check_data(
@@ -656,8 +680,13 @@ mod tests {
             invoke: add_index as *const () as usize as u64,
             descriptor: &SIMPLE_DESCRIPTOR as *const SimpleDescriptor as u64,
         };
-        // SAFETY: a live block and a zero queue, which `dispatch_apply` ignores.
-        unsafe { super::super::sync::apply(5, 0, &apply_block as *const Literal as u64) };
+        let queue = super::super::queue::create_serial("block apply");
+        // SAFETY: the queue and block stay live through the synchronous call.
+        unsafe {
+            super::super::queue::set_specific(queue, 1, 42, 0);
+            super::super::sync::apply(5, queue, &apply_block as *const Literal as u64);
+            super::super::object::release(queue);
+        }
         assert_eq!(SUM.load(Ordering::SeqCst), 0 + 1 + 2 + 3 + 4);
 
         let data =

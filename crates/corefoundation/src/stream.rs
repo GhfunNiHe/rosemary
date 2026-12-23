@@ -743,7 +743,7 @@ mod tests {
         assert!(error.is_null());
         // SAFETY: a dictionary the call made.
         assert_eq!(
-            unsafe { crate::collections::dictionary(list) }.map(|d| d.len()),
+            unsafe { crate::collections::dictionary_view(list) }.map(|d| d.len()),
             Some(1)
         );
         // SAFETY: both are ours.

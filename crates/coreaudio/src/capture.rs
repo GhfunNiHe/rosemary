@@ -25,10 +25,10 @@ fn slice_frames() -> u32 {
     crate::hal::input_buffer_frames().clamp(1, crate::render::FRAMES_PER_PULL_MAX)
 }
 
-/// Open the recording device for `unit`, paused.
-pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
-    let Some(spec) = sdl_spec(&format(unit)) else {
-        return FORMAT_NOT_SUPPORTED;
+/// Open a paused recording device, without holding the unit's callback lock.
+pub(crate) fn open(format: Format, handle: *mut c_void) -> Result<sdl3::AudioStream, i32> {
+    let Some(spec) = sdl_spec(&format) else {
+        return Err(FORMAT_NOT_SUPPORTED);
     };
     // Half a slice per device period, so a slice is passed on as soon as it is
     // whole. At SDL's default the PulseAudio backend delivers several slices in
@@ -36,24 +36,20 @@ pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
     let device_frames = (slice_frames() / 2).max(64);
     // SAFETY: `record` has SDL's callback prototype, and `handle` is a key into
     // a table that outlives the process.
-    let stream =
-        unsafe { sdl3::audio::open_recording_sized(spec, device_frames, Some(record), handle) };
-    let status = match stream {
-        Some(stream) => {
-            unit.capture = stream;
-            unit.recorded = 0;
-            SUCCESS
-        }
-        None => CANNOT_DO_IN_CURRENT_CONTEXT,
+    let result = match unsafe {
+        sdl3::audio::open_recording_sized(spec, device_frames, Some(record), handle)
+    } {
+        Some(stream) => Ok(stream),
+        None => Err(CANNOT_DO_IN_CURRENT_CONTEXT),
     };
     crate::trace::say(
         format_args!(
             "open recording {} Hz, {} channels",
             spec.freq, spec.channels
         ),
-        status,
+        result.as_ref().err().copied().unwrap_or(SUCCESS),
     );
-    status
+    result
 }
 
 /// # Safety
@@ -92,7 +88,7 @@ unsafe extern "C" fn record(
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => return,
             };
-            if !unit.running || unit.capture != stream {
+            if !unit.running || unit.stopping || unit.capture != stream {
                 return;
             }
             let format = format(&unit);

@@ -232,37 +232,47 @@ pub unsafe extern "C" fn group_async_f(handle: u64, q: u64, context: u64, functi
 /// `void dispatch_apply_f(size_t iterations, dispatch_queue_t, void *context,
 /// void (*work)(void *, size_t))`
 ///
-/// Every iteration, in order, on the calling thread. libdispatch may spread
-/// them over a concurrent queue's threads but promises only that all have run
-/// when this returns, and a guest function called on a thread this runtime
-/// did not start for the guest would find none of its thread state.
-pub unsafe extern "C" fn apply_f(iterations: usize, _queue: u64, context: u64, work: u64) {
+/// Iterations may run serially, but must participate in the supplied queue.
+pub unsafe extern "C" fn apply_f(iterations: usize, queue: u64, context: u64, work: u64) {
     if work == 0 {
         return;
     }
-    // SAFETY: the guest's `void (*)(void *, size_t)`, called with its context.
-    let f = unsafe { std::mem::transmute::<u64, unsafe extern "C" fn(*mut c_void, usize)>(work) };
+    unsafe extern "C" fn run(context: *mut c_void) {
+        // SAFETY: sync_f finishes before the caller's iteration record expires.
+        let &(work, context, index) = unsafe { &*context.cast::<(u64, u64, usize)>() };
+        let f =
+            unsafe { std::mem::transmute::<u64, unsafe extern "C" fn(*mut c_void, usize)>(work) };
+        // AUTO does not enter a queue worker's Darwin thread scope.
+        unsafe { crate::call_as_darwin!(f(context as *mut c_void, index)) };
+    }
     for index in 0..iterations {
-        unsafe { f(context as *mut c_void, index) };
+        let record = (work, context, index);
+        let address = &record as *const _ as u64;
+        if queue == 0 {
+            // DISPATCH_APPLY_AUTO has no explicit queue.
+            unsafe { run(address as *mut c_void) };
+        } else {
+            unsafe { super::queue::sync_f(queue, address, run as *const () as u64) };
+        }
     }
 }
 
 /// `void dispatch_apply(size_t iterations, dispatch_queue_t queue,
 /// void (^block)(size_t))`.
 ///
-/// Runs every iteration in order on the calling thread, like [`apply_f`], then
-/// releases the copy the block was invoked through.
-pub unsafe extern "C" fn apply(iterations: usize, _queue: u64, block: u64) {
+/// Runs every iteration synchronously on the supplied queue, like [`apply_f`].
+pub unsafe extern "C" fn apply(iterations: usize, queue: u64, block: u64) {
     if block == 0 {
         return;
     }
     let Some(copied) = super::block::copy(block) else {
         return;
     };
-    for index in 0..iterations {
-        // SAFETY: the block's invoke takes the block and the iteration index.
-        unsafe { super::block::invoke_with(copied, index as u64) };
+    unsafe extern "C" fn run(block: *mut c_void, index: usize) {
+        // SAFETY: the copied block stays live until apply_f returns.
+        unsafe { super::block::invoke_with(block as u64, index as u64) };
     }
+    unsafe { apply_f(iterations, queue, copied, run as *const () as u64) };
     super::block::release(copied);
 }
 

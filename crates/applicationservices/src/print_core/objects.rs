@@ -11,8 +11,8 @@ use objc::class::Class;
 use crate::cf::{self, Retained};
 
 use super::types::{
-    K_PM_LANDSCAPE, K_PM_PORTRAIT, K_PM_REVERSE_LANDSCAPE, OSStatus, PMPaperMargins, PMRect,
-    PMResolution,
+    K_PM_LANDSCAPE, K_PM_PORTRAIT, K_PM_REVERSE_LANDSCAPE, OSStatus, PARAM_ERR, PMPaperMargins,
+    PMRect, PMResolution,
 };
 
 pub(crate) const DEFAULT_PRINTER_ID: &str = "com.apple.rosemary.virtual_printer";
@@ -307,12 +307,14 @@ pub(crate) fn default_paper_list(printer_id: CFTypeRef) -> Retained {
     Retained::new(array)
 }
 
-pub(crate) unsafe extern "C" fn PMRetain(object: CFTypeRef) -> CFTypeRef {
+pub(crate) unsafe extern "C" fn PMRetain(object: CFTypeRef) -> OSStatus {
     if object.is_null() {
-        return std::ptr::null();
+        return PARAM_ERR;
     }
-    // SAFETY: the caller passes a live CoreFoundation object.
-    unsafe { corefoundation::api::CFRetain(object) }
+    // SAFETY: the caller passes a live CoreFoundation object; retain +1 is
+    // reported as `noErr`, as PrintCore's `PMRetain` does.
+    unsafe { corefoundation::api::CFRetain(object) };
+    super::types::NO_ERR
 }
 
 pub(crate) unsafe extern "C" fn PMRelease(object: CFTypeRef) -> OSStatus {

@@ -206,16 +206,18 @@ unsafe extern "C" fn set_environment(receiver: Id, _sel: Sel, dictionary: Id) {
         return;
     };
     // SAFETY: an `NSDictionary` of strings, or nil.
-    task.environment = unsafe { corefoundation::collections::dictionary(dictionary as CFTypeRef) }
-        .map(|dictionary| {
-            dictionary
-                .entries()
-                .iter()
-                .filter_map(|(key, value)| unsafe {
-                    Some((text(*key as Id)?, text(*value as Id)?))
-                })
-                .collect()
-        });
+    task.environment =
+        unsafe { corefoundation::collections::dictionary_view(dictionary as CFTypeRef) }.map(
+            |dictionary| {
+                dictionary
+                    .entries()
+                    .iter()
+                    .filter_map(|(key, value)| unsafe {
+                        Some((text(*key as Id)?, text(*value as Id)?))
+                    })
+                    .collect()
+            },
+        );
 }
 
 /// `-environment`: only what was set. Nil means the parent's, as on macOS.

@@ -4,7 +4,7 @@
 //! calling `Color.init(_ nsColor:)`, `Color.init(_ cgColor:)`,
 //! `Color.init(_:red:green:blue:opacity:)` and `Color.opacity(_:)`, and reads
 //! `ColorScheme`/`EnvironmentValues` metadata while initializing `Theme.shared`.
-//! This crate answers those Swift ABI symbols with opaque pinned colour boxes
+//! This crate answers those Swift ABI symbols with ARC-managed colour boxes
 //! and minimal Swift value-witness metadata so those initializers complete.
 
 pub mod color;
@@ -25,7 +25,6 @@ exports::exports! {
         "$s7SwiftUI5ColorV4hash4intoys6HasherVz_tF" => color::color_hash,
         "$s7SwiftUI5ColorV7resolve2inAC8ResolvedVAA17EnvironmentValuesV_tF" => color::color_resolve,
         "$s7SwiftUI5ColorVyA2C8ResolvedVcfC" => color::color_init_resolved,
-        "$s7SwiftUI5ColorVyACxcSHRzAA10ShapeStyleRzAC8ResolvedVAeaDPRtzlufC" => color::color_init_shape_style,
         "$sSo7NSColorC7SwiftUIEyAbC5ColorVcfC" => color::ns_color_init_with_color,
         // SwiftUI.ColorScheme and SwiftUI.EnvironmentValues
         "$s7SwiftUI11ColorSchemeOMa" => color::color_scheme_metadata,
@@ -44,7 +43,6 @@ exports::exports! {
         // Data descriptors imported by FluentUI.framework.
         "$s7SwiftUI5ColorVMn" => &color::COLOR_NOMINAL_TYPE_DESCRIPTOR as *const _ as usize as u64,
         "$s7SwiftUI5ColorV8ResolvedVMn" => &color::COLOR_RESOLVED_NOMINAL_TYPE_DESCRIPTOR as *const _ as usize as u64,
-        "$s7SwiftUI5ColorV8ResolvedVAA10ShapeStyleAAWP" => &color::COLOR_RESOLVED_SHAPE_STYLE_WITNESS_TABLE as *const _ as usize as u64,
     }
 }
 
@@ -62,6 +60,18 @@ mod tests {
     }
 
     #[test]
+    fn exported_color_descriptors_identify_distinct_structs() {
+        let color = symbol("$s7SwiftUI5ColorVMn").unwrap();
+        let resolved = symbol("$s7SwiftUI5ColorV8ResolvedVMn").unwrap();
+        assert_ne!(color, resolved);
+        for address in [color, resolved] {
+            // SAFETY: these data exports name static nominal descriptors.
+            let descriptor = unsafe { &*(address as *const metadata::NominalDescriptor) };
+            assert_eq!(descriptor.flags, metadata::CONTEXT_KIND_STRUCT);
+        }
+    }
+
+    #[test]
     fn color_box_matches_swift_heap_object_layout() {
         assert_eq!(offset_of!(color::ColorBox, metadata), 0);
         assert_eq!(offset_of!(color::ColorBox, refcounts), 8);
@@ -70,23 +80,25 @@ mod tests {
         // SAFETY: freshly returned live box.
         let inner = unsafe { &*boxed };
         assert!(!inner.metadata.is_null());
+        // HeapMetadataHeader::destroy sits two words before the metadata address point.
+        let destroy = unsafe { *(inner.metadata as *const usize).sub(2) };
+        assert_ne!(destroy, 0);
+        // PURE_SWIFT_DEALLOC (1) | INITIAL_UNOWNED (1 << 1) = 3 (not pinned immortal).
         assert_eq!(
             inner.refcounts.load(std::sync::atomic::Ordering::Relaxed),
-            0x2_0000_0003
+            3
         );
     }
 
     #[test]
-    fn color_from_ns_color_retains_and_reads_components() {
+    fn color_from_ns_color_reads_components() {
         appkit::bootstrap();
         let ns_color = color::ns_color_from_components(0.25, 0.5, 0.75, 1.0);
         assert!(!ns_color.is_null());
         let boxed = unsafe { color::color_init_ns_color(ns_color) };
         assert!(!boxed.is_null());
         assert_eq!(color_components(boxed), (0.25, 0.5, 0.75, 1.0));
-        // SAFETY: live box from `color_init_ns_color`.
-        assert!(!unsafe { (*boxed).ns_color }.is_null());
-        // The constructor returned +0 (autoreleased); the Color owns +1.
+        // Release the reference `ns_color_from_components` handed back.
         objc::arc::release(ns_color);
     }
 
@@ -98,9 +110,7 @@ mod tests {
         let boxed = unsafe { color::color_init_cg_color(cg_color as *mut c_void) };
         assert!(!boxed.is_null());
         assert_eq!(color_components(boxed), (0.1, 0.2, 0.3, 0.4));
-        // SAFETY: live box from `color_init_cg_color`.
-        assert!(!unsafe { (*boxed).cg_color }.is_null());
-        // The box holds a retained CGColor; release the creation reference.
+        // The box retains no CGColor; release the creation reference.
         unsafe { appkit::cgcontext::CGColorRelease(cg_color) };
     }
 
@@ -158,20 +168,92 @@ mod tests {
 
     #[test]
     fn metadata_blocks_expose_vwt_size_and_enum_tag_injection() {
-        let meta = color::rgb_color_space_metadata(std::ptr::null_mut()) as *const u8;
+        let resp = color::rgb_color_space_metadata(std::ptr::null_mut());
+        assert_eq!(resp.state, metadata::METADATA_STATE_COMPLETE);
+        let meta = resp.metadata as *const u8;
         // SAFETY: metadata points at the `kind` field, 8 bytes after `vwt`.
+        assert_eq!(
+            unsafe { *(meta as *const usize) },
+            metadata::METADATA_KIND_ENUM
+        );
         let vwt = unsafe { *(meta.sub(8) as *const *const metadata::ValueWitnessTable) };
         assert!(!vwt.is_null());
         // SAFETY: VWT is a static `ValueWitnessTable`.
         assert_eq!(unsafe { (*vwt).size }, metadata::ENUM_SIZE);
+        assert_eq!(unsafe { (*vwt).extra_inhabitant_count }, 0);
+        assert_eq!(
+            offset_of!(metadata::ValueWitnessTable, assign_with_copy),
+            0x18
+        );
+        assert_eq!(
+            offset_of!(metadata::ValueWitnessTable, initialize_with_take),
+            0x20
+        );
+        assert_eq!(offset_of!(metadata::ValueWitnessTable, size), 0x40);
+        assert_eq!(offset_of!(metadata::ValueWitnessTable, flags), 0x50);
+        assert_eq!(
+            offset_of!(metadata::ValueWitnessTable, extra_inhabitant_count),
+            0x54
+        );
+        assert_eq!(
+            offset_of!(metadata::ValueWitnessTable, destructive_inject_enum_tag),
+            0x68
+        );
 
-        let mut buffer = [0xFFu8; 8];
-        // SAFETY: `destructive_inject_enum_tag` is the static enum tag injector.
-        unsafe { ((*vwt).destructive_inject_enum_tag)(buffer.as_mut_ptr(), 1, meta) };
-        assert_eq!(u32::from_ne_bytes(buffer[..4].try_into().unwrap()), 1);
+        let mut buffer = [0xFFFF_FFFFu32; 2];
+        // SAFETY: `destructive_inject_enum_tag` is the static enum tag injector;
+        // `u32` words keep the buffer aligned for its `*mut u32` write.
+        unsafe { ((*vwt).destructive_inject_enum_tag)(buffer.as_mut_ptr().cast(), 1, meta) };
+        assert_eq!(buffer[0], 1);
 
-        let env_meta = color::environment_values_metadata(std::ptr::null_mut()) as *const u8;
+        let src = 0x1234_5678u32.to_ne_bytes();
+        let mut dst = [0u8; 4];
+        unsafe {
+            assert_eq!(
+                ((*vwt).initialize_with_copy)(dst.as_mut_ptr(), src.as_ptr(), meta),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(dst, src);
+            assert_eq!(
+                ((*vwt).assign_with_copy)(dst.as_mut_ptr(), dst.as_ptr(), meta),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(dst, src);
+            assert_eq!(
+                ((*vwt).initialize_with_take)(dst.as_mut_ptr(), src.as_ptr(), meta),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(
+                ((*vwt).assign_with_take)(dst.as_mut_ptr(), src.as_ptr(), meta),
+                dst.as_mut_ptr()
+            );
+        }
+
+        // Single-payload Optional round-trip for enum (some=0, none=1).
+        let mut opt_enum = [0u8; metadata::ENUM_SIZE + 1];
+        opt_enum[..metadata::ENUM_SIZE].copy_from_slice(&src);
+        unsafe {
+            ((*vwt).store_enum_tag_single_payload)(opt_enum.as_mut_ptr(), 0, 1, meta);
+            assert_eq!(
+                ((*vwt).get_enum_tag_single_payload)(opt_enum.as_ptr(), 1, meta),
+                0
+            );
+            assert_eq!(&opt_enum[..metadata::ENUM_SIZE], &src);
+            ((*vwt).store_enum_tag_single_payload)(opt_enum.as_mut_ptr(), 1, 1, meta);
+            assert_eq!(
+                ((*vwt).get_enum_tag_single_payload)(opt_enum.as_ptr(), 1, meta),
+                1
+            );
+        }
+
+        let env_resp = color::environment_values_metadata(std::ptr::null_mut());
+        assert_eq!(env_resp.state, metadata::METADATA_STATE_COMPLETE);
+        let env_meta = env_resp.metadata as *const u8;
         // SAFETY: metadata points 8 bytes after `vwt`.
+        assert_eq!(
+            unsafe { *(env_meta as *const usize) },
+            metadata::METADATA_KIND_STRUCT
+        );
         let env_vwt = unsafe { *(env_meta.sub(8) as *const *const metadata::ValueWitnessTable) };
         assert!(!env_vwt.is_null());
         // SAFETY: VWT is a static `ValueWitnessTable`.
@@ -179,6 +261,28 @@ mod tests {
             unsafe { (*env_vwt).size },
             metadata::ENVIRONMENT_VALUES_SIZE
         );
+        assert_eq!(unsafe { (*env_vwt).extra_inhabitant_count }, 0);
+
+        // Single-payload Optional round-trip for struct (some=0, none=1).
+        let mut opt_env = [0u8; metadata::ENVIRONMENT_VALUES_SIZE + 1];
+        opt_env[..metadata::ENVIRONMENT_VALUES_SIZE].fill(0x5A);
+        unsafe {
+            ((*env_vwt).store_enum_tag_single_payload)(opt_env.as_mut_ptr(), 0, 1, env_meta);
+            assert_eq!(
+                ((*env_vwt).get_enum_tag_single_payload)(opt_env.as_ptr(), 1, env_meta),
+                0
+            );
+            assert!(
+                opt_env[..metadata::ENVIRONMENT_VALUES_SIZE]
+                    .iter()
+                    .all(|&b| b == 0x5A)
+            );
+            ((*env_vwt).store_enum_tag_single_payload)(opt_env.as_mut_ptr(), 1, 1, env_meta);
+            assert_eq!(
+                ((*env_vwt).get_enum_tag_single_payload)(opt_env.as_ptr(), 1, env_meta),
+                1
+            );
+        }
     }
 
     #[test]
@@ -190,14 +294,17 @@ mod tests {
             color::color_scheme_eq(&color::COLOR_SCHEME_LIGHT, &color::COLOR_SCHEME_DARK)
         });
 
-        let mut env = [0xAAu8; metadata::ENVIRONMENT_VALUES_SIZE];
-        unsafe { color::env_values_init_impl(env.as_mut_ptr()) };
-        assert_eq!(env, [0u8; metadata::ENVIRONMENT_VALUES_SIZE]);
-        unsafe { color::env_set_color_scheme_impl(env.as_mut_ptr(), &color::COLOR_SCHEME_DARK) };
-        let mut out = [0u32; 1];
-        unsafe { color::env_get_color_scheme_impl(out.as_mut_ptr() as *mut u8, env.as_ptr()) };
-        assert_eq!(out[0], color::COLOR_SCHEME_DARK);
-        assert!(!unsafe { color::env_is_presented_impl(env.as_ptr()) });
+        const WORDS: usize = metadata::ENVIRONMENT_VALUES_SIZE / size_of::<u32>();
+        let mut env = [u32::MAX; WORDS];
+        unsafe { color::env_values_init_impl(env.as_mut_ptr().cast()) };
+        assert_eq!(env, [0; WORDS]);
+        unsafe {
+            color::env_set_color_scheme_impl(env.as_mut_ptr().cast(), &color::COLOR_SCHEME_DARK)
+        };
+        let mut out = 0u32;
+        unsafe { color::env_get_color_scheme_impl((&raw mut out).cast(), env.as_ptr().cast()) };
+        assert_eq!(out, color::COLOR_SCHEME_DARK);
+        assert!(!unsafe { color::env_is_presented_impl(env.as_ptr().cast()) });
     }
 
     #[test]

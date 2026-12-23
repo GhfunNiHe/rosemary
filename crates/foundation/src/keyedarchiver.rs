@@ -65,6 +65,12 @@ fn class_named(name: &std::ffi::CStr) -> Option<&'static objc::class::Class> {
     objc::class::lookup(name)
 }
 
+/// The class `name` registers, for a name that arrives as a `String`.
+fn runtime_class(name: &str) -> Option<&'static objc::class::Class> {
+    let name = std::ffi::CString::new(name).ok()?;
+    class_named(&name)
+}
+
 /// Maps a runtime class name to the name written into an archive.
 type ClassNameMap = HashMap<String, String>;
 /// Maps an archived class name to a runtime class pointer.
@@ -150,15 +156,21 @@ fn class_ptr_id(ptr: usize) -> Id {
 }
 
 /// `+[NSKeyedArchiver setClassName:forClass:]`.
+///
+/// The class name is read out before the table is locked: asking an `NSString`
+/// for its bytes can run the guest's own code, which may set another mapping,
+/// and taking the lock first would have that second call wait on a mutex this
+/// one holds.
 unsafe extern "C" fn set_class_name_global(_receiver: Id, _sel: Sel, class_name: Id, class: Id) {
     // SAFETY: the guest passed a class or nil.
     let Some(runtime_class) = (unsafe { class_argument(class) }) else {
         return;
     };
     let runtime_name = runtime_class.name_str().to_owned();
-    let mut names = lock(archiver_global_names());
     // SAFETY: the guest passed an NSString or nil.
-    match unsafe { string_argument(class_name) } {
+    let name = unsafe { string_argument(class_name) };
+    let mut names = lock(archiver_global_names());
+    match name {
         Some(name) => {
             names.insert(runtime_name, name);
         }
@@ -474,11 +486,11 @@ impl<'a> Encoder<'a> {
                     Ok(vec![("NS.objects", e.references(&values, depth)?)])
                 });
             }
-            if let Some(dictionary) = collections::dictionary(object) {
+            if let Some(dictionary) = collections::dictionary_view(object) {
                 let entries = dictionary.entries().to_vec();
                 const DICTIONARY: &[&str] = &["NSDictionary", "NSObject"];
                 const MUTABLE: &[&str] = &["NSMutableDictionary", "NSDictionary", "NSObject"];
-                let chain = if dictionary.mutable {
+                let chain = if dictionary.mutable() {
                     MUTABLE
                 } else {
                     DICTIONARY
@@ -623,7 +635,7 @@ impl Decoder<'_> {
                 .map(|uid| decoder.decode(uid, depth + 1))
                 .collect::<Result<Vec<_>, _>>()
         };
-        Ok(match name.as_str() {
+        let object = match name.as_str() {
             "NSArray" | "NSMutableArray" => {
                 let values = elements(self, archive.array(uid))?;
                 collections::new_array(
@@ -688,7 +700,29 @@ impl Decoder<'_> {
                      which this runtime does not implement"
                 ));
             }
-        })
+        };
+        // The `$classes` list is data the guest wrote and a class mapping is the
+        // guest's own substitution, so neither is evidence of what came out of
+        // them: the object itself is. It has to be an instance of the class the
+        // mapping resolved to, and of the class the archive declared when this
+        // runtime registers one - otherwise an archive declaring an
+        // `NSDictionary` could hand a caller an `NSString` to send dictionary
+        // selectors to, which is what secure coding exists to stop.
+        for declared in [name.as_str(), archived_name.as_str()] {
+            let Some(class) = runtime_class(declared) else {
+                continue;
+            };
+            // SAFETY: `object` is live, and `class` is a class this runtime has.
+            if !unsafe { corefoundation::base::is_kind_of(object, class) } {
+                let error = format!(
+                    "the archive declares an {archived_name} but unarchives as {}",
+                    class_name_of(object)
+                );
+                objc::arc::release(object as Id);
+                return Err(error);
+            }
+        }
+        Ok(object)
     }
 
     /// Whether the root object is of one of the classes the caller allowed.
@@ -710,6 +744,21 @@ impl Decoder<'_> {
         classes
             .iter()
             .any(|name| self.allowed.iter().any(|allowed| allowed == name))
+    }
+
+    /// Whether `object` really is one of the classes the caller allowed, by the
+    /// object's inheritance rather than by any name an archive declared.
+    ///
+    /// A name the caller passed that this runtime does not register cannot be
+    /// checked against an object, so only the registered ones speak: the caller
+    /// passed class objects, which are registered by construction.
+    fn allowed_object(&self, object: CFTypeRef) -> bool {
+        self.allowed.iter().any(|name| {
+            runtime_class(name).is_some_and(|class| {
+                // SAFETY: `object` is live and `class` is one this runtime has.
+                unsafe { corefoundation::base::is_kind_of(object, class) }
+            })
+        })
     }
 }
 
@@ -740,6 +789,16 @@ fn unarchive_with_classes(
         ));
     }
     let object = decoder.decode(root, 0)?;
+    // What the caller asked for is about the object it gets back, so the answer
+    // is read off that object's own inheritance rather than off the names the
+    // archive claimed: a mapping can resolve a benign `$classes` name to a
+    // class whose instances the caller never allowed.
+    if !object.is_null() && !decoder.allowed_object(object) {
+        return Err(format!(
+            "the root object unarchived as {}, which was not an allowed class",
+            class_name_of(object)
+        ));
+    }
     Ok(objc::arc::autorelease(objc::arc::retain(object as Id)))
 }
 
@@ -917,9 +976,9 @@ mod tests {
         let back = unarchive(&bytes, &allowed(&["NSDictionary"])).expect("the root");
         // SAFETY: the dictionary just unarchived.
         assert!(
-            unsafe { collections::dictionary(back as CFTypeRef) }
+            unsafe { collections::dictionary_view(back as CFTypeRef) }
                 .expect("a dictionary")
-                .mutable
+                .mutable()
         );
     }
 
@@ -991,6 +1050,32 @@ mod tests {
         let object = send_id(objc::class::ptr(class) as Id, "UUID");
         let refused = archive(object).expect_err("no NSCoding");
         assert!(refused.contains("NSCoding"), "{refused}");
+    }
+
+    /// A class mapping may substitute a class only for one its substitute can
+    /// stand in for: an `NSDate` that unarchives as an `NSNull` would hand the
+    /// caller an object of a class it never allowed, whatever the archive says.
+    #[test]
+    fn a_class_mapping_cannot_substitute_an_unrelated_class() {
+        let _serial = test_lock();
+        crate::bootstrap();
+        let _archiver_guard = ArchiverMappingsGuard;
+        let _unarchiver_guard = UnarchiverMappingsGuard;
+        let date_object = corefoundation::propertylist::object_from_value(&Value::Date(1234.5))
+            .expect("an NSDate") as Id;
+        let bytes = archive(date_object).expect("an archive");
+        unarchiver_set_class(
+            class_id(class(c"NSKeyedUnarchiver")),
+            "setClass:forClassName:",
+            Some(class(c"NSNull")),
+            Some("NSDate"),
+        );
+        // Both classes are allowed, so it is the substitution itself - not the
+        // allowed list - that the decoder has to refuse.
+        let refused = unarchive(&bytes, &allowed(&["NSDate", "NSNull"]))
+            .expect_err("an NSNull is not an NSDate");
+        assert!(refused.contains("unarchives as"), "{refused}");
+        objc::arc::release(date_object);
     }
 
     fn class(named: &std::ffi::CStr) -> &'static objc::class::Class {

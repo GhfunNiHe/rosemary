@@ -8,18 +8,31 @@
 //! a `CFDataRef`.
 #![allow(non_snake_case)]
 
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use corefoundation::api::{Boolean, CFAllocatorRef};
 use corefoundation::base::{CFIndex, CFTypeID, CFTypeRef};
+use corefoundation::runloop::{self, RunLoop, Source};
 use objc::class::Class;
 use objc::object::Id;
 use objc::sel::Sel;
 
 /// `CFHostInfoType`
 pub const HOST_ADDRESSES: i32 = 0;
+
+/// `CFStreamErrorDomain`
+const STREAM_ERROR_DOMAIN_POSIX: CFIndex = 1;
+const STREAM_ERROR_DOMAIN_NETDB: CFIndex = 12;
+/// Darwin POSIX error codes.
+const EINVAL: i32 = 22;
+const ENOTSUP: i32 = 45;
+/// Darwin `EAI_NONAME`.
+const EAI_NONAME: i32 = 8;
 
 /// `CFStreamError`
 #[repr(C)]
@@ -48,8 +61,146 @@ pub type CFHostClientCallBack =
 #[repr(C)]
 struct HostBody {
     isa: *const c_void,
-    /// From `Box::into_raw`, freed by `-dealloc`.
-    host: *mut Mutex<Host>,
+    /// From `Arc::into_raw`, released by `-dealloc`.
+    host: *const Mutex<Host>,
+}
+
+/// Retains a `CFHostRef` across a background resolution and its queued
+/// run loop delivery so `the_host` stays valid when the callback runs.
+struct RetainedHost(usize);
+
+impl RetainedHost {
+    fn retain(host: CFTypeRef) -> Self {
+        objc::arc::retain(host as Id);
+        Self(host as usize)
+    }
+
+    fn as_ref(&self) -> CFTypeRef {
+        self.0 as CFTypeRef
+    }
+}
+
+impl Drop for RetainedHost {
+    fn drop(&mut self) {
+        // A worker thread dropping the final reference may trigger `-dealloc`
+        // and a guest client release callback, so ensure Darwin thread context.
+        let _darwin = darwin::tls::DarwinThread::enter();
+        release(self.0 as CFTypeRef);
+    }
+}
+
+struct Schedule {
+    run_loop_ptr: usize,
+    mode: String,
+    loop_ref: Option<Weak<RunLoop>>,
+    source: Option<Arc<Source>>,
+}
+
+struct PendingDelivery {
+    request_id: u64,
+    host: RetainedHost,
+    info: i32,
+    error: Option<CFStreamError>,
+    callback: CFHostClientCallBack,
+    registration: Arc<ClientRegistration>,
+}
+
+static NEXT_SOURCE_TOKEN: AtomicUsize = AtomicUsize::new(1);
+static HOST_SOURCES: Mutex<BTreeMap<usize, Weak<Mutex<Host>>>> = Mutex::new(BTreeMap::new());
+
+fn borrow_run_loop(ptr: CFTypeRef) -> Option<Arc<RunLoop>> {
+    if ptr.is_null() || !runloop::is_noted::<RunLoop>(ptr as usize) {
+        return None;
+    }
+    // SAFETY: `is_noted` confirmed `ptr` is a live `Arc<RunLoop>` owned by
+    // `corefoundation::runloop`.
+    let borrowed = ManuallyDrop::new(unsafe { Arc::from_raw(ptr as *const RunLoop) });
+    Some(Arc::clone(&borrowed))
+}
+
+unsafe extern "C" fn source_perform(info: *mut c_void) {
+    let token = info as usize;
+    let Some(weak_host) = HOST_SOURCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&token)
+        .cloned()
+    else {
+        return;
+    };
+    let Some(host_arc) = weak_host.upgrade() else {
+        HOST_SOURCES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&token);
+        return;
+    };
+    loop {
+        let (delivery, deliver) = {
+            let mut host = host_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(delivery) = host.pending_deliveries.pop_front() else {
+                break;
+            };
+            host.inflight.retain(|&(id, _)| id != delivery.request_id);
+            let was_cancelled = host.cancelled_requests.contains(&delivery.request_id);
+            if was_cancelled {
+                host.cancelled_requests
+                    .retain(|&id| id != delivery.request_id);
+            }
+            let deliver = !was_cancelled
+                && host
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(&c.registration, &delivery.registration))
+                && !live_sources(&host.schedules).is_empty();
+            (delivery, deliver)
+        };
+        if deliver {
+            let err_ptr = delivery
+                .error
+                .as_ref()
+                .map_or(std::ptr::null(), |e| e as *const CFStreamError);
+            let client_info = delivery.registration.info;
+            let callback = delivery.callback;
+            let the_host = delivery.host.as_ref();
+            // SAFETY: the caller's callback runs on the scheduled run loop thread
+            // in a Darwin thread context while `host` and `registration` stay alive.
+            unsafe {
+                darwin::call_as_darwin!((callback)(the_host, delivery.info, err_ptr, client_info))
+            };
+        }
+        // Drop outside the host lock so `RetainedHost`/`ClientRegistration`
+        // destructors never re-enter `host_arc`.
+        drop(delivery);
+    }
+}
+
+/// A client context `CFHostSetClient` took ownership of: the retained `info`
+/// and the callback that releases it. Shared by reference count so a delivery
+/// in progress keeps `info` alive however `CFHostSetClient` is raced.
+struct ClientRegistration {
+    info: *mut c_void,
+    release: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+impl Drop for ClientRegistration {
+    fn drop(&mut self) {
+        // SAFETY: `release` is paired with the retain `CFHostSetClient` did.
+        if let (Some(release), false) = (self.release, self.info.is_null()) {
+            unsafe { darwin::call_as_darwin!(release(self.info)) };
+        }
+    }
+}
+
+// SAFETY: `info` is opaque caller state only touched through its own callbacks,
+// and a registration is shared across threads only through its `Arc`.
+unsafe impl Send for ClientRegistration {}
+unsafe impl Sync for ClientRegistration {}
+
+/// A registered client: its callback and the shared context it runs with.
+struct Client {
+    callback: CFHostClientCallBack,
+    registration: Arc<ClientRegistration>,
 }
 
 struct Host {
@@ -58,14 +209,28 @@ struct Host {
     /// Borrowed `CFArrayRef` of `CFDataRef` Darwin `sockaddr` values, owned by
     /// this `Host` and released on re-resolution or `-dealloc`.
     addressing: CFTypeRef,
-    client_callback: Option<CFHostClientCallBack>,
-    client_info: *mut c_void,
-    client_release: Option<unsafe extern "C" fn(*mut c_void)>,
-    scheduled: bool,
+    /// The registered client, if any. Replacing or clearing it drops the last
+    /// reference, releasing the retained `info`.
+    client: Option<Client>,
+    /// Registered run loop scheduling entries.
+    schedules: Vec<Schedule>,
+    /// Token stored in `HOST_SOURCES` so run loop source callbacks can reach
+    /// this host without holding a strong reference cycle.
+    source_token: usize,
+    /// Resolved results awaiting delivery on a scheduled run loop.
+    pending_deliveries: VecDeque<PendingDelivery>,
+    /// Serial for `CFHostStartInfoResolution`, so a cancel can target one
+    /// request without disturbing a concurrent one for the same info type.
+    next_request: u64,
+    /// The `(request, info_type)` pairs currently resolving.
+    inflight: Vec<(u64, i32)>,
+    /// Request serials cancelled via `CFHostCancelInfoResolution`.
+    cancelled_requests: Vec<u64>,
 }
 
-// SAFETY: `client_info` is opaque caller state managed via `retain`/`release`,
-// and `addressing` is an owned CoreFoundation array guarded by `Mutex<Host>`.
+// SAFETY: the client `info` is opaque caller state managed via its
+// retain/release callbacks, and `addressing` is an owned CoreFoundation array,
+// all guarded by `Mutex<Host>`.
 unsafe impl Send for Host {}
 
 fn is_instance(object: CFTypeRef, class: &'static Class) -> bool {
@@ -87,6 +252,17 @@ fn host_class() -> &'static Class {
     })
 }
 
+fn host_arc(object: CFTypeRef) -> Option<Arc<Mutex<Host>>> {
+    if !is_instance(object, host_class()) {
+        return None;
+    }
+    // SAFETY: an instance of the host class, whose body `make_host` wrote with
+    // `Arc::into_raw`.
+    let ptr = unsafe { (*(object as *const HostBody)).host };
+    let borrowed = ManuallyDrop::new(unsafe { Arc::from_raw(ptr) });
+    Some(Arc::clone(&borrowed))
+}
+
 fn host_of<'a>(object: CFTypeRef) -> Option<&'a Mutex<Host>> {
     if !is_instance(object, host_class()) {
         return None;
@@ -101,17 +277,25 @@ fn make_host(name: String) -> CFTypeRef {
     if body.is_null() {
         return std::ptr::null();
     }
-    let host = Box::new(Mutex::new(Host {
+    let source_token = NEXT_SOURCE_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let host = Arc::new(Mutex::new(Host {
         name,
         resolved: false,
         addressing: std::ptr::null(),
-        client_callback: None,
-        client_info: std::ptr::null_mut(),
-        client_release: None,
-        scheduled: false,
+        client: None,
+        schedules: Vec::new(),
+        source_token,
+        pending_deliveries: VecDeque::new(),
+        next_request: 0,
+        inflight: Vec::new(),
+        cancelled_requests: Vec::new(),
     }));
+    HOST_SOURCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(source_token, Arc::downgrade(&host));
     // SAFETY: freshly allocated.
-    unsafe { (*body).host = Box::into_raw(host) };
+    unsafe { (*body).host = Arc::into_raw(host) };
     body as CFTypeRef
 }
 
@@ -228,51 +412,207 @@ pub unsafe extern "C" fn CFHostSetClient(
     if ctx.is_some_and(|c| c.version != 0) {
         return 0;
     }
-    let new_info = match ctx {
-        Some(c) => match c.retain {
-            Some(retain) if !c.info.is_null() => unsafe { retain(c.info) },
-            _ => c.info,
-        },
-        None => std::ptr::null_mut(),
+    // Build the new client, taking an owned reference to the info a retain
+    // callback makes. A null callback removes the client regardless of any
+    // context, as Quartz does.
+    let new_client = match client_cb {
+        Some(callback) => {
+            let (info, release) = match ctx {
+                Some(c) => {
+                    let info = match c.retain {
+                        Some(retain) if !c.info.is_null() => unsafe {
+                            darwin::call_as_darwin!(retain(c.info))
+                        },
+                        _ => c.info,
+                    };
+                    (info, c.release)
+                }
+                None => (std::ptr::null_mut(), None),
+            };
+            Some(Client {
+                callback,
+                registration: Arc::new(ClientRegistration { info, release }),
+            })
+        }
+        None => None,
     };
-    let new_release = ctx.and_then(|c| c.release);
-
-    let (old_release, old_info) = {
+    // Replace under the lock, then drop the old client and any drained
+    // deliveries outside it so release callbacks never run while locked.
+    let (old, drained) = {
         let mut host = mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let old_release = std::mem::replace(&mut host.client_release, new_release);
-        let old_info = std::mem::replace(&mut host.client_info, new_info);
-        host.client_callback = client_cb;
-        (old_release, old_info)
+        let clearing = new_client.is_none();
+        let old = std::mem::replace(&mut host.client, new_client);
+        let drained = if clearing {
+            let drained = std::mem::take(&mut host.pending_deliveries);
+            for delivery in &drained {
+                host.inflight.retain(|&(id, _)| id != delivery.request_id);
+                host.cancelled_requests
+                    .retain(|&id| id != delivery.request_id);
+            }
+            drained
+        } else {
+            VecDeque::new()
+        };
+        (old, drained)
     };
-    if let (Some(rel), false) = (old_release, old_info.is_null()) {
-        // SAFETY: release paired with the previously retained info.
-        unsafe { rel(old_info) };
-    }
+    drop(drained);
+    drop(old);
     1
 }
 
 /// `void CFHostScheduleWithRunLoop(CFHostRef, CFRunLoopRef, CFStringRef)`
 pub unsafe extern "C" fn CFHostScheduleWithRunLoop(
     the_host: CFTypeRef,
-    _run_loop: CFTypeRef,
-    _run_loop_mode: CFTypeRef,
+    run_loop: CFTypeRef,
+    run_loop_mode: CFTypeRef,
 ) {
-    let Some(mutex) = host_of(the_host) else {
+    let Some(host_arc) = host_arc(the_host) else {
         return;
     };
-    mutex.lock().unwrap_or_else(|e| e.into_inner()).scheduled = true;
+    let mode = text_of(run_loop_mode).unwrap_or_else(|| runloop::DEFAULT_MODE.to_string());
+    let run_loop_ptr = run_loop as usize;
+    let (already, source_token) = {
+        let host = host_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let exists = host
+            .schedules
+            .iter()
+            .any(|s| s.run_loop_ptr == run_loop_ptr && s.mode == mode);
+        (exists, host.source_token)
+    };
+    if already {
+        return;
+    }
+    let (loop_ref, source) = match borrow_run_loop(run_loop) {
+        Some(loop_arc) => {
+            let source = runloop::new_source(Some(source_perform), source_token);
+            loop_arc.add_source(&source, &mode);
+            (Some(Arc::downgrade(&loop_arc)), Some(source))
+        }
+        None => (None, None),
+    };
+    let mut host = host_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if host
+        .schedules
+        .iter()
+        .any(|s| s.run_loop_ptr == run_loop_ptr && s.mode == mode)
+    {
+        drop(host);
+        if let (Some(loop_arc), Some(source)) = (loop_ref.and_then(|w| w.upgrade()), source) {
+            loop_arc.remove_source(&source, &mode);
+            source.invalidate();
+        }
+        return;
+    }
+    host.schedules.push(Schedule {
+        run_loop_ptr,
+        mode,
+        loop_ref,
+        source,
+    });
 }
 
 /// `void CFHostUnscheduleFromRunLoop(CFHostRef, CFRunLoopRef, CFStringRef)`
 pub unsafe extern "C" fn CFHostUnscheduleFromRunLoop(
     the_host: CFTypeRef,
-    _run_loop: CFTypeRef,
-    _run_loop_mode: CFTypeRef,
+    run_loop: CFTypeRef,
+    run_loop_mode: CFTypeRef,
 ) {
     let Some(mutex) = host_of(the_host) else {
         return;
     };
-    mutex.lock().unwrap_or_else(|e| e.into_inner()).scheduled = false;
+    let mode = text_of(run_loop_mode).unwrap_or_else(|| runloop::DEFAULT_MODE.to_string());
+    let run_loop_ptr = run_loop as usize;
+    let mut removed = Vec::new();
+    let mut drained = VecDeque::new();
+    {
+        let mut host = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < host.schedules.len() {
+            if host.schedules[i].run_loop_ptr == run_loop_ptr && host.schedules[i].mode == mode {
+                removed.push(host.schedules.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if live_sources(&host.schedules).is_empty() {
+            drained = std::mem::take(&mut host.pending_deliveries);
+            for delivery in &drained {
+                host.inflight.retain(|&(id, _)| id != delivery.request_id);
+                host.cancelled_requests
+                    .retain(|&id| id != delivery.request_id);
+            }
+        }
+    }
+    for schedule in removed {
+        if let (Some(loop_arc), Some(source)) =
+            (schedule.loop_ref.and_then(|w| w.upgrade()), schedule.source)
+        {
+            loop_arc.remove_source(&source, &schedule.mode);
+            source.invalidate();
+        }
+    }
+    // Drop drained deliveries outside the lock to break `Host -> PendingDelivery -> Host`
+    // cycles and avoid calling client release callbacks while locked.
+    drop(drained);
+}
+
+/// Marks the newest in-flight request for `info` cancelled, by its serial. A
+/// cancel targets one request, so it never clears another request's mark.
+fn cancel_latest(inflight: &[(u64, i32)], cancelled: &mut Vec<u64>, info: i32) {
+    if let Some(&(id, _)) = inflight.iter().rev().find(|(_, i)| *i == info)
+        && !cancelled.contains(&id)
+    {
+        cancelled.push(id);
+    }
+}
+
+fn live_sources(schedules: &[Schedule]) -> Vec<Arc<Source>> {
+    schedules
+        .iter()
+        .filter_map(|s| {
+            s.loop_ref.as_ref()?.upgrade()?;
+            let source = s.source.as_ref()?;
+            source.is_valid().then(|| Arc::clone(source))
+        })
+        .collect()
+}
+
+fn enqueue_and_signal(
+    mutex: &Mutex<Host>,
+    request_id: u64,
+    retained_host: RetainedHost,
+    info: i32,
+    error: Option<CFStreamError>,
+) {
+    let mut dropped_host = Some(retained_host);
+    let sources = {
+        let mut host = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let cancelled = host.cancelled_requests.contains(&request_id);
+        let sources = live_sources(&host.schedules);
+        if cancelled || host.client.is_none() || sources.is_empty() {
+            host.inflight.retain(|&(id, _)| id != request_id);
+            host.cancelled_requests.retain(|&id| id != request_id);
+            Vec::new()
+        } else {
+            let client = host.client.as_ref().expect("checked above");
+            let delivery = PendingDelivery {
+                request_id,
+                host: dropped_host.take().expect("owned"),
+                info,
+                error,
+                callback: client.callback,
+                registration: Arc::clone(&client.registration),
+            };
+            host.pending_deliveries.push_back(delivery);
+            sources
+        }
+    };
+    // Release any unqueued host handle outside the lock so `-dealloc` never
+    // re-enters this mutex.
+    drop(dropped_host);
+    for source in sources {
+        source.deliver();
+    }
 }
 
 /// `Boolean CFHostStartInfoResolution(CFHostRef, CFHostInfoType, CFStreamError *)`
@@ -281,60 +621,131 @@ pub unsafe extern "C" fn CFHostStartInfoResolution(
     info: i32,
     error: *mut CFStreamError,
 ) -> Boolean {
-    let Some(mutex) = host_of(the_host) else {
+    let Some(host_arc) = host_arc(the_host) else {
         return 0;
     };
-    if info != HOST_ADDRESSES {
+    let (is_async, has_live_schedule, name) = {
+        let host = host_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let scheduled = host.client.is_some() && !host.schedules.is_empty();
+        let live = !live_sources(&host.schedules).is_empty();
+        (scheduled, live, host.name.clone())
+    };
+    if is_async && !has_live_schedule {
+        // FIXME (ACCURACY): cannot post an async CFHost callback to an
+        // unrecognized CFRunLoopRef; reject explicitly instead of calling the
+        // client synchronously on the caller thread.
+        let err = CFStreamError {
+            domain: STREAM_ERROR_DOMAIN_POSIX,
+            error: ENOTSUP,
+        };
         if !error.is_null() {
             // SAFETY: caller's out-parameter.
-            unsafe {
-                *error = CFStreamError {
-                    domain: 1, // kCFStreamErrorDomainPOSIX
-                    error: 22, // EINVAL
-                };
-            }
+            unsafe { *error = err };
         }
         return 0;
     }
-    let name = mutex.lock().unwrap_or_else(|e| e.into_inner()).name.clone();
+    if info != HOST_ADDRESSES {
+        let err = CFStreamError {
+            domain: STREAM_ERROR_DOMAIN_POSIX,
+            error: EINVAL,
+        };
+        if !error.is_null() {
+            // SAFETY: caller's out-parameter.
+            unsafe { *error = err };
+        }
+        if is_async {
+            let request_id = {
+                let mut host = host_arc.lock().unwrap_or_else(|e| e.into_inner());
+                host.next_request = host.next_request.wrapping_add(1);
+                let id = host.next_request;
+                host.inflight.push((id, info));
+                id
+            };
+            enqueue_and_signal(
+                &host_arc,
+                request_id,
+                RetainedHost::retain(the_host),
+                info,
+                Some(err),
+            );
+        }
+        return 0;
+    }
+    // Register this request under its own serial so a concurrent cancel of the
+    // same info cannot clear this request's mark or vice versa.
+    let request_id = {
+        let mut host = host_arc.lock().unwrap_or_else(|e| e.into_inner());
+        host.next_request = host.next_request.wrapping_add(1);
+        let id = host.next_request;
+        host.inflight.push((id, info));
+        id
+    };
+    if is_async {
+        let retained_host = RetainedHost::retain(the_host);
+        let worker_host = Arc::clone(&host_arc);
+        std::thread::spawn(move || {
+            let addrs = resolve_addresses(&name);
+            let array = build_addressing_array(&addrs);
+            let outcome = {
+                let mut host = worker_host.lock().unwrap_or_else(|e| e.into_inner());
+                let cancelled = host.cancelled_requests.contains(&request_id);
+                if cancelled {
+                    host.inflight.retain(|&(id, _)| id != request_id);
+                    host.cancelled_requests.retain(|&id| id != request_id);
+                    None
+                } else {
+                    set_addressing(&mut host, array);
+                    host.resolved = !addrs.is_empty();
+                    Some(host.resolved)
+                }
+            };
+            let Some(resolved) = outcome else {
+                release(array);
+                drop(retained_host);
+                return;
+            };
+            let err = (!resolved).then_some(CFStreamError {
+                domain: STREAM_ERROR_DOMAIN_NETDB,
+                error: EAI_NONAME,
+            });
+            enqueue_and_signal(&worker_host, request_id, retained_host, info, err);
+        });
+        return 1;
+    }
     let addrs = resolve_addresses(&name);
     let array = build_addressing_array(&addrs);
-    let (resolved, delivery) = {
-        let mut host = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let resolved = {
+        let mut host = host_arc.lock().unwrap_or_else(|e| e.into_inner());
+        host.inflight.retain(|&(id, _)| id != request_id);
+        let cancelled = host.cancelled_requests.contains(&request_id);
+        host.cancelled_requests.retain(|&id| id != request_id);
+        if cancelled {
+            release(array);
+            return 0;
+        }
         set_addressing(&mut host, array);
         host.resolved = !addrs.is_empty();
-        let delivery = if host.scheduled {
-            host.client_callback.map(|cb| (cb, host.client_info))
-        } else {
-            None
-        };
-        (host.resolved, delivery)
+        host.resolved
     };
     if !resolved && !error.is_null() {
+        let err = CFStreamError {
+            domain: STREAM_ERROR_DOMAIN_NETDB,
+            error: EAI_NONAME,
+        };
         // SAFETY: caller's out-parameter.
-        unsafe {
-            *error = CFStreamError {
-                domain: 12, // kCFStreamErrorDomainNetDB
-                error: 8,   // EAI_NONAME
-            };
-        }
-    }
-    if let Some((cb, client_info)) = delivery {
-        let err = CFStreamError::default();
-        let err_ptr = if resolved { std::ptr::null() } else { &err };
-        // SAFETY: lock is dropped before invoking caller callback.
-        unsafe { cb(the_host, info, err_ptr, client_info) };
+        unsafe { *error = err };
     }
     resolved as Boolean
 }
 
 /// `void CFHostCancelInfoResolution(CFHostRef, CFHostInfoType)`
-pub unsafe extern "C" fn CFHostCancelInfoResolution(the_host: CFTypeRef, _info: i32) {
+pub unsafe extern "C" fn CFHostCancelInfoResolution(the_host: CFTypeRef, info: i32) {
     let Some(mutex) = host_of(the_host) else {
         return;
     };
-    let mut host = mutex.lock().unwrap_or_else(|e| e.into_inner());
-    host.scheduled = false;
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let host = &mut *guard;
+    cancel_latest(&host.inflight, &mut host.cancelled_requests, info);
 }
 
 /// `CFArrayRef CFHostGetAddressing(CFHostRef, Boolean *hasBeenResolved)`
@@ -383,14 +794,36 @@ pub unsafe extern "C" fn CFStreamCreatePairWithSocketToCFHost(
 
 unsafe extern "C" fn host_dealloc(receiver: Id, _sel: Sel) {
     let body = receiver as *mut HostBody;
-    // SAFETY: `-dealloc` of a `HostBody` whose `host` came from `Box::into_raw`.
-    let mutex = unsafe { Box::from_raw((*body).host) };
-    let host = mutex.into_inner().unwrap_or_else(|e| e.into_inner());
-    if let (Some(rel), false) = (host.client_release, host.client_info.is_null()) {
-        // SAFETY: release paired with the previously retained info.
-        unsafe { rel(host.client_info) };
+    // SAFETY: `-dealloc` of a `HostBody` whose `host` came from `Arc::into_raw`.
+    let host_arc = unsafe { Arc::from_raw((*body).host) };
+    let (token, schedules, client, pending, addressing) = {
+        let mut host = host_arc.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            host.source_token,
+            std::mem::take(&mut host.schedules),
+            host.client.take(),
+            std::mem::take(&mut host.pending_deliveries),
+            std::mem::replace(&mut host.addressing, std::ptr::null()),
+        )
+    };
+    HOST_SOURCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&token);
+    for schedule in schedules {
+        if let (Some(loop_ref), Some(source)) = (
+            schedule.loop_ref.and_then(|weak| weak.upgrade()),
+            schedule.source,
+        ) {
+            loop_ref.remove_source(&source, &schedule.mode);
+            source.invalidate();
+        }
     }
-    release(host.addressing);
+    // Release owned callbacks, deliveries and addressing with the host lock free.
+    drop(pending);
+    drop(client);
+    release(addressing);
+    drop(host_arc);
     objc::arc::finalize(receiver);
 }
 
@@ -506,14 +939,22 @@ mod tests {
             };
             assert_eq!(CFHostSetClient(host, Some(client_cb), &mut ctx), 1);
             assert_eq!(RETAINED.load(Ordering::SeqCst), 1);
-            CFHostScheduleWithRunLoop(host, std::ptr::null(), std::ptr::null());
+            let rl = corefoundation::api::CFRunLoopGetCurrent();
+            let mode = string("kCFRunLoopDefaultMode");
+            CFHostScheduleWithRunLoop(host, rl, mode);
             assert_eq!(
                 CFHostStartInfoResolution(host, HOST_ADDRESSES, std::ptr::null_mut()),
                 1
             );
+            // Async resolution delivers on the scheduled run loop, not synchronously.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !CALLED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                corefoundation::api::CFRunLoopRunInMode(mode, 0.05, 1);
+            }
             assert!(CALLED.load(Ordering::SeqCst));
             assert_eq!(INFO_TYPE.load(Ordering::SeqCst), HOST_ADDRESSES);
-            CFHostUnscheduleFromRunLoop(host, std::ptr::null(), std::ptr::null());
+            CFHostUnscheduleFromRunLoop(host, rl, mode);
+            release(mode);
             CFHostCancelInfoResolution(host, HOST_ADDRESSES);
             assert_eq!(RELEASED.load(Ordering::SeqCst), 0);
             // Clearing the client releases the retained info at once.
@@ -521,6 +962,88 @@ mod tests {
             assert_eq!(RELEASED.load(Ordering::SeqCst), 1);
             release(host);
             assert_eq!(RELEASED.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn host_cancel_keeps_schedule_and_error_callback_matches_sync_error() {
+        objc::bootstrap();
+        static LAST_DOMAIN: AtomicI32 = AtomicI32::new(0);
+        static LAST_ERROR: AtomicI32 = AtomicI32::new(0);
+        static CALLBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn err_cb(
+            _host: CFTypeRef,
+            _info_type: i32,
+            error: *const CFStreamError,
+            _info: *mut c_void,
+        ) {
+            CALLBACK_COUNT.fetch_add(1, Ordering::SeqCst);
+            if !error.is_null() {
+                let e = unsafe { *error };
+                LAST_DOMAIN.store(e.domain as i32, Ordering::SeqCst);
+                LAST_ERROR.store(e.error, Ordering::SeqCst);
+            } else {
+                LAST_DOMAIN.store(0, Ordering::SeqCst);
+                LAST_ERROR.store(0, Ordering::SeqCst);
+            }
+        }
+
+        unsafe {
+            let name = string("127.0.0.1");
+            let host = CFHostCreateWithName(std::ptr::null(), name);
+            release(name);
+            let mode = string("kCFRunLoopDefaultMode");
+            assert_eq!(CFHostSetClient(host, Some(err_cb), std::ptr::null_mut()), 1);
+
+            // An unrecognized run loop pointer is rejected explicitly rather than
+            // firing synchronously on the caller's thread.
+            CFHostScheduleWithRunLoop(host, 0x100 as CFTypeRef, mode);
+            let mut unsupported = CFStreamError::default();
+            assert_eq!(
+                CFHostStartInfoResolution(host, HOST_ADDRESSES, &mut unsupported),
+                0
+            );
+            assert_eq!(unsupported.domain, STREAM_ERROR_DOMAIN_POSIX);
+            assert_eq!(unsupported.error, ENOTSUP);
+            assert_eq!(CALLBACK_COUNT.load(Ordering::SeqCst), 0);
+            CFHostUnscheduleFromRunLoop(host, 0x100 as CFTypeRef, mode);
+
+            let rl = corefoundation::api::CFRunLoopGetCurrent();
+            CFHostScheduleWithRunLoop(host, rl, mode);
+
+            // Cancelling one resolution does not remove the run loop schedule.
+            CFHostCancelInfoResolution(host, HOST_ADDRESSES);
+            assert_eq!(
+                CFHostStartInfoResolution(host, HOST_ADDRESSES, std::ptr::null_mut()),
+                1
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while CALLBACK_COUNT.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline
+            {
+                corefoundation::api::CFRunLoopRunInMode(mode, 0.05, 1);
+            }
+            assert_eq!(CALLBACK_COUNT.load(Ordering::SeqCst), 1);
+            assert_eq!(LAST_DOMAIN.load(Ordering::SeqCst), 0);
+            assert_eq!(LAST_ERROR.load(Ordering::SeqCst), 0);
+
+            // Invalid info type reports identical error synchronously and on the run loop.
+            let mut sync_err = CFStreamError::default();
+            assert_eq!(CFHostStartInfoResolution(host, 99, &mut sync_err), 0);
+            assert_eq!(sync_err.domain, 1);
+            assert_eq!(sync_err.error, 22);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while CALLBACK_COUNT.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline
+            {
+                corefoundation::api::CFRunLoopRunInMode(mode, 0.05, 1);
+            }
+            assert_eq!(CALLBACK_COUNT.load(Ordering::SeqCst), 2);
+            assert_eq!(LAST_DOMAIN.load(Ordering::SeqCst), 1);
+            assert_eq!(LAST_ERROR.load(Ordering::SeqCst), 22);
+
+            CFHostUnscheduleFromRunLoop(host, rl, mode);
+            release(mode);
+            release(host);
         }
     }
 
@@ -538,6 +1061,152 @@ mod tests {
             );
             assert!(read.is_null());
             assert!(write.is_null());
+        }
+    }
+
+    #[test]
+    fn a_held_delivery_reference_defers_releasing_the_client_info() {
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn release_fn(_p: *mut c_void) {
+            RELEASED.fetch_add(1, Ordering::SeqCst);
+        }
+        let registration = Arc::new(ClientRegistration {
+            info: 0x1 as *mut c_void,
+            release: Some(release_fn),
+        });
+        // A delivery clones the registration before dropping the lock, so
+        // clearing the client (dropping the host's reference) must not run
+        // release while the callback still holds the info.
+        let delivery = Arc::clone(&registration);
+        drop(registration);
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 0);
+        drop(delivery);
+        assert_eq!(RELEASED.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cancel_targets_one_request_without_clearing_another() {
+        // Two concurrent requests for one info type have distinct serials.
+        let inflight = [(1u64, HOST_ADDRESSES), (2u64, HOST_ADDRESSES)];
+        let mut cancelled = Vec::new();
+        // Cancelling marks only the newest request.
+        cancel_latest(&inflight, &mut cancelled, HOST_ADDRESSES);
+        assert_eq!(cancelled, [2]);
+        // Finishing request 1 neither sees nor clears request 2's mark.
+        let finished = 1u64;
+        let hit = cancelled.contains(&finished);
+        cancelled.retain(|&id| id != finished);
+        assert!(!hit);
+        assert_eq!(cancelled, [2]);
+    }
+
+    #[test]
+    fn queued_delivery_can_be_cancelled_and_unscheduling_last_loop_breaks_cycle() {
+        objc::bootstrap();
+        static CALLED: AtomicUsize = AtomicUsize::new(0);
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn cb(
+            _host: CFTypeRef,
+            _info_type: i32,
+            _error: *const CFStreamError,
+            _info: *mut c_void,
+        ) {
+            CALLED.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn release_fn(_p: *mut c_void) {
+            RELEASED.fetch_add(1, Ordering::SeqCst);
+        }
+
+        unsafe {
+            let name = string("127.0.0.1");
+            let host = CFHostCreateWithName(std::ptr::null(), name);
+            release(name);
+            let mut ctx = CFHostClientContext {
+                version: 0,
+                info: 0x1 as *mut c_void,
+                retain: None,
+                release: Some(release_fn),
+                copy_description: std::ptr::null(),
+            };
+            let rl = corefoundation::api::CFRunLoopGetCurrent();
+            let mode = string("kCFRunLoopDefaultMode");
+            assert_eq!(CFHostSetClient(host, Some(cb), &mut ctx), 1);
+            CFHostScheduleWithRunLoop(host, rl, mode);
+
+            // Queue an async error delivery without running the loop yet, then cancel it.
+            assert_eq!(CFHostStartInfoResolution(host, 99, std::ptr::null_mut()), 0);
+            CFHostCancelInfoResolution(host, 99);
+            corefoundation::api::CFRunLoopRunInMode(mode, 0.05, 1);
+            assert_eq!(CALLED.load(Ordering::SeqCst), 0);
+
+            // Queue another delivery and unschedule the last loop before pumping;
+            // draining pending deliveries breaks the `Host -> PendingDelivery -> Host` cycle.
+            assert_eq!(CFHostStartInfoResolution(host, 99, std::ptr::null_mut()), 0);
+            CFHostUnscheduleFromRunLoop(host, rl, mode);
+            release(mode);
+            release(host);
+            assert_eq!(RELEASED.load(Ordering::SeqCst), 1);
+            assert_eq!(CALLED.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn reentrant_unschedule_and_clear_client_stops_subsequent_queued_deliveries() {
+        objc::bootstrap();
+        static CALLED: AtomicUsize = AtomicUsize::new(0);
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+        struct CallbackState {
+            run_loop: CFTypeRef,
+            mode: CFTypeRef,
+        }
+
+        unsafe extern "C" fn cb(
+            host: CFTypeRef,
+            _info_type: i32,
+            _error: *const CFStreamError,
+            info: *mut c_void,
+        ) {
+            CALLED.fetch_add(1, Ordering::SeqCst);
+            let state = unsafe { &*(info as *const CallbackState) };
+            unsafe {
+                CFHostUnscheduleFromRunLoop(host, state.run_loop, state.mode);
+                CFHostSetClient(host, None, std::ptr::null_mut());
+            }
+        }
+        unsafe extern "C" fn release_fn(_p: *mut c_void) {
+            RELEASED.fetch_add(1, Ordering::SeqCst);
+        }
+
+        unsafe {
+            let name = string("127.0.0.1");
+            let host = CFHostCreateWithName(std::ptr::null(), name);
+            release(name);
+            let rl = corefoundation::api::CFRunLoopGetCurrent();
+            let mode = string("kCFRunLoopDefaultMode");
+            let mut state = CallbackState { run_loop: rl, mode };
+            let mut ctx = CFHostClientContext {
+                version: 0,
+                info: (&mut state as *mut CallbackState).cast(),
+                retain: None,
+                release: Some(release_fn),
+                copy_description: std::ptr::null(),
+            };
+            assert_eq!(CFHostSetClient(host, Some(cb), &mut ctx), 1);
+            CFHostScheduleWithRunLoop(host, rl, mode);
+
+            // Queue two async error deliveries before pumping the run loop.
+            // The first callback unschedules the last loop and clears the client,
+            // so the second queued delivery must not fire.
+            assert_eq!(CFHostStartInfoResolution(host, 99, std::ptr::null_mut()), 0);
+            assert_eq!(CFHostStartInfoResolution(host, 99, std::ptr::null_mut()), 0);
+            corefoundation::api::CFRunLoopRunInMode(mode, 0.05, 1);
+
+            assert_eq!(CALLED.load(Ordering::SeqCst), 1);
+            release(mode);
+            release(host);
+            assert_eq!(RELEASED.load(Ordering::SeqCst), 1);
         }
     }
 }

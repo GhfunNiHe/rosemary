@@ -264,7 +264,7 @@ mod tests {
             let parts = contents(error).expect("an error this runtime made");
             assert_eq!(parts.code, 42);
             assert_eq!(
-                crate::collections::dictionary(parts.user_info).map(|d| d.len()),
+                crate::collections::dictionary_view(parts.user_info).map(|d| d.len()),
                 Some(1)
             );
             let description = parts.user_info;

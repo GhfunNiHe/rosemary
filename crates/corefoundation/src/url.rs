@@ -344,6 +344,26 @@ pub fn new_relative(absolute: &str, relative: &str, base: CFTypeRef) -> CFTypeRe
     url
 }
 
+/// A copy of `contents`, holding the same absolute text and the metadata that
+/// text alone does not carry.
+///
+/// `CFURLCopyAbsoluteURL` answers a URL naming the same resource, and a file
+/// reference URL names its file through [`Contents::reference_target`]: a copy
+/// made from `text` alone would say `file:///.file/id=…` and report the path
+/// `/…/id=…` instead of the file's own, so the target is carried over.
+pub fn copy(contents: &Contents) -> CFTypeRef {
+    let url = new(&contents.text);
+    // SAFETY: `url` is a URL `new` just made, with live contents.
+    unsafe {
+        if let Some(body) = (url as *mut Body).as_mut()
+            && let Some(copied) = body.contents.as_mut()
+        {
+            copied.reference_target = contents.reference_target.clone();
+        }
+    }
+    url
+}
+
 /// A file reference URL naming the file at `target` (a file URL's text).
 // FIXME (ACCURACY): The cached path does not follow renames or survive serialization.
 pub fn new_file_reference(id: &str, target: &str) -> CFTypeRef {

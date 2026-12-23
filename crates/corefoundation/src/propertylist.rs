@@ -184,7 +184,7 @@ unsafe fn value_at(object: CFTypeRef, depth: usize) -> Option<Value> {
                 .collect::<Option<Vec<_>>>()
                 .map(Value::Array);
         }
-        if let Some(dictionary) = collections::dictionary(object) {
+        if let Some(dictionary) = collections::dictionary_view(object) {
             let entries = dictionary.entries().to_vec();
             let mut out = std::collections::BTreeMap::new();
             for (key, value) in entries {
@@ -457,9 +457,9 @@ mod tests {
         assert!(!list.is_null() && error.is_null());
         assert_eq!(format, 100);
         // SAFETY: a dictionary this call returned.
-        let dictionary = unsafe { collections::dictionary(list) }.expect("a dictionary");
+        let dictionary = unsafe { collections::dictionary_view(list) }.expect("a dictionary");
         assert_eq!(dictionary.len(), 4);
-        assert!(!dictionary.mutable);
+        assert!(!dictionary.mutable());
         unsafe { api::CFRelease(list) };
         unsafe { api::CFRelease(data) };
     }
@@ -495,8 +495,8 @@ mod tests {
                 std::ptr::null_mut(),
             )
         };
-        let dictionary = unsafe { collections::dictionary(list) }.expect("a dictionary");
-        assert!(dictionary.mutable);
+        let dictionary = unsafe { collections::dictionary_view(list) }.expect("a dictionary");
+        assert!(dictionary.mutable());
         unsafe { api::CFRelease(list) };
         unsafe { api::CFRelease(data) };
     }

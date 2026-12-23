@@ -141,12 +141,13 @@ impl Lowerer<'_, '_> {
                 "is_function_constant_defined needs a function constant name",
             ));
         };
-        if !self
-            .context
-            .program
-            .globals
-            .iter()
-            .any(|global| &global.name == name && global.function_constant.is_some())
+        if self.shadows_global(name)
+            || !self
+                .context
+                .program
+                .globals
+                .iter()
+                .any(|global| &global.name == name && global.function_constant.is_some())
         {
             return Err(syntax_error(
                 line,

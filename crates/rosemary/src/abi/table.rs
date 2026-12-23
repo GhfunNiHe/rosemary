@@ -183,6 +183,12 @@ macro_rules! cbsig {
 /// As [`sig`], for a function that can run guest code; see
 /// [`FunctionAbi::reenters_guest`].
 macro_rules! rsig {
+    ([$($cb:literal),* $(,)?], $name:literal, $ret:expr $(, $arg:expr)* $(,)?) => {
+        FunctionAbi {
+            reenters_guest: true,
+            ..cbsig!([$($cb),*], $name, $ret $(, $arg)*)
+        }
+    };
     ($name:literal, $ret:expr $(, $arg:expr)* $(,)?) => {
         FunctionAbi {
             name: $name,
@@ -256,6 +262,15 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
     let date = || structure(&[I32, I8, I8, I8, I8, F64]);
     use Shape::Scalar as S;
 
+    // Swift MetadataResponse returns metadata and state in separate integer registers.
+    add(
+        &[
+            "$s7SwiftUI5ColorV13RGBColorSpaceOMa",
+            "$s7SwiftUI11ColorSchemeOMa",
+            "$s7SwiftUI17EnvironmentValuesVMa",
+        ],
+        vec![structure(&[P, U64]), S(P)],
+    );
     add(&["__sincosf_stret"], vec![structure(&[F32; 2]), S(F32)]);
     add(&["__sincos_stret"], vec![point(), S(F64)]);
     add(
@@ -633,6 +648,20 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CCCryptorFinal", I32, P, P, U64, P),
     sig!("CCCryptorGetOutputLength", U64, P, U64, BOOL),
     sig!("CCCryptorReset", I32, P, P),
+    sig!("CC_MD4", P, P, U32, P),
+    sig!(
+        "CCKeyDerivationPBKDF",
+        I32,
+        U32,
+        P,
+        U64,
+        P,
+        U64,
+        U32,
+        U32,
+        P,
+        U64
+    ),
     sig!("CC_MD5", P, P, U32, P),
     sig!("CC_MD5_Final", I32, P, P),
     sig!("CC_MD5_Init", I32, P),
@@ -778,23 +807,24 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFDataReplaceBytes", V, P, I64, I64, P, I64),
     sig!("CFDataGetLength", I64, P),
     sig!("CFDataGetTypeID", U64),
-    sig!("CFDictionaryAddValue", V, P, P, P),
-    cbsig!([1], "CFDictionaryApplyFunction", V, P, P, P),
-    sig!("CFDictionaryContainsKey", BOOL, P, P),
-    sig!("CFDictionaryContainsValue", BOOL, P, P),
+    // Even a lookup can run the dictionary's stored hash and equality callbacks.
+    rsig!("CFDictionaryAddValue", V, P, P, P),
+    rsig!([1], "CFDictionaryApplyFunction", V, P, P, P),
+    rsig!("CFDictionaryContainsKey", BOOL, P, P),
+    rsig!("CFDictionaryContainsValue", BOOL, P, P),
     sig!("CFDictionaryGetCount", I64, P),
     sig!("CFDictionaryCreate", P, P, P, P, I64, P, P),
     sig!("CFDictionaryCreateMutable", P, P, I64, P, P),
-    sig!("CFDictionaryCreateCopy", P, P, P),
-    sig!("CFDictionaryCreateMutableCopy", P, P, I64, P),
-    sig!("CFDictionaryGetCountOfKey", I64, P, P),
+    rsig!("CFDictionaryCreateCopy", P, P, P),
+    rsig!("CFDictionaryCreateMutableCopy", P, P, I64, P),
+    rsig!("CFDictionaryGetCountOfKey", I64, P, P),
     sig!("CFDictionaryGetTypeID", U64),
-    sig!("CFDictionaryGetValue", P, P, P),
-    sig!("CFDictionaryGetValueIfPresent", BOOL, P, P, P),
-    sig!("CFDictionarySetValue", V, P, P, P),
-    sig!("CFDictionaryRemoveValue", V, P, P),
-    sig!("CFDictionaryReplaceValue", V, P, P, P),
-    sig!("CFEqual", BOOL, P, P),
+    rsig!("CFDictionaryGetValue", P, P, P),
+    rsig!("CFDictionaryGetValueIfPresent", BOOL, P, P, P),
+    rsig!("CFDictionarySetValue", V, P, P, P),
+    rsig!("CFDictionaryRemoveValue", V, P, P),
+    rsig!("CFDictionaryReplaceValue", V, P, P, P),
+    rsig!("CFEqual", BOOL, P, P),
     sig!("CFGetTypeID", U64, P),
     sig!("CFHTTPAuthenticationCopyMethod", P, P),
     sig!("CFHTTPAuthenticationCopyRealm", P, P),
@@ -863,13 +893,22 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // Number formatters are toll-free bridged with `NSNumberFormatter`, so
     // these are implemented by the Foundation crate and called from C too.
     sig!("CFNumberFormatterGetTypeID", U64),
-    sig!("CFNumberFormatterCreate", P, P, P, I64),
-    sig!("CFNumberFormatterCopyProperty", P, P, P),
-    sig!("CFNumberFormatterSetProperty", V, P, P, P),
-    sig!("CFNumberFormatterCreateStringWithNumber", P, P, P, P),
-    sig!("CFNumberFormatterCreateStringWithValue", P, P, P, I64, P),
-    sig!("CFNumberFormatterCreateNumberFromString", P, P, P, P, U64),
-    sig!("CFNumberFormatterGetValueFromString", BOOL, P, P, P, I64, P),
+    rsig!("CFNumberFormatterCreate", P, P, P, I64),
+    // Bridged property and conversion calls can invoke guest Objective-C methods.
+    rsig!("CFNumberFormatterCopyProperty", P, P, P),
+    rsig!("CFNumberFormatterSetProperty", V, P, P, P),
+    rsig!("CFNumberFormatterCreateStringWithNumber", P, P, P, P),
+    rsig!("CFNumberFormatterCreateStringWithValue", P, P, P, I64, P),
+    rsig!(
+        "CFNumberFormatterCreateNumberFromString",
+        P,
+        P,
+        P,
+        P,
+        P,
+        U64
+    ),
+    rsig!("CFNumberFormatterGetValueFromString", BOOL, P, P, P, I64, P),
     // The date formatter and calendar C interfaces are exported by Foundation
     // for the same reason the number formatter is.
     sig!("CFDateFormatterCreate", P, P, P, I64, I64),
@@ -913,7 +952,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // conventionally leaves null.
     cbsig!([2], "CFReadStreamSetClient", U8, P, U64, P, P),
     sig!("CFReadStreamSetProperty", U8, P, P, P),
-    sig!("CFRelease", V, P),
+    rsig!("CFRelease", V, P),
     sig!("CFRetain", P, P),
     sig!("CFLocaleGetSystem", P),
     sig!("CFRunLoopAddObserver", V, P, P, P),
@@ -924,11 +963,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFRunLoopGetMain", P),
     sig!("CFRunLoopGetNextTimerFireDate", F64, P, P),
     // `void CFRunLoopRun(void)` - no parameters.
-    sig!("CFRunLoopRun", V),
+    rsig!("CFRunLoopRun", V),
     // `CFTimeInterval` is a `double`, so this is the first entry in the table
     // whose second argument is floating-point while its first and third are not
     // - exactly the shape the two independent register counters exist for.
-    sig!("CFRunLoopRunInMode", I32, P, F64, U8),
+    rsig!("CFRunLoopRunInMode", I32, P, F64, U8),
     sig!("CFRunLoopSourceSignal", V, P),
     sig!("CFRunLoopSourceInvalidate", V, P),
     sig!("CFRunLoopSourceIsValid", U8, P),
@@ -2136,6 +2175,24 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SecItemUpdate", I32, P, P),
     sig!("SecCertificateCreateWithData", P, P, P),
     sig!("SecPolicyCreateBasicX509", P),
+    sig!(
+        "CSSM_ModuleAttach",
+        I32,
+        P,
+        P,
+        P,
+        U32,
+        U32,
+        U32,
+        U32,
+        P,
+        U32,
+        P,
+        P
+    ),
+    sig!("SecCertificateCopyCommonName", I32, P, P),
+    sig!("SecTrustGetCertificateAtIndex", P, P, I64),
+    sig!("SecTrustCopyCertificateChain", P, P),
     sig!("SecTrustCreateWithCertificates", I32, P, P, P),
     sig!("SecTrustSetOptions", I32, P, U32),
     sig!("SecTrustEvaluate", I32, P, P),
@@ -4736,7 +4793,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("dispatch_get_current_queue", P),
     sig!("dispatch_assert_queue", V, P),
     sig!("dispatch_assert_queue_not", V, P),
-    sig!("dispatch_queue_set_specific", V, P, P, P, P),
+    cbsig!([3], "dispatch_queue_set_specific", V, P, P, P, P),
     sig!("dispatch_get_specific", P, P),
     sig!("dispatch_apply", V, U64, P, P),
     sig!("dispatch_walltime", U64, P, I64),
@@ -4744,7 +4801,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("dispatch_data_create_subrange", P, P, U64, U64),
     sig!("dispatch_data_apply", BOOL, P, P),
     sig!("dispatch_queue_attr_make_with_qos_class", P, P, I32, I32),
-    sig!("dispatch_queue_get_qos_class", I32, P),
+    sig!("dispatch_queue_get_qos_class", I32, P, P),
     // `dispatch_block_create` and `_with_qos_class` return a block that the
     // caller passes back to `dispatch_block_cancel` and friends, so the block
     // never crosses back into the guest's code space.
@@ -5263,7 +5320,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // CoreText
     sig!("CTFontCopyDisplayName", P, P),
     sig!("CTFontCopySupportedLanguages", P, P),
-    sig!("CTFontCreateWithFontDescriptorAndOptions", P, P, F64, P, U32),
+    sig!(
+        "CTFontCreateWithFontDescriptorAndOptions",
+        P,
+        P,
+        F64,
+        P,
+        U32
+    ),
     sig!("CTFontDescriptorCopyAttributes", P, P),
     sig!("CTFontDescriptorCopyLocalizedAttribute", P, P, P, P),
     sig!("CTFontDescriptorCreateCopyWithVariation", P, P, P, F64),
@@ -5299,7 +5363,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFHTTPMessageCopySerializedMessage", P, P),
     sig!("CFHTTPAuthenticationGetTypeID", U64),
     // Round 10: CoreFoundation + SystemConfiguration
-    sig!("CFDictionaryRemoveAllValues", V, P),
+    rsig!("CFDictionaryRemoveAllValues", V, P),
     sig!("CFStringGetPascalString", BOOL, P, P, I64, U32),
     sig!(
         "CFStringCreateArrayWithFindResults",
@@ -5352,11 +5416,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // Round 10: CFNetwork / CFHost
     sig!("CFHostGetTypeID", U64),
     sig!("CFHostCreateWithName", P, P, P),
-    cbsig!([1], "CFHostSetClient", U8, P, P, P),
+    rsig!([1], "CFHostSetClient", U8, P, P, P),
     sig!("CFHostScheduleWithRunLoop", V, P, P, P),
-    sig!("CFHostUnscheduleFromRunLoop", V, P, P, P),
-    sig!("CFHostStartInfoResolution", U8, P, I32, P),
-    sig!("CFHostCancelInfoResolution", V, P, I32),
+    rsig!("CFHostUnscheduleFromRunLoop", V, P, P, P),
+    rsig!("CFHostStartInfoResolution", U8, P, I32, P),
+    rsig!("CFHostCancelInfoResolution", V, P, I32),
     sig!("CFHostGetAddressing", P, P, P),
     sig!("CFStreamCreatePairWithSocketToCFHost", V, P, P, I32, P, P),
     // Round 10: IOKit + CoreVideo
@@ -5395,7 +5459,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("PMPrinterGetID", P, P),
     sig!("PMPrinterGetOutputResolution", I32, P, P, P),
     sig!("PMPrinterGetPaperList", I32, P, P),
-    sig!("PMRetain", P, P),
+    sig!("PMRetain", I32, P),
     sig!("PMSessionBeginCGDocumentNoDialog", I32, P, P, P),
     sig!("PMSessionBeginPageNoDialog", I32, P, P, P),
     sig!("PMSessionCopyDestinationFormat", I32, P, P, P),
@@ -5440,21 +5504,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         F64,
         F64
     ),
-    sig!("$s7SwiftUI5ColorV13RGBColorSpaceOMa", P, P),
     sig!("$s7SwiftUI5ColorV2eeoiySbAC_ACtFZ", BOOL, P, P),
     sig!("$s7SwiftUI5ColorV4hash4intoys6HasherVz_tF", V, P, P),
-    sig!(
-        "$s7SwiftUI5ColorVyACxcSHRzAA10ShapeStyleRzAC8ResolvedVAeaDPRtzlufC",
-        P,
-        P,
-        P,
-        P,
-        P
-    ),
     sig!("$sSo7NSColorC7SwiftUIEyAbC5ColorVcfC", P, P),
-    sig!("$s7SwiftUI11ColorSchemeOMa", P, P),
     sig!("$s7SwiftUI11ColorSchemeO2eeoiySbAC_ACtFZ", BOOL, P, P),
-    sig!("$s7SwiftUI17EnvironmentValuesVMa", P, P),
     // Steam Overlay API
     sig!("ValveHookScreenshots", V, P, BOOL),
 ];
@@ -5728,6 +5781,150 @@ pub static REFUSED: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audited_darwin_signatures_match_sdk_types() {
+        let cases: &[(&str, &[T])] = &[
+            (
+                "CFNumberFormatterCreateNumberFromString",
+                &[P, P, P, P, P, U64],
+            ),
+            ("PMRetain", &[I32, P]),
+            ("CC_MD4", &[P, P, U32, P]),
+            (
+                "CCKeyDerivationPBKDF",
+                &[I32, U32, P, U64, P, U64, U32, U32, P, U64],
+            ),
+            (
+                "CSSM_ModuleAttach",
+                &[I32, P, P, P, U32, U32, U32, U32, P, U32, P, P],
+            ),
+            ("SecCertificateCopyCommonName", &[I32, P, P]),
+            ("SecTrustGetCertificateAtIndex", &[P, P, I64]),
+            ("SecTrustCopyCertificateChain", &[P, P]),
+            ("dispatch_queue_get_qos_class", &[I32, P, P]),
+        ];
+        for &(name, types) in cases {
+            let Lookup::Known(abi) = lookup(0, name) else {
+                panic!("missing signature: {name}");
+            };
+            assert_eq!(abi.types, types, "{name}");
+            let Lookup::Known(prefixed) = lookup(0, &format!("_{name}")) else {
+                panic!("missing Mach-O signature: {name}");
+            };
+            assert_eq!(prefixed, abi);
+            assert!(crate::abi::marshal::is_marshallable(abi), "{name}");
+        }
+        let Lookup::Known(abi) = lookup(0, "dispatch_queue_set_specific") else {
+            panic!("missing queue-specific signature");
+        };
+        assert_eq!(abi.types, &[V, P, P, P, P]);
+        assert_eq!(abi.callbacks, &[3]);
+    }
+
+    #[test]
+    fn swiftui_metadata_accessors_return_both_response_words() {
+        for symbol in [
+            "_$s7SwiftUI5ColorV13RGBColorSpaceOMa",
+            "_$s7SwiftUI11ColorSchemeOMa",
+            "_$s7SwiftUI17EnvironmentValuesVMa",
+        ] {
+            let Lookup::Aggregate(abi) = lookup(0, symbol) else {
+                panic!("missing metadata response: {symbol}");
+            };
+            assert_eq!(
+                abi.shapes,
+                [
+                    Shape::Struct(Aggregate::from_fields(&[P, U64])),
+                    Shape::Scalar(P)
+                ],
+                "{symbol}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_cf_callbacks_require_synchronized_guest_state() {
+        use crate::abi::{Classification, classify};
+        for symbol in [
+            "_CFDictionaryGetValue",
+            "_CFDictionaryGetValueIfPresent",
+            "_CFDictionaryContainsKey",
+            "_CFDictionaryContainsValue",
+            "_CFDictionaryGetCountOfKey",
+            "_CFDictionarySetValue",
+            "_CFDictionaryAddValue",
+            "_CFDictionaryReplaceValue",
+            "_CFDictionaryRemoveValue",
+            "_CFDictionaryRemoveAllValues",
+            "_CFDictionaryCreateCopy",
+            "_CFDictionaryCreateMutableCopy",
+            "_CFDictionaryApplyFunction",
+            "_CFEqual",
+            "_CFRelease",
+            "_CFRunLoopRun",
+            "_CFRunLoopRunInMode",
+            "_CFHostSetClient",
+            "_CFHostStartInfoResolution",
+            "_CFHostCancelInfoResolution",
+            "_CFHostUnscheduleFromRunLoop",
+        ] {
+            assert_eq!(classify(0, symbol), Classification::Slow, "{symbol}");
+        }
+        for symbol in ["_CFDictionaryApplyFunction", "_CFHostSetClient"] {
+            let Lookup::Known(abi) = lookup(0, symbol) else {
+                panic!("missing callback signature: {symbol}");
+            };
+            assert!(abi.reenters_guest, "{symbol}");
+            assert_eq!(abi.callbacks, &[1], "{symbol}");
+        }
+    }
+
+    #[test]
+    fn number_formatter_reentry_requires_synchronized_guest_state() {
+        use crate::abi::{Classification, classify};
+        for symbol in [
+            "_CFNumberFormatterCreate",
+            "_CFNumberFormatterCopyProperty",
+            "_CFNumberFormatterSetProperty",
+            "_CFNumberFormatterCreateStringWithNumber",
+            "_CFNumberFormatterCreateStringWithValue",
+            "_CFNumberFormatterCreateNumberFromString",
+            "_CFNumberFormatterGetValueFromString",
+        ] {
+            assert_eq!(classify(0, symbol), Classification::Slow, "{symbol}");
+        }
+    }
+
+    #[test]
+    fn formatter_parse_marshalling_preserves_the_fifth_argument() {
+        struct NoMemory;
+        impl crate::abi::GuestMemory for NoMemory {
+            fn read(&self, _: u64, _: &mut [u8]) -> core::result::Result<(), machish::Error> {
+                panic!("register-only call must not read memory");
+            }
+            fn write(&mut self, _: u64, _: &[u8]) -> core::result::Result<(), machish::Error> {
+                panic!("register-only call must not write memory");
+            }
+        }
+        extern "C" fn parse(a: u64, f: u64, s: u64, range: u64, options: u64) -> u64 {
+            u64::from([a, f, s, range, options] == [11, 22, 33, 44, 0x1234_5678_9abc_def0])
+        }
+        let Lookup::Known(abi) = lookup(0, "_CFNumberFormatterCreateNumberFromString") else {
+            panic!("missing formatter parse signature");
+        };
+        let mut ctx = microlift::arch::x86_64::context::RegisterContext::new();
+        [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8] = [11, 22, 33, 44, 0x1234_5678_9abc_def0];
+        crate::abi::marshal::call(
+            abi.name,
+            abi,
+            parse as *const () as u64,
+            &mut ctx,
+            &NoMemory,
+        )
+        .unwrap();
+        assert_eq!(ctx.rax, 1);
+    }
 
     /// Every signature in the table can actually be called.
     #[test]

@@ -70,7 +70,7 @@ mod tests {
         let proxies = CFNetworkCopyProxiesForURL(std::ptr::null_mut(), std::ptr::null_mut());
         let list = unsafe { corefoundation::collections::array(proxies) }.expect("an array");
         assert_eq!(list.values.len(), 1);
-        let entry = unsafe { corefoundation::collections::dictionary(list.values[0]) }
+        let entry = unsafe { corefoundation::collections::dictionary_view(list.values[0]) }
             .expect("a dictionary");
         let kind = entry.get(key("kCFProxyTypeKey")).expect("a type");
         assert_eq!(kind, key("kCFProxyTypeNone"));

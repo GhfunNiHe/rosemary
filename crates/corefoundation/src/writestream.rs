@@ -26,6 +26,9 @@ use crate::stream::Status;
 
 struct State {
     path: std::path::PathBuf,
+    /// Whether opening adds to the file instead of replacing it:
+    /// `+outputStreamWithFileAtPath:append:YES`.
+    append: bool,
     status: Status,
     file: Option<std::fs::File>,
     errno: i32,
@@ -58,7 +61,7 @@ pub fn class() -> &'static Class {
 }
 
 /// A new stream at +1 over `path`, not yet open.
-fn new(path: std::path::PathBuf) -> CFTypeRef {
+fn new(path: std::path::PathBuf, append: bool) -> CFTypeRef {
     // SAFETY: `Body` begins with `isa` and is the layout `class` was registered
     // with.
     let body: *mut Body = unsafe { crate::base::allocate(class()) };
@@ -66,16 +69,17 @@ fn new(path: std::path::PathBuf) -> CFTypeRef {
         return std::ptr::null();
     }
     // SAFETY: a live instance whose state word is ours to fill in.
-    unsafe { set_path(body, path) };
+    unsafe { set_path(body, path, append) };
     body as CFTypeRef
 }
 
 /// # Safety
 ///
 /// `body` is a live `__NSCFOutputStream` with no state yet.
-unsafe fn set_path(body: *mut Body, path: std::path::PathBuf) {
+unsafe fn set_path(body: *mut Body, path: std::path::PathBuf, append: bool) {
     let state = Box::new(State {
         path,
+        append,
         status: Status::NotOpen,
         file: None,
         errno: 0,
@@ -103,12 +107,15 @@ impl State {
         if self.status != Status::NotOpen {
             return false;
         }
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&self.path)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true);
+        match self.append {
+            // Append as Apple's does: what the file already holds stays and the
+            // first write lands after it.
+            true => options.append(true),
+            false => options.truncate(true),
+        };
+        match options.open(&self.path) {
             Ok(file) => {
                 self.file = Some(file);
                 self.status = Status::Open;
@@ -186,7 +193,7 @@ pub unsafe extern "C" fn CFWriteStreamCreateWithFile(
     let Some(path) = (unsafe { crate::url::as_url(url) }).and_then(|u| u.file_path()) else {
         return std::ptr::null();
     };
-    new(prefix::ns::host_path(&path))
+    new(prefix::ns::host_path(&path), false)
 }
 
 /// `Boolean CFWriteStreamOpen(CFWriteStreamRef)`
@@ -291,20 +298,20 @@ unsafe extern "C" fn alloc(receiver: Id, sel: Sel) -> Id {
     unsafe { alloc_with_zone(receiver, sel, std::ptr::null_mut()) }
 }
 
-/// Initialize `receiver` with `path`, or release it and answer nil if it is not
-/// an uninitialized stream of this runtime.
+/// Initialize `receiver` with `path` and an open policy, or release it and
+/// answer nil if it is not an uninitialized stream of this runtime.
 ///
 /// # Safety
 ///
 /// `receiver` is null or an object this runtime allocated, at +1.
-unsafe fn init_with(receiver: Id, path: Option<std::path::PathBuf>) -> Id {
+unsafe fn init_with(receiver: Id, path: Option<std::path::PathBuf>, append: bool) -> Id {
     let fresh = unsafe { crate::base::is_kind_of(receiver as CFTypeRef, class()) }
         // SAFETY: an instance of `class()` is a `Body`.
         && unsafe { (*(receiver as *mut Body)).state.is_null() };
     match (fresh, path) {
         (true, Some(path)) => {
             // SAFETY: checked just above.
-            unsafe { set_path(receiver as *mut Body, path) };
+            unsafe { set_path(receiver as *mut Body, path, append) };
             receiver
         }
         _ => {
@@ -328,14 +335,37 @@ unsafe fn host_path_of(path: Id) -> Option<std::path::PathBuf> {
 
 unsafe extern "C" fn init_with_file_at_path(receiver: Id, _sel: Sel, path: Id) -> Id {
     // SAFETY: a message's receiver and argument are null or live objects.
-    unsafe { init_with(receiver, host_path_of(path)) }
+    unsafe { init_with(receiver, host_path_of(path), false) }
+}
+
+unsafe extern "C" fn init_with_file_at_path_append(
+    receiver: Id,
+    _sel: Sel,
+    path: Id,
+    append: i8,
+) -> Id {
+    // SAFETY: as above; the flag is `BOOL`, which is never wider than a byte.
+    unsafe { init_with(receiver, host_path_of(path), append != 0) }
 }
 
 unsafe extern "C" fn init_with_url(receiver: Id, _sel: Sel, url: Id) -> Id {
     // SAFETY: as above.
     let path = unsafe { crate::url::as_url(url as CFTypeRef) }.and_then(|u| u.file_path());
     // SAFETY: as above.
-    unsafe { init_with(receiver, path.map(|p| prefix::ns::host_path(&p))) }
+    unsafe { init_with(receiver, path.map(|p| prefix::ns::host_path(&p)), false) }
+}
+
+unsafe extern "C" fn init_with_url_append(receiver: Id, _sel: Sel, url: Id, append: i8) -> Id {
+    // SAFETY: as above.
+    let path = unsafe { crate::url::as_url(url as CFTypeRef) }.and_then(|u| u.file_path());
+    // SAFETY: as above.
+    unsafe {
+        init_with(
+            receiver,
+            path.map(|p| prefix::ns::host_path(&p)),
+            append != 0,
+        )
+    }
 }
 
 /// `+outputStreamWith...:`: `-initWith...:` on a new instance, autoreleased.
@@ -347,12 +377,39 @@ fn convenience(receiver: Id, init: unsafe extern "C" fn(Id, Sel, Id) -> Id, arg:
     objc::arc::autorelease(object)
 }
 
+/// The `...:append:` form, whose initializer takes one more argument.
+fn convenience_append(
+    receiver: Id,
+    init: unsafe extern "C" fn(Id, Sel, Id, i8) -> Id,
+    arg: Id,
+    append: i8,
+) -> Id {
+    // SAFETY: `receiver` is the class the message went to.
+    let object = unsafe { alloc(receiver, objc::sel::get("alloc")) };
+    // SAFETY: a fresh instance at +1, and the arguments the caller passed.
+    let object = unsafe { init(object, objc::sel::get("init"), arg, append) };
+    objc::arc::autorelease(object)
+}
+
 unsafe extern "C" fn stream_with_file_at_path(receiver: Id, _sel: Sel, path: Id) -> Id {
     convenience(receiver, init_with_file_at_path, path)
 }
 
+unsafe extern "C" fn stream_with_file_at_path_append(
+    receiver: Id,
+    _sel: Sel,
+    path: Id,
+    append: i8,
+) -> Id {
+    convenience_append(receiver, init_with_file_at_path_append, path, append)
+}
+
 unsafe extern "C" fn stream_with_url(receiver: Id, _sel: Sel, url: Id) -> Id {
     convenience(receiver, init_with_url, url)
+}
+
+unsafe extern "C" fn stream_with_url_append(receiver: Id, _sel: Sel, url: Id, append: i8) -> Id {
+    convenience_append(receiver, init_with_url_append, url, append)
 }
 
 unsafe extern "C" fn open(receiver: Id, _sel: Sel) {
@@ -414,9 +471,19 @@ fn install_methods(output: &'static Class, concrete: &'static Class) {
             c"@24@0:8@16",
         ),
         (
+            "outputStreamWithFileAtPath:append:",
+            stream_with_file_at_path_append as *const c_void,
+            c"@28@0:8@16c24",
+        ),
+        (
             "outputStreamWithURL:",
             stream_with_url as *const c_void,
             c"@24@0:8@16",
+        ),
+        (
+            "outputStreamWithURL:append:",
+            stream_with_url_append as *const c_void,
+            c"@28@0:8@16c24",
         ),
     ] {
         meta.replace_method(objc::sel::get(sel), imp, types);
@@ -428,9 +495,19 @@ fn install_methods(output: &'static Class, concrete: &'static Class) {
             c"@24@0:8@16",
         ),
         (
+            "initToFileAtPath:append:",
+            init_with_file_at_path_append as *const c_void,
+            c"@28@0:8@16c24",
+        ),
+        (
             "initWithURL:",
             init_with_url as *const c_void,
             c"@24@0:8@16",
+        ),
+        (
+            "initWithURL:append:",
+            init_with_url_append as *const c_void,
+            c"@28@0:8@16c24",
         ),
         ("open", open as *const c_void, c"v16@0:8"),
         ("close", close as *const c_void, c"v16@0:8"),
@@ -594,6 +671,37 @@ mod tests {
     }
 
     #[test]
+    fn init_to_file_at_path_uses_the_sdk_selector() {
+        crate::bootstrap();
+        let file = scratch("sdk-init");
+        std::fs::write(&file, b"old").expect("an existing file");
+        let path = crate::string::from_bytes(file.to_str().unwrap().as_bytes(), false) as Id;
+        let output = objc::class::lookup(c"NSOutputStream").expect("registered");
+        let object = unsafe {
+            let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            send(objc::class::ptr(output) as Id, objc::sel::get("alloc"))
+        };
+        let stream = unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, Id, i8) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            send(object, objc::sel::get("initToFileAtPath:append:"), path, 1)
+        };
+        assert!(!stream.is_null());
+        unsafe {
+            assert_eq!(CFWriteStreamOpen(stream as CFTypeRef), 1);
+            assert_eq!(
+                CFWriteStreamWrite(stream as CFTypeRef, b"+new".as_ptr(), 4),
+                4
+            );
+            CFWriteStreamClose(stream as CFTypeRef);
+            crate::api::CFRelease(stream as CFTypeRef);
+        }
+        objc::arc::release(path);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old+new");
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn non_file_urls_make_no_stream() {
         crate::bootstrap();
         let url = crate::url::new("https://example.com/file");
@@ -615,5 +723,53 @@ mod tests {
             unsafe { CFWriteStreamGetTypeID() },
             crate::base::type_id(output)
         );
+    }
+
+    /// `+outputStreamWithFileAtPath:append:` is the whole point of the flag:
+    /// `YES` keeps what the file holds, `NO` replaces it.
+    #[test]
+    fn the_append_flag_decides_whether_old_bytes_survive() {
+        crate::bootstrap();
+        let output = objc::class::lookup(c"NSOutputStream").expect("registered");
+        for (name, append, expected) in [
+            ("append-yes", true, &b"old+new"[..]),
+            ("append-no", false, &b"+new"[..]),
+        ] {
+            let file = scratch(name);
+            std::fs::write(&file, b"old").expect("an existing file");
+            let path =
+                crate::string::from_bytes(file.to_str().expect("a UTF-8 path").as_bytes(), false);
+            let class = objc::class::ptr(output) as Id;
+            // SAFETY: `+outputStreamWithFileAtPath:append:` is
+            // `id (Class, SEL, id, BOOL)`.
+            let object = unsafe {
+                let send: unsafe extern "C" fn(Id, Sel, Id, i8) -> Id =
+                    std::mem::transmute(objc::msg::entry());
+                send(
+                    class,
+                    objc::sel::get("outputStreamWithFileAtPath:append:"),
+                    path as Id,
+                    append as i8,
+                )
+            };
+            assert!(!object.is_null());
+            // SAFETY: a live object this test made, and a readable buffer.
+            unsafe {
+                assert_eq!(CFWriteStreamOpen(object as CFTypeRef), 1);
+                assert_eq!(
+                    CFWriteStreamWrite(object as CFTypeRef, b"+new".as_ptr(), 4),
+                    4
+                );
+                CFWriteStreamClose(object as CFTypeRef);
+                crate::api::CFRelease(object as CFTypeRef);
+                crate::api::CFRelease(path);
+            }
+            assert_eq!(
+                std::fs::read(&file).expect("the file written"),
+                expected,
+                "{name}"
+            );
+            let _ = std::fs::remove_file(&file);
+        }
     }
 }

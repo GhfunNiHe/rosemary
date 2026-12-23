@@ -2187,14 +2187,17 @@ pub unsafe extern "C" fn CFStringCreateArrayBySeparatingStrings(
 /// `CFArrayRef CFStringCreateArrayWithFindResults(CFAllocatorRef, CFStringRef,
 /// CFStringRef stringToFind, CFRange rangeToSearch, CFStringCompareFlags)`
 ///
-/// Every non-overlapping match inside `rangeToSearch`, each as the `CFData`
-/// Apple documents - the `CFRange` it was found at, in the platform's byte
-/// order - rather than as a bare range a caller would have to know the size of.
+/// Every non-overlapping match inside `rangeToSearch`, each as a **pointer to a
+/// `CFRange`** - the shape Apple documents, and the reason the array owns the
+/// ranges rather than handing out a `CFData` a caller would have to decode.
+/// `NULL` when nothing matched, as there: an empty array would say "searched,
+/// found none" where the caller is told there was no result at all.
 ///
-/// A backwards or anchored search answers at most one range: the caller asked
-/// for one match, and continuing would search backwards through what it already
-/// found. An empty `stringToFind` answers an empty array rather than a match at
-/// every position, which is what the loop would otherwise produce.
+/// A backwards search answers the matches in descending order by shrinking its
+/// upper bound past each one, so a range holding several occurrences reports
+/// all of them rather than the last alone. An empty `stringToFind` answers
+/// `NULL` rather than a match at every position, which is what the loop would
+/// otherwise produce.
 ///
 /// `CFRange` arrives as its two fields here, as in [`CFStringFindWithOptions`].
 pub unsafe extern "C" fn CFStringCreateArrayWithFindResults(
@@ -2223,13 +2226,17 @@ pub unsafe extern "C" fn CFStringCreateArrayWithFindResults(
     else {
         return std::ptr::null();
     };
-    let policy = Policy::from_type_callbacks();
-    let mut found = Vec::new();
+    if found_text.utf16().is_empty() {
+        return std::ptr::null();
+    }
     const SEARCHES_BACKWARDS: u64 = 4;
-    const ANCHORED: u64 = 8;
-    let once = options & (SEARCHES_BACKWARDS | ANCHORED) != 0;
-    let mut at = start;
-    while !found_text.utf16().is_empty() && at <= end {
+    let backwards = options & SEARCHES_BACKWARDS != 0;
+    let mut found = Vec::new();
+    // The forward search advances its lower bound and the backward one retreats
+    // its upper bound; both change by at least one unit per match, so this ends.
+    let mut from = start;
+    let mut to = end;
+    while to > from {
         let mut range = CFRange {
             location: NOT_FOUND,
             length: 0,
@@ -2240,8 +2247,8 @@ pub unsafe extern "C" fn CFStringCreateArrayWithFindResults(
             CFStringFindWithOptions(
                 text,
                 needle,
-                at as CFIndex,
-                (end - at) as CFIndex,
+                from as CFIndex,
+                (to - from) as CFIndex,
                 options,
                 &raw mut range,
             )
@@ -2249,34 +2256,27 @@ pub unsafe extern "C" fn CFStringCreateArrayWithFindResults(
         if hit == 0 {
             break;
         }
-        found.push(range);
-        let Some(next) = usize::try_from(range.location)
-            .ok()
-            .and_then(|location| location.checked_add(usize::try_from(range.length).unwrap_or(0)))
-            .filter(|next| *next <= end && *next > at)
-        else {
+        let Some(location) = usize::try_from(range.location).ok() else {
             break;
         };
-        if once {
-            break;
+        let matched = usize::try_from(range.length).unwrap_or(0);
+        found.push(range);
+        if backwards {
+            match location > from {
+                true => to = location,
+                false => break,
+            }
+        } else {
+            match location.checked_add(matched).filter(|next| *next > from) {
+                Some(next) => from = next,
+                None => break,
+            }
         }
-        at = next;
     }
-    let pieces: Vec<CFTypeRef> = found
-        .iter()
-        .map(|range| {
-            let mut bytes = [0u8; 2 * size_of::<CFIndex>()];
-            bytes[..size_of::<CFIndex>()].copy_from_slice(&range.location.to_ne_bytes());
-            bytes[size_of::<CFIndex>()..].copy_from_slice(&range.length.to_ne_bytes());
-            collections::new_data(bytes.to_vec())
-        })
-        .collect();
-    let array = collections::new_array(&pieces, policy, false);
-    for piece in pieces {
-        // SAFETY: each piece was made above and is now held by the array.
-        unsafe { CFRelease(piece) };
+    if found.is_empty() {
+        return std::ptr::null();
     }
-    array
+    collections::new_range_array(&found)
 }
 
 /// `CFRange` is flattened to its two `CFIndex` fields by both 64-bit ABIs.
@@ -2777,13 +2777,7 @@ pub unsafe extern "C" fn CFDictionarySetValue(
     key: CFTypeRef,
     value: CFTypeRef,
 ) {
-    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
-        return;
-    };
-    if !d.mutable {
-        return;
-    }
-    d.set(key, value);
+    unsafe { collections::dictionary_set(dictionary, key, value) };
 }
 
 pub unsafe extern "C" fn CFDictionaryAddValue(
@@ -2794,13 +2788,9 @@ pub unsafe extern "C" fn CFDictionaryAddValue(
     // Core Foundation documents an existing key as a programming error. This
     // runtime leaves its value alone, which preserves Add rather than turning
     // it into Set in release guests.
-    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
-        return;
-    };
-    if !d.mutable || d.get(key).is_some() {
-        return;
+    if unsafe { collections::dictionary_position(dictionary, key) }.is_none() {
+        unsafe { collections::dictionary_set(dictionary, key, value) };
     }
-    d.set(key, value);
 }
 
 /// `void CFDictionaryReplaceValue(CFMutableDictionaryRef, const void *key,
@@ -2810,18 +2800,13 @@ pub unsafe extern "C" fn CFDictionaryReplaceValue(
     key: CFTypeRef,
     value: CFTypeRef,
 ) {
-    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
-        return;
-    };
-    if d.mutable && d.get(key).is_some() {
-        d.set(key, value);
+    if unsafe { collections::dictionary_position(dictionary, key) }.is_some() {
+        unsafe { collections::dictionary_set(dictionary, key, value) };
     }
 }
 
 pub unsafe extern "C" fn CFDictionaryRemoveValue(dictionary: CFTypeRef, key: CFTypeRef) {
-    if let Some(d) = unsafe { collections::dictionary(dictionary) }.filter(|d| d.mutable) {
-        d.discard(key);
-    }
+    unsafe { collections::dictionary_discard(dictionary, key) };
 }
 
 /// `void CFDictionaryRemoveAllValues(CFMutableDictionaryRef)`
@@ -2830,21 +2815,11 @@ pub unsafe extern "C" fn CFDictionaryRemoveValue(dictionary: CFTypeRef, key: CFT
 /// [`CFDictionaryRemoveValue`]: a release callback may run guest code that looks
 /// the dictionary up, and it must not find what it is releasing.
 pub unsafe extern "C" fn CFDictionaryRemoveAllValues(dictionary: CFTypeRef) {
-    let Some(d) = (unsafe { collections::dictionary(dictionary) }) else {
-        return;
-    };
-    if !d.mutable {
-        return;
-    }
-    let entries = d.take_all();
-    for (key, value) in entries {
-        d.keys.release(key);
-        d.values.release(value);
-    }
+    unsafe { collections::dictionary_remove_all(dictionary) };
 }
 
 pub unsafe extern "C" fn CFDictionaryGetCount(dictionary: CFTypeRef) -> CFIndex {
-    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+    if let Some(d) = unsafe { collections::dictionary_view(dictionary) } {
         return d.len() as CFIndex;
     }
     unsafe { collections::constant_dictionary(dictionary) }
@@ -2863,7 +2838,7 @@ pub unsafe extern "C" fn CFDictionaryApplyFunction(
     };
     // Snapshot before invoking guest code, which may mutate the dictionary.
     // SAFETY: a dictionary or null.
-    let entries = if let Some(dictionary) = unsafe { collections::dictionary(dictionary) } {
+    let entries = if let Some(dictionary) = unsafe { collections::dictionary_view(dictionary) } {
         dictionary.entries().to_vec()
     } else if let Some((keys, values)) = unsafe { collections::constant_dictionary(dictionary) } {
         keys.iter().copied().zip(values.iter().copied()).collect()
@@ -2877,7 +2852,7 @@ pub unsafe extern "C" fn CFDictionaryApplyFunction(
 }
 
 pub unsafe extern "C" fn CFDictionaryGetValue(dictionary: CFTypeRef, key: CFTypeRef) -> CFTypeRef {
-    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+    if let Some(d) = unsafe { collections::dictionary_view(dictionary) } {
         return d.get(key).unwrap_or(std::ptr::null());
     }
     unsafe { collections::constant_dictionary_get(dictionary, key) }.unwrap_or(std::ptr::null())
@@ -2888,7 +2863,7 @@ pub unsafe extern "C" fn CFDictionaryGetValueIfPresent(
     key: CFTypeRef,
     value: *mut CFTypeRef,
 ) -> Boolean {
-    let found = if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+    let found = if let Some(d) = unsafe { collections::dictionary_view(dictionary) } {
         d.get(key)
     } else {
         unsafe { collections::constant_dictionary_get(dictionary, key) }
@@ -2904,7 +2879,7 @@ pub unsafe extern "C" fn CFDictionaryGetValueIfPresent(
 }
 
 pub unsafe extern "C" fn CFDictionaryContainsKey(dictionary: CFTypeRef, key: CFTypeRef) -> Boolean {
-    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+    if let Some(d) = unsafe { collections::dictionary_view(dictionary) } {
         return d.get(key).is_some() as Boolean;
     }
     unsafe { collections::constant_dictionary_get(dictionary, key) }.is_some() as Boolean
@@ -2914,8 +2889,9 @@ pub unsafe extern "C" fn CFDictionaryContainsValue(
     dictionary: CFTypeRef,
     value: CFTypeRef,
 ) -> Boolean {
-    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
-        return d.entries().iter().any(|&(_, v)| d.values.equal(v, value)) as Boolean;
+    if let Some(d) = unsafe { collections::dictionary_view(dictionary) } {
+        let values = d.values();
+        return d.entries().iter().any(|&(_, v)| values.equal(v, value)) as Boolean;
     }
     let Some((_, values)) = (unsafe { collections::constant_dictionary(dictionary) }) else {
         return 0;
@@ -2931,7 +2907,7 @@ pub unsafe extern "C" fn CFDictionaryGetKeysAndValues(
     keys: *mut CFTypeRef,
     values: *mut CFTypeRef,
 ) {
-    let entries = if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+    let entries = if let Some(d) = unsafe { collections::dictionary_view(dictionary) } {
         d.entries().to_vec()
     } else if let Some((ks, vs)) = unsafe { collections::constant_dictionary(dictionary) } {
         ks.iter().copied().zip(vs.iter().copied()).collect()
@@ -3846,10 +3822,16 @@ pub unsafe extern "C" fn CFURLGetString(url: CFTypeRef) -> CFTypeRef {
     unsafe { crate::url::as_url(url) }.map_or(std::ptr::null(), crate::url::Contents::string)
 }
 
+/// `CFURLRef CFURLCopyAbsoluteURL(CFURLRef relativeURL)`
+///
+/// URLs are stored absolute after construction, so the copy is the same text.
+/// It is not only the text, though: a file reference URL names its file through
+/// `reference_target` rather than through the path in its own text, and a copy
+/// that dropped those would be a URL no file operation could open - see
+/// [`crate::url::copy`].
 pub unsafe extern "C" fn CFURLCopyAbsoluteURL(url: CFTypeRef) -> CFTypeRef {
-    // URLs are stored absolute after construction, so a copy preserves text.
     // SAFETY: a URL or null.
-    unsafe { crate::url::as_url(url) }.map_or(std::ptr::null(), |url| crate::url::new(&url.text))
+    unsafe { crate::url::as_url(url) }.map_or(std::ptr::null(), crate::url::copy)
 }
 
 fn copied_url_piece(
@@ -4948,12 +4930,7 @@ pub unsafe extern "C" fn CFArrayCreateCopy(
     _allocator: CFAllocatorRef,
     array: CFTypeRef,
 ) -> CFTypeRef {
-    let Some(a) = (unsafe { collections::array_view(array) }) else {
-        return std::ptr::null();
-    };
-    // A custom retain callback may re-enter the source array.
-    let values = a.values.to_vec();
-    collections::new_array(&values, a.policy, false)
+    unsafe { collections::copy_array(array, false) }
 }
 
 /// `CFMutableArrayRef CFArrayCreateMutableCopy(CFAllocatorRef, CFIndex capacity,
@@ -4968,12 +4945,7 @@ pub unsafe extern "C" fn CFArrayCreateMutableCopy(
     _capacity: CFIndex,
     array: CFTypeRef,
 ) -> CFTypeRef {
-    let Some(a) = (unsafe { collections::array_view(array) }) else {
-        return std::ptr::null();
-    };
-    // A snapshot: a custom retain callback may re-enter the source array.
-    let values = a.values.to_vec();
-    collections::new_array(&values, a.policy, true)
+    unsafe { collections::copy_array(array, true) }
 }
 
 pub unsafe extern "C" fn CFArrayInsertValueAtIndex(
@@ -5027,10 +4999,10 @@ pub unsafe extern "C" fn CFDictionaryCreateCopy(
     _allocator: CFAllocatorRef,
     dictionary: CFTypeRef,
 ) -> CFTypeRef {
-    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+    if let Some(d) = unsafe { collections::dictionary_view(dictionary) } {
         // A snapshot: the callbacks can run guest code that changes the source.
         let entries = d.entries().to_vec();
-        return collections::new_dictionary(&entries, d.keys, d.values, false);
+        return collections::new_dictionary(&entries, d.keys(), d.values(), false);
     }
     if let Some((keys, values)) = unsafe { collections::constant_dictionary(dictionary) } {
         let entries: Vec<_> = keys.iter().copied().zip(values.iter().copied()).collect();
@@ -5052,10 +5024,10 @@ pub unsafe extern "C" fn CFDictionaryCreateMutableCopy(
     _capacity: CFIndex,
     dictionary: CFTypeRef,
 ) -> CFTypeRef {
-    if let Some(d) = unsafe { collections::dictionary(dictionary) } {
+    if let Some(d) = unsafe { collections::dictionary_view(dictionary) } {
         // A snapshot: the callbacks can run guest code that changes the source.
         let entries = d.entries().to_vec();
-        return collections::new_dictionary(&entries, d.keys, d.values, true);
+        return collections::new_dictionary(&entries, d.keys(), d.values(), true);
     }
     if let Some((keys, values)) = unsafe { collections::constant_dictionary(dictionary) } {
         let entries: Vec<_> = keys.iter().copied().zip(values.iter().copied()).collect();
@@ -6224,6 +6196,39 @@ mod round10_tests {
         }
     }
 
+    /// `CFURLCopyAbsoluteURL` names the same file as the URL it copies, which
+    /// for a file reference URL means carrying the target its text does not hold.
+    #[test]
+    fn copying_a_file_reference_url_keeps_the_file_it_names() {
+        crate::bootstrap();
+        let reference = crate::url::new_file_reference("123.456", "file:///tmp/report.docx");
+        // SAFETY: a live URL this test made.
+        let copied = unsafe { CFURLCopyAbsoluteURL(reference) };
+        assert!(!copied.is_null());
+        assert_ne!(copied, reference);
+        // SAFETY: live URLs and strings this test made.
+        unsafe {
+            // The copy is still a reference URL: it has no scheme, host or
+            // path of its own to decompose.
+            assert_eq!(CFURLCanBeDecomposed(copied), 0);
+            let text = |string: CFTypeRef| {
+                crate::string::as_string(string)
+                    .map(|string| String::from_utf8(string.utf8()).unwrap())
+            };
+            let path = CFURLCopyPath(copied);
+            assert!(!path.is_null());
+            assert_eq!(text(path).as_deref(), Some("/tmp/report.docx"));
+            assert_eq!(
+                text(CFURLGetString(copied)).as_deref(),
+                Some("file:///.file/id=123.456")
+            );
+            CFRelease(path);
+            CFRelease(copied);
+            CFRelease(reference);
+            assert!(CFURLCopyAbsoluteURL(std::ptr::null()).is_null());
+        }
+    }
+
     /// Clearing a mutable dictionary releases every pair - so the values die
     /// with it - and leaves the dictionary empty and usable; an immutable one is
     /// left alone.
@@ -6387,21 +6392,17 @@ mod round10_tests {
         }
     }
 
-    fn range_of(data: CFTypeRef) -> (CFIndex, CFIndex) {
-        // SAFETY: a CFData this runtime holds.
-        unsafe {
-            assert_eq!(CFDataGetLength(data), 2 * size_of::<CFIndex>() as CFIndex);
-            let bytes =
-                std::slice::from_raw_parts(CFDataGetBytePtr(data), 2 * size_of::<CFIndex>());
-            (
-                CFIndex::from_ne_bytes(bytes[..size_of::<CFIndex>()].try_into().unwrap()),
-                CFIndex::from_ne_bytes(bytes[size_of::<CFIndex>()..].try_into().unwrap()),
-            )
-        }
+    /// The `CFRange` an element of a find-results array points at.
+    fn range_at(array: CFTypeRef, index: CFIndex) -> (CFIndex, CFIndex) {
+        // SAFETY: the array answers pointers to the ranges it owns, which live
+        // as long as it does.
+        let range = unsafe { CFArrayGetValueAtIndex(array, index) } as *const CFRange;
+        let range = unsafe { &*range };
+        (range.location, range.length)
     }
 
     #[test]
-    fn find_results_are_cfranges_in_cfdata() {
+    fn find_results_are_pointers_to_ranges_the_array_owns() {
         crate::bootstrap();
         let haystack = text("a,b,c");
         let comma = text(",");
@@ -6411,24 +6412,21 @@ mod round10_tests {
                 CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, comma, 0, 5, 0);
             assert!(!found.is_null());
             assert_eq!(CFArrayGetCount(found), 2);
-            assert_eq!(range_of(CFArrayGetValueAtIndex(found, 0)), (1, 1));
-            assert_eq!(range_of(CFArrayGetValueAtIndex(found, 1)), (3, 1));
+            assert_eq!(range_at(found, 0), (1, 1));
+            assert_eq!(range_at(found, 1), (3, 1));
             CFRelease(found);
 
-            // No occurrence, and an empty needle, make an empty array rather
-            // than a missing one.
+            // No occurrence, and an empty needle, answer no array at all.
             let z = text("z");
-            let empty_array =
-                CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, z, 0, 5, 0);
-            assert!(!empty_array.is_null());
-            assert_eq!(CFArrayGetCount(empty_array), 0);
-            CFRelease(empty_array);
+            assert!(
+                CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, z, 0, 5, 0)
+                    .is_null()
+            );
             let nothing = text("");
-            let empty_needle =
-                CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, nothing, 0, 5, 0);
-            assert!(!empty_needle.is_null());
-            assert_eq!(CFArrayGetCount(empty_needle), 0);
-            CFRelease(empty_needle);
+            assert!(
+                CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, nothing, 0, 5, 0)
+                    .is_null()
+            );
             CFRelease(z);
             CFRelease(nothing);
 
@@ -6438,8 +6436,8 @@ mod round10_tests {
             let insensitive =
                 CFStringCreateArrayWithFindResults(std::ptr::null(), cases, ab, 0, 4, 1);
             assert_eq!(CFArrayGetCount(insensitive), 2);
-            assert_eq!(range_of(CFArrayGetValueAtIndex(insensitive, 0)), (0, 2));
-            assert_eq!(range_of(CFArrayGetValueAtIndex(insensitive, 1)), (2, 2));
+            assert_eq!(range_at(insensitive, 0), (0, 2));
+            assert_eq!(range_at(insensitive, 1), (2, 2));
             CFRelease(insensitive);
 
             // Only inside the searched range.
@@ -6447,14 +6445,16 @@ mod round10_tests {
             let xx = text("xx");
             let inside = CFStringCreateArrayWithFindResults(std::ptr::null(), bounded, xx, 2, 4, 0);
             assert_eq!(CFArrayGetCount(inside), 1);
-            assert_eq!(range_of(CFArrayGetValueAtIndex(inside, 0)), (4, 2));
+            assert_eq!(range_at(inside, 0), (4, 2));
             CFRelease(inside);
 
-            // A backwards search answers the last match once.
+            // A backwards search reports every match, last one first, because
+            // its upper bound retreats past each match it found.
             let backwards =
                 CFStringCreateArrayWithFindResults(std::ptr::null(), haystack, comma, 0, 5, 4);
-            assert_eq!(CFArrayGetCount(backwards), 1);
-            assert_eq!(range_of(CFArrayGetValueAtIndex(backwards, 0)), (3, 1));
+            assert_eq!(CFArrayGetCount(backwards), 2);
+            assert_eq!(range_at(backwards, 0), (3, 1));
+            assert_eq!(range_at(backwards, 1), (1, 1));
             CFRelease(backwards);
 
             // A range past the end, or a non-string, makes no array.

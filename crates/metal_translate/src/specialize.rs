@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::ir::{
     AddressSpace, Function, GlobalVariable, InstructionKind, Module, Operand, Terminator, Type,
@@ -290,6 +290,43 @@ pub fn specialize(
         entry.inputs = kept;
         if pruned && let Some(function) = module.functions.get_mut(entry.function) {
             substitution.apply(function);
+        }
+    }
+    validate_fragment_outputs(module)
+}
+
+fn validate_fragment_outputs(module: &Module) -> Result<(), TranslateError> {
+    const MAX_COLOR_ATTACHMENTS: u32 = 8;
+
+    for entry in &module.entries {
+        if entry.stage != crate::ir::Stage::Fragment {
+            continue;
+        }
+        let name = module
+            .functions
+            .get(entry.function)
+            .map_or("<unknown>", |function| function.name.as_str());
+        let mut locations = BTreeSet::new();
+        for output in &entry.outputs {
+            let index = match output.binding {
+                crate::ir::StageBinding::RenderTarget { index }
+                | crate::ir::StageBinding::Location {
+                    location: index, ..
+                } => index,
+                // Template-only entries may still need function constant values.
+                crate::ir::StageBinding::RenderTargetGlobal { .. }
+                | crate::ir::StageBinding::Builtin(_) => continue,
+            };
+            if index >= MAX_COLOR_ATTACHMENTS {
+                return Err(error(format!(
+                    "fragment entry {name} color attachment location {index} is out of range (must be less than {MAX_COLOR_ATTACHMENTS})"
+                )));
+            }
+            if !locations.insert(index) {
+                return Err(error(format!(
+                    "fragment entry {name} has duplicate color attachment location {index}"
+                )));
+            }
         }
     }
     Ok(())

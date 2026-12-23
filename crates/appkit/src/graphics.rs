@@ -13,6 +13,11 @@ struct ColorSpace {
     name: CFTypeRef,
     /// Colour components: 3 for RGB, 1 for gray, 0 for a pattern space.
     components: usize,
+    /// For a pattern space, the base colour space's component count: `Some(0)`
+    /// for a coloured pattern (`CGColorSpaceCreatePattern(NULL)`), `Some(n)`
+    /// for an uncoloured pattern over an `n`-component base, and `None` when
+    /// this is not a pattern space.
+    pattern_base: Option<usize>,
 }
 
 /// `CGDataProviderReleaseDataCallback`.
@@ -146,6 +151,9 @@ unsafe extern "C" fn image_dealloc(receiver: objc::object::Id, _sel: objc::sel::
         }
         image.provider = std::ptr::null();
         image.space = std::ptr::null();
+        // `decode` owns a heap allocation (`Vec<f64>`), which must be freed
+        // explicitly because `finalize` only releases the object's storage.
+        std::ptr::drop_in_place(&mut image.decode);
         objc::arc::finalize(receiver);
     }
 }
@@ -244,25 +252,15 @@ pub unsafe extern "C" fn CGImageSourceCreateImageAtIndex(
     index: usize,
     _options: CFTypeRef,
 ) -> CFTypeRef {
-    let class = objc::class::lookup(c"__CGImageSource").expect("installed during bootstrap");
-    // SAFETY: null or an object supplied by the guest.
-    if index != 0 || source.is_null() || !unsafe { corefoundation::base::is_kind_of(source, class) }
-    {
+    if index != 0 {
         return std::ptr::null();
     }
-    // SAFETY: checked above to be an `ImageSource` with a retained CFData.
-    let data = unsafe { (*(source as *const ImageSource)).data };
-    let length = unsafe { corefoundation::api::CFDataGetLength(data) };
-    let Ok(length) = usize::try_from(length) else {
+    // A snapshot taken under the source's lock, so decoding never races an
+    // update and never holds a pointer into replaced data.
+    let Some(encoded) = source_bytes(source) else {
         return std::ptr::null();
     };
-    let bytes = unsafe { corefoundation::api::CFDataGetBytePtr(data) };
-    if bytes.is_null() {
-        return std::ptr::null();
-    }
-    // SAFETY: the CFData owns at least `length` readable bytes.
-    let encoded = unsafe { std::slice::from_raw_parts(bytes, length) };
-    crate::raster::decode(encoded).map_or(std::ptr::null(), image_from_bitmap)
+    crate::raster::decode(&encoded).map_or(std::ptr::null(), image_from_bitmap)
 }
 
 /// The bytes a data provider of this runtime's serves, or `None` for anything
@@ -348,6 +346,57 @@ fn image_of<'a>(image: CFTypeRef) -> Option<&'a Image> {
     is_image(image).then(|| unsafe { &*(image as *const Image) })
 }
 
+/// Allocates an `__CGImage`, retaining `provider` and `space` for it. `decode`
+/// is taken by value so a caller can hand over an already-sized array.
+#[allow(clippy::too_many_arguments)]
+unsafe fn new_image(
+    width: usize,
+    height: usize,
+    bits_per_component: usize,
+    bits_per_pixel: usize,
+    bytes_per_row: usize,
+    bitmap_info: u32,
+    provider: CFTypeRef,
+    space: CFTypeRef,
+    is_mask: bool,
+    decode: Vec<f64>,
+    intent: i32,
+    interpolate: bool,
+) -> CFTypeRef {
+    let class = objc::class::lookup(c"__CGImage").expect("installed during bootstrap");
+    // SAFETY: `Image` is the registered class layout.
+    let image = unsafe { corefoundation::base::allocate::<Image>(class) };
+    // SAFETY: a fresh allocation; the runtime wrote an isa, read before the
+    // place is set by one `ptr::write` that does not drop the invalid all-zero
+    // body it reads there.
+    unsafe {
+        let isa = (*image).isa;
+        std::ptr::write(
+            image,
+            Image {
+                isa,
+                width,
+                height,
+                bits_per_component,
+                bits_per_pixel,
+                bytes_per_row,
+                bitmap_info,
+                provider: corefoundation::api::CFRetain(provider),
+                space: if space.is_null() {
+                    space
+                } else {
+                    corefoundation::api::CFRetain(space)
+                },
+                is_mask,
+                decode,
+                intent,
+                interpolate,
+            },
+        );
+    }
+    image as CFTypeRef
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn CGImageCreate(
     width: usize,
@@ -370,40 +419,36 @@ pub unsafe extern "C" fn CGImageCreate(
     if width == 0 || height == 0 || bits_per_pixel == 0 {
         return std::ptr::null();
     }
-    let class = objc::class::lookup(c"__CGImage").expect("installed during bootstrap");
-    // SAFETY: `Image` is the registered class layout.
-    let image = unsafe { corefoundation::base::allocate::<Image>(class) };
-    // SAFETY: a fresh allocation; both retained objects are live.
+    // A decode array holds two bounds per sample. Size it by the colour
+    // space's components plus any alpha channel - never from the packed bit
+    // width, whose skip padding is not a sample - and refuse one this cannot
+    // size rather than read past it.
+    let decode = if decode.is_null() {
+        Vec::new()
+    } else {
+        let Some(samples) = image_sample_count(space, bitmap_info) else {
+            return std::ptr::null();
+        };
+        // SAFETY: the caller states `decode` holds two values per sample.
+        unsafe { std::slice::from_raw_parts(decode, samples * 2) }.to_vec()
+    };
+    // SAFETY: fresh image over `provider`, which it retains.
     unsafe {
-        *image = Image {
-            isa: (*image).isa,
+        new_image(
             width,
             height,
             bits_per_component,
             bits_per_pixel,
             bytes_per_row,
             bitmap_info,
-            provider: corefoundation::api::CFRetain(provider),
-            space: if space.is_null() {
-                space
-            } else {
-                corefoundation::api::CFRetain(space)
-            },
-            is_mask: false,
-            decode: match decode.is_null() {
-                // Two values per sample, and a sample is `bits_per_component`
-                // bits of the pixel.
-                true => Vec::new(),
-                false => {
-                    let samples = bits_per_pixel.checked_div(bits_per_component).unwrap_or(0);
-                    std::slice::from_raw_parts(decode, samples * 2).to_vec()
-                }
-            },
+            provider,
+            space,
+            false,
+            decode,
             intent,
-            interpolate: should_interpolate != 0,
-        };
+            should_interpolate != 0,
+        )
     }
-    image as CFTypeRef
 }
 
 /// A `CGImage` that owns `pixels`, laid out as the arguments say.
@@ -551,10 +596,35 @@ pub unsafe extern "C" fn CGImageGetColorSpace(image: CFTypeRef) -> CFTypeRef {
 }
 
 const ALPHA_INFO_MASK: u32 = 0x1f;
+/// `kCGImageAlphaNone`.
+const ALPHA_NONE: u32 = 0;
+/// `kCGImageAlphaNoneSkipLast` / `kCGImageAlphaNoneSkipFirst`: the pixel keeps
+/// padding where an alpha would be, which is not a sample.
+const ALPHA_NONE_SKIP_LAST: u32 = 5;
+const ALPHA_NONE_SKIP_FIRST: u32 = 6;
 /// `kCGImageAlphaOnly`.
 const ALPHA_ONLY: u32 = 7;
 const BYTE_ORDER_MASK: u32 = 0x7000;
 const BYTE_ORDER_32_LITTLE: u32 = 0x2000;
+
+/// Samples per pixel a decode array gives two bounds for: the colour space's
+/// components plus an alpha channel when the bitmap carries one. `None` for a
+/// space that cannot size an image's samples (null, or a pattern space), so a
+/// caller's decode array is never read past its end.
+fn image_sample_count(space: CFTypeRef, bitmap_info: u32) -> Option<usize> {
+    let components = space_components(space)?;
+    if components == 0 {
+        return None;
+    }
+    Some(match bitmap_info & ALPHA_INFO_MASK {
+        // Alpha-only is a single alpha sample and no colour.
+        ALPHA_ONLY => 1,
+        // No alpha sample: only the colour components, skip padding aside.
+        ALPHA_NONE | ALPHA_NONE_SKIP_LAST | ALPHA_NONE_SKIP_FIRST => components,
+        // A real alpha channel follows the colour components.
+        _ => components + 1,
+    })
+}
 
 /// The two ends a sample is decoded into: what the caller gave, or the default
 /// that maps a sample's full range onto itself.
@@ -654,9 +724,10 @@ pub unsafe extern "C" fn CGImageCreateWithImageInRect(
     image: CFTypeRef,
     rect: foundation::geometry::NSRect,
 ) -> CFTypeRef {
-    let Some((width, height, bgra)) = image_bgra(image) else {
+    let Some(original) = image_of(image) else {
         return std::ptr::null();
     };
+    let (width, height) = (original.width, original.height);
     let left = rect.origin.x.floor().max(0.0) as usize;
     let top = rect.origin.y.floor().max(0.0) as usize;
     let right = ((rect.origin.x + rect.size.width).ceil().max(0.0) as usize).min(width);
@@ -665,6 +736,67 @@ pub unsafe extern "C" fn CGImageCreateWithImageInRect(
         return std::ptr::null();
     }
     let (w, h) = (right - left, bottom - top);
+    // A single-channel image mask keeps its one-sample-per-pixel layout: the
+    // decode array is copied as the length-carrying `Vec<f64>` it is, never
+    // re-derived from a target bit width (which would read past its end).
+    if original.is_mask && original.bits_per_component == 8 && original.bits_per_pixel == 8 {
+        // SAFETY: the image holds a retained `__CGDataProvider`.
+        let provider = unsafe { &*(original.provider as *const DataProvider) };
+        if provider.data.is_null() {
+            return std::ptr::null();
+        }
+        let stride = original.bytes_per_row.max(width);
+        let needed = match stride
+            .checked_mul(height.saturating_sub(1))
+            .and_then(|n| n.checked_add(width))
+        {
+            Some(n) => n,
+            None => return std::ptr::null(),
+        };
+        if provider.size < needed {
+            return std::ptr::null();
+        }
+        // SAFETY: the provider covers every row, checked above.
+        let bytes = unsafe { std::slice::from_raw_parts(provider.data, needed) };
+        let mut pixels = Vec::with_capacity(w * h);
+        for row in top..bottom {
+            pixels.extend_from_slice(&bytes[row * stride + left..row * stride + right]);
+        }
+        let provider = provider_over_owned_bytes(pixels);
+        // SAFETY: a fresh provider and gray space, both released below after the
+        // image has retained what it needs.
+        let cropped = unsafe {
+            let space = CGColorSpaceCreateDeviceGray();
+            let cropped = CGImageCreate(
+                w,
+                h,
+                8,
+                8,
+                w,
+                space,
+                0,
+                provider,
+                std::ptr::null(),
+                u8::from(original.interpolate),
+                original.intent,
+            );
+            CGColorSpaceRelease(space);
+            CGDataProviderRelease(provider);
+            cropped
+        };
+        if !cropped.is_null() {
+            // SAFETY: a fresh image of this module's.
+            unsafe {
+                let copy = &mut *(cropped as *mut Image);
+                copy.is_mask = true;
+                copy.decode = original.decode.clone();
+            }
+        }
+        return cropped;
+    }
+    let Some((width, _height, bgra)) = image_bgra(image) else {
+        return std::ptr::null();
+    };
     let mut pixels = Vec::with_capacity(w * h * 4);
     for row in top..bottom {
         pixels.extend_from_slice(&bgra[(row * width + left) * 4..(row * width + right) * 4]);
@@ -797,6 +929,7 @@ fn make_space(name: CFTypeRef, components: usize) -> CFTypeRef {
             false => corefoundation::api::CFRetain(name),
         };
         (*space).components = components;
+        (*space).pattern_base = None;
     }
     space as CFTypeRef
 }
@@ -814,19 +947,50 @@ pub unsafe extern "C" fn CGColorSpaceCreateWithPlatformColorSpace(
 }
 
 /// `CGColorSpaceCreatePattern(CGColorSpaceRef base)`: a space whose colours
-/// are patterns. The base, for an uncoloured pattern, is not kept: every
-/// colour here is RGB.
-pub unsafe extern "C" fn CGColorSpaceCreatePattern(_base: CFTypeRef) -> CFTypeRef {
-    make_space(std::ptr::null(), 0)
+/// are patterns. A null base makes a coloured pattern (its own colours); a
+/// base makes an uncoloured one drawn in that base space's colour, whose
+/// component count is remembered here for `CGColorCreateWithPattern`.
+pub unsafe extern "C" fn CGColorSpaceCreatePattern(base: CFTypeRef) -> CFTypeRef {
+    let space = make_space(std::ptr::null(), 0);
+    let base_components = color_space_of(base).map_or(0, |base| base.components);
+    // SAFETY: a fresh space of this module's.
+    unsafe {
+        (*(space as *mut ColorSpace)).pattern_base = Some(base_components);
+    }
+    space
 }
 
 pub unsafe extern "C" fn CGColorSpaceGetNumberOfComponents(space: CFTypeRef) -> usize {
     color_space_of(space).map_or(0, |space| space.components)
 }
 
+/// A pattern's base width applies to pattern setters, not ordinary colour setters.
+#[derive(Clone, Copy)]
+pub(crate) enum PaintSpace {
+    Color(usize),
+    Pattern(usize),
+}
+
+impl PaintSpace {
+    pub(crate) fn from_space(space: CFTypeRef) -> Option<Self> {
+        let space = color_space_of(space)?;
+        Some(match space.pattern_base {
+            Some(base) => Self::Pattern(base),
+            None => Self::Color(space.components),
+        })
+    }
+}
+
 /// The components of a space, or `None` for something that is not one.
 pub(crate) fn space_components(space: CFTypeRef) -> Option<usize> {
     color_space_of(space).map(|space| space.components)
+}
+
+/// For a pattern space, the base colour space's component count: `Some(0)` for
+/// a coloured pattern, `Some(n)` for an uncoloured one over an `n`-component
+/// base, and `None` for anything that is not a pattern space.
+pub(crate) fn pattern_base(space: CFTypeRef) -> Option<usize> {
+    color_space_of(space).and_then(|space| space.pattern_base)
 }
 
 fn color_space_of<'a>(space: CFTypeRef) -> Option<&'a ColorSpace> {
@@ -917,32 +1081,25 @@ pub unsafe extern "C" fn CGImageCreateCopy(image: CFTypeRef) -> CFTypeRef {
     let Some(original) = image_of(image) else {
         return std::ptr::null();
     };
-    let decode = match original.decode.is_empty() {
-        true => std::ptr::null(),
-        false => original.decode.as_ptr(),
-    };
-    // SAFETY: everything read above belongs to `original`, which the caller
-    // keeps alive for the call.
-    let copy = unsafe {
-        CGImageCreate(
+    // SAFETY: every field read belongs to `original`. The decode array is
+    // cloned rather than re-derived from a bit width, so its exact length is
+    // kept.
+    unsafe {
+        new_image(
             original.width,
             original.height,
             original.bits_per_component,
             original.bits_per_pixel,
             original.bytes_per_row,
-            original.space,
             original.bitmap_info,
             original.provider,
-            decode,
-            u8::from(original.interpolate),
+            original.space,
+            original.is_mask,
+            original.decode.clone(),
             original.intent,
+            original.interpolate,
         )
-    };
-    if !copy.is_null() && original.is_mask {
-        // SAFETY: a fresh image of this module's.
-        unsafe { (*(copy as *mut Image)).is_mask = true };
     }
-    copy
 }
 
 /// `CGImageRef CGImageCreateWithJPEGDataProvider(...)`: NULL. `crate::raster`
@@ -975,9 +1132,13 @@ pub unsafe extern "C" fn CGImageCreateWithMask(image: CFTypeRef, mask: CFTypeRef
         return std::ptr::null();
     }
     for (pixel, cover) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(coverage) {
-        let alpha = (u32::from(pixel[3]) * u32::from(cover) + 127) / 255;
+        // `pixel` is already premultiplied, so scaling it by the mask's
+        // coverage once gives `C * A * coverage`; multiplying the colours by
+        // the new alpha again would attenuate them twice.
+        let cover = u32::from(cover);
+        let alpha = (u32::from(pixel[3]) * cover + 127) / 255;
         for channel in &mut pixel[..3] {
-            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+            *channel = ((u32::from(*channel) * cover + 127) / 255) as u8;
         }
         pixel[3] = alpha as u8;
     }
@@ -1218,32 +1379,35 @@ const TYPE_IDENTIFIERS: &[(&str, &str)] = &[
     ("PDF", "com.adobe.pdf"),
 ];
 
-fn image_source_of<'a>(source: CFTypeRef) -> Option<&'a mut ImageSource> {
+/// Serialises reads of a source's data against `CGImageSourceUpdateData`, so a
+/// getter never observes a half-replaced CFData or a dangling byte pointer.
+static SOURCE_DATA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A snapshot (owned copy) of the encoded bytes a source holds, or `None` for
+/// an incremental one that has not been given any. The copy is taken under
+/// [`SOURCE_DATA_LOCK`], so it cannot be invalidated by a concurrent update.
+fn source_bytes(source: CFTypeRef) -> Option<Vec<u8>> {
     let class = objc::class::lookup(c"__CGImageSource").expect("installed during bootstrap");
     // SAFETY: null or an object a guest received from this runtime.
     if source.is_null() || !unsafe { corefoundation::base::is_kind_of(source, class) } {
         return None;
     }
-    // SAFETY: checked to be a `__CGImageSource`, whose body is `ImageSource`.
-    Some(unsafe { &mut *(source as *mut ImageSource) })
-}
-
-/// The encoded bytes a source holds, or `None` for an incremental one that has
-/// not been given any.
-fn source_bytes(source: CFTypeRef) -> Option<&'static [u8]> {
-    let source = image_source_of(source)?;
-    if source.data.is_null() {
+    let _guard = SOURCE_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: type-checked above, and every access to `data` is under this lock
+    // so the read cannot race an update that would replace it.
+    let data = unsafe { (*(source as *const ImageSource)).data };
+    if data.is_null() {
         return None;
     }
-    // SAFETY: the source holds a CFData, whose bytes outlive this borrow.
-    let length =
-        usize::try_from(unsafe { corefoundation::api::CFDataGetLength(source.data) }).ok()?;
-    let bytes = unsafe { corefoundation::api::CFDataGetBytePtr(source.data) };
+    // SAFETY: the source holds a CFData.
+    let length = usize::try_from(unsafe { corefoundation::api::CFDataGetLength(data) }).ok()?;
+    let bytes = unsafe { corefoundation::api::CFDataGetBytePtr(data) };
     if bytes.is_null() {
         return None;
     }
-    // SAFETY: the data owns `length` readable bytes.
-    Some(unsafe { std::slice::from_raw_parts(bytes, length) })
+    // SAFETY: the data owns `length` readable bytes, retained by the source for
+    // as long as the lock is held.
+    Some(unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec())
 }
 
 /// A source over a file URL's bytes.
@@ -1314,9 +1478,11 @@ pub unsafe extern "C" fn CGImageSourceUpdateData(
     data: CFTypeRef,
     _is_final: u8,
 ) {
-    let Some(source) = image_source_of(source) else {
+    let class = objc::class::lookup(c"__CGImageSource").expect("installed during bootstrap");
+    // SAFETY: null or an object a guest received from this runtime.
+    if source.is_null() || !unsafe { corefoundation::base::is_kind_of(source, class) } {
         return;
-    };
+    }
     if data.is_null() {
         return;
     }
@@ -1326,10 +1492,15 @@ pub unsafe extern "C" fn CGImageSourceUpdateData(
     if !is_data {
         return;
     }
+    // Serialise against the getters, which snapshot `data` under the same lock.
+    let _guard = SOURCE_DATA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the source is this module's; the old data is replaced under a new
-    // retain and released once nothing points at it.
+    // retain and released once nothing points at it, all under the lock.
     unsafe {
-        let old = std::mem::replace(&mut source.data, corefoundation::api::CFRetain(data));
+        let old = std::mem::replace(
+            &mut (*(source as *mut ImageSource)).data,
+            corefoundation::api::CFRetain(data),
+        );
         if !old.is_null() {
             corefoundation::api::CFRelease(old);
         }
@@ -1339,7 +1510,7 @@ pub unsafe extern "C" fn CGImageSourceUpdateData(
 /// `size_t CGImageSourceGetCount(CGImageSourceRef)`: one, for a container this
 /// runtime recognises. The decoders here read a container's first image only.
 pub unsafe extern "C" fn CGImageSourceGetCount(source: CFTypeRef) -> usize {
-    match source_bytes(source).and_then(crate::image::recognise) {
+    match source_bytes(source).and_then(|bytes| crate::image::recognise(&bytes)) {
         Some(_) => 1,
         None => 0,
     }
@@ -1352,7 +1523,7 @@ pub unsafe extern "C" fn CGImageSourceGetStatusAtIndex(source: CFTypeRef, index:
     if index != 0 {
         return STATUS_INVALID_DATA;
     }
-    match source_bytes(source).and_then(crate::image::recognise) {
+    match source_bytes(source).and_then(|bytes| crate::image::recognise(&bytes)) {
         Some(_) => STATUS_COMPLETE,
         None => STATUS_INVALID_DATA,
     }
@@ -1361,7 +1532,8 @@ pub unsafe extern "C" fn CGImageSourceGetStatusAtIndex(source: CFTypeRef, index:
 /// `CFStringRef CGImageSourceGetType(CGImageSourceRef)`: the container's
 /// uniform type identifier, not retained.
 pub unsafe extern "C" fn CGImageSourceGetType(source: CFTypeRef) -> CFTypeRef {
-    let Some(recognised) = source_bytes(source).and_then(crate::image::recognise) else {
+    let Some(recognised) = source_bytes(source).and_then(|bytes| crate::image::recognise(&bytes))
+    else {
         return std::ptr::null();
     };
     for (format, identifier) in TYPE_IDENTIFIERS {
@@ -1431,7 +1603,7 @@ pub unsafe extern "C" fn CGImageSourceCopyPropertiesAtIndex(
     if index != 0 {
         return std::ptr::null();
     }
-    match source_bytes(source).and_then(crate::image::recognise) {
+    match source_bytes(source).and_then(|bytes| crate::image::recognise(&bytes)) {
         Some(recognised) => properties(recognised.size),
         None => std::ptr::null(),
     }
@@ -1531,7 +1703,7 @@ pub unsafe extern "C" fn CGImageSourceCreateThumbnailAtIndex(
     let Some(bytes) = source_bytes(source) else {
         return std::ptr::null();
     };
-    let Some(bitmap) = crate::raster::decode(bytes) else {
+    let Some(bitmap) = crate::raster::decode(&bytes) else {
         return std::ptr::null();
     };
     let bitmap = match max_pixel_size(options) {
@@ -1637,7 +1809,8 @@ mod tests {
     fn an_image_reports_its_row_layout_and_keeps_the_decode_array() {
         crate::bootstrap();
         let pixels = [255u8, 0, 0, 255, 0, 255, 0, 255];
-        let decode = [0.0, 1.0, 1.0, 0.0];
+        // Two bounds per sample, four samples for a 32bpp RGBA image.
+        let decode = [0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0];
         // SAFETY: provider and image references are released after their
         // getters; the input arrays outlive the creation call.
         unsafe {
@@ -1647,6 +1820,71 @@ mod tests {
                 pixels.len(),
                 None,
             );
+            let space = CGColorSpaceCreateDeviceRGB();
+            let image = CGImageCreate(2, 1, 8, 32, 8, space, 1, provider, decode.as_ptr(), 1, 2);
+            CGColorSpaceRelease(space);
+            assert_eq!(CGImageGetBytesPerRow(image), 8);
+            assert_eq!(CGImageGetBitsPerPixel(image), 32);
+            assert_eq!(CGImageGetBitmapInfo(image), 1);
+            assert_eq!(CGImageGetRenderingIntent(image), 2);
+            assert_eq!(CGImageGetShouldInterpolate(image), 1);
+            assert_eq!(
+                std::slice::from_raw_parts(CGImageGetDecode(image), decode.len()),
+                &decode[..],
+            );
+            let copy = CGImageCreateCopy(image);
+            assert_eq!(CGImageGetBytesPerRow(copy), 8);
+            assert_eq!(CGImageGetDataProvider(copy), CGImageGetDataProvider(image));
+            assert_eq!(
+                std::slice::from_raw_parts(CGImageGetDecode(copy), decode.len()),
+                &decode[..],
+            );
+            CGImageRelease(copy);
+            CGImageRelease(image);
+            CGDataProviderRelease(provider);
+        }
+    }
+
+    #[test]
+    fn decode_length_follows_colour_components_without_padding() {
+        crate::bootstrap();
+        let pixels = [0u8; 8];
+        // 32bpp with `kCGImageAlphaNoneSkipLast`: three colour samples plus
+        // one padding byte that must not be read as a fourth sample.
+        let decode = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+        // SAFETY: every object remains live until its matching release.
+        unsafe {
+            let provider = CGDataProviderCreateWithData(
+                std::ptr::null_mut(),
+                pixels.as_ptr().cast(),
+                pixels.len(),
+                None,
+            );
+            let space = CGColorSpaceCreateDeviceRGB();
+            let image = CGImageCreate(2, 1, 8, 32, 8, space, 5, provider, decode.as_ptr(), 0, 0);
+            CGColorSpaceRelease(space);
+            assert!(!image.is_null());
+            assert_eq!((*(image as *const Image)).decode, decode.to_vec());
+            CGImageRelease(image);
+            CGDataProviderRelease(provider);
+        }
+    }
+
+    #[test]
+    fn decode_array_is_refused_without_a_sizable_colour_space() {
+        crate::bootstrap();
+        let pixels = [0u8; 8];
+        let decode = [0.0, 1.0];
+        // SAFETY: the provider is released; the image is refused, not used.
+        unsafe {
+            let provider = CGDataProviderCreateWithData(
+                std::ptr::null_mut(),
+                pixels.as_ptr().cast(),
+                pixels.len(),
+                None,
+            );
+            // A null colour space cannot say how many samples a decode array
+            // holds, so a non-null one is refused rather than read past its end.
             let image = CGImageCreate(
                 2,
                 1,
@@ -1654,26 +1892,59 @@ mod tests {
                 32,
                 8,
                 std::ptr::null(),
-                1,
+                5,
                 provider,
                 decode.as_ptr(),
-                1,
-                2,
+                0,
+                0,
             );
-            assert_eq!(CGImageGetBytesPerRow(image), 8);
-            assert_eq!(CGImageGetBitsPerPixel(image), 32);
-            assert_eq!(CGImageGetBitmapInfo(image), 1);
-            assert_eq!(CGImageGetRenderingIntent(image), 2);
-            assert_eq!(CGImageGetShouldInterpolate(image), 1);
-            assert_eq!(
-                CGImageGetDecode(image),
-                (*(image as *const Image)).decode.as_ptr()
+            assert!(image.is_null());
+            CGDataProviderRelease(provider);
+        }
+    }
+
+    #[test]
+    fn a_single_channel_mask_survives_a_crop_and_a_copy() {
+        crate::bootstrap();
+        let pixels = [0u8, 64, 128, 255];
+        let decode = [0.0, 1.0];
+        // SAFETY: the provider borrows `pixels`; every object is released.
+        unsafe {
+            let provider = CGDataProviderCreateWithData(
+                std::ptr::null_mut(),
+                pixels.as_ptr().cast(),
+                pixels.len(),
+                None,
             );
-            let copy = CGImageCreateCopy(image);
-            assert_eq!(CGImageGetBytesPerRow(copy), 8);
-            assert_eq!(CGImageGetDataProvider(copy), CGImageGetDataProvider(image));
+            let mask = CGImageMaskCreate(2, 2, 8, 8, 2, provider, decode.as_ptr(), 0);
+            assert!(!mask.is_null());
+            assert!(is_image_mask(mask));
+            assert_eq!(CGImageGetBitsPerPixel(mask), 8);
+            let rect = foundation::geometry::NSRect {
+                origin: foundation::geometry::NSPoint { x: 0.0, y: 0.0 },
+                size: NSSize {
+                    width: 1.0,
+                    height: 2.0,
+                },
+            };
+            let crop = CGImageCreateWithImageInRect(mask, rect);
+            assert!(!crop.is_null());
+            assert_eq!((CGImageGetWidth(crop), CGImageGetHeight(crop)), (1, 2));
+            // The single-channel layout and its decode array are preserved.
+            assert!(is_image_mask(crop));
+            assert_eq!(CGImageGetBitsPerPixel(crop), 8);
+            assert_eq!(CGImageGetBitsPerComponent(crop), 8);
+            assert_eq!((*(crop as *const Image)).decode, vec![0.0, 1.0]);
+            // A copy of the cropped mask reads its decode array by the pinned
+            // length rather than re-deriving it from the bit width.
+            let copy = CGImageCreateCopy(crop);
+            assert!(!copy.is_null());
+            assert!(is_image_mask(copy));
+            assert_eq!(CGImageGetBitsPerPixel(copy), 8);
+            assert_eq!((*(copy as *const Image)).decode, vec![0.0, 1.0]);
             CGImageRelease(copy);
-            CGImageRelease(image);
+            CGImageRelease(crop);
+            CGImageRelease(mask);
             CGDataProviderRelease(provider);
         }
     }

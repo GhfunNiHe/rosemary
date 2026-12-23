@@ -1201,6 +1201,9 @@ mod state {
     const ARM_THREAD_STATE64: i32 = 6;
     const ARM_NEON_STATE64: i32 = 17;
 
+    /// Darwin PSR64_USER_MASK: only the NZCV condition flags are user writable.
+    const PSTATE_USER_MASK: u64 = 0xf000_0000;
+
     /// `arm_thread_state64_t`: `x[29]`, `fp`, `lr`, `sp`, `pc`, `cpsr`, `pad`.
     const THREAD_WORDS: usize = 68;
     /// `arm_neon_state64_t`: `v[32]` (16-byte aligned), `fpsr`, `fpcr`, and 8 bytes trailing pad.
@@ -1224,7 +1227,7 @@ mod state {
         }
         bytes.extend_from_slice(&machine.sp.to_le_bytes());
         bytes.extend_from_slice(&machine.pc.to_le_bytes());
-        bytes.extend_from_slice(&(machine.pstate as u32).to_le_bytes());
+        bytes.extend_from_slice(&((machine.pstate & PSTATE_USER_MASK) as u32).to_le_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes());
         words_of(&bytes)
     }
@@ -1263,6 +1266,10 @@ mod state {
     pub fn set(machine: &mut Machine, flavor: i32, words: &[u32]) -> bool {
         match flavor {
             ARM_THREAD_STATE64 if words.len() >= THREAD_WORDS => {
+                let pstate = u64::from(words[66]);
+                if pstate & !PSTATE_USER_MASK != 0 {
+                    return false;
+                }
                 let bytes = bytes_of(&words[..THREAD_WORDS]);
                 let reg =
                     |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
@@ -1271,7 +1278,7 @@ mod state {
                 }
                 machine.sp = reg(31);
                 machine.pc = reg(32);
-                machine.pstate = u64::from(words[66]);
+                machine.pstate = (machine.pstate & !PSTATE_USER_MASK) | pstate;
                 true
             }
             ARM_NEON_STATE64 if words.len() >= NEON_WORDS => {
@@ -1315,6 +1322,24 @@ mod state {
                     fpcr: 0x34,
                 }),
             }
+        }
+
+        #[test]
+        fn pstate_preserves_host_bits_and_rejects_privileged_input() {
+            let mut target = machine();
+            const HOST_BITS: u64 = (1 << 21) | (1 << 12);
+            target.pstate |= HOST_BITS;
+            let mut words = get(&target, ARM_THREAD_STATE64).unwrap();
+            assert_eq!(u64::from(words[66]) & !PSTATE_USER_MASK, 0);
+            words[66] = 0x9000_0000;
+            assert!(set(&mut target, ARM_THREAD_STATE64, &words));
+            assert_eq!(target.pstate, HOST_BITS | 0x9000_0000);
+            let saved_x = target.x;
+            words[0] = 0;
+            words[66] |= 1; // A privileged execution mode is not user state.
+            assert!(!set(&mut target, ARM_THREAD_STATE64, &words));
+            assert_eq!(target.pstate, HOST_BITS | 0x9000_0000);
+            assert_eq!(target.x, saved_x);
         }
 
         #[test]

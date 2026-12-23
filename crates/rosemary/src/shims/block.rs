@@ -214,10 +214,10 @@ fn block_create_with_qos_class_shim(
         substitute_block(symbol, block, mem, callbacks)?;
     }
     let host = host_or_refuse(symbol)?;
-    // SAFETY: three word-sized arguments, a block pointer, and a pointer answer.
-    let f: extern "C" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, u64, u64, u64) -> u64>(host) };
-    ctx.rax = f(flags, qos, priority, block);
+    // SAFETY: match the host's flags, QoS, signed priority and block types.
+    let f: extern "C" fn(u64, i32, i32, u64) -> u64 =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, i32, i32, u64) -> u64>(host) };
+    ctx.rax = f(flags, qos as i32, priority as i32, block);
     Ok(())
 }
 
