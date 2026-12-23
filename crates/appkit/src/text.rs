@@ -7,6 +7,13 @@ use objc::sel::Sel;
 
 use crate::define::methods;
 
+/// `NSPlainTextDocumentType`, published as data in `crate::STRING_GLOBALS`.
+pub const PLAIN_TEXT_DOCUMENT_TYPE: &str = "NSPlainText";
+
+/// Attributed-string stroke keys, published as data in `crate::STRING_GLOBALS`.
+pub const STROKE_COLOR_ATTRIBUTE_NAME: &str = "NSStrokeColor";
+pub const STROKE_WIDTH_ATTRIBUTE_NAME: &str = "NSStrokeWidth";
+
 /// What a text view has been configured with. One entry per object that was
 /// ever configured; nothing removes an entry, because `-dealloc` on a guest's
 /// own subclass is not this crate's call to see and a handful of text views is

@@ -19,6 +19,8 @@ const SUCCESS: IOReturn = 0;
 /// `kIOReturnNoDevice`. The honest failure for a lookup in an empty registry,
 /// and distinct from `kIOReturnError` so a caller that tells them apart can.
 const NO_DEVICE: IOReturn = 0xe000_02c0u32 as i32;
+/// `kIOReturnBadArgument`: a null or out-of-range argument.
+const BAD_ARGUMENT: IOReturn = 0xe000_02c2u32 as i32;
 
 /// Iterator handles are kept separate from the positive SDL instance ids used
 /// as synthetic `io_service_t`s.
@@ -196,6 +198,29 @@ pub unsafe extern "C" fn IOServiceGetMatchingService(_port: u32, matching: CFTyp
         consume(matching);
     }
     entry
+}
+
+/// `kern_return_t IOServiceOpen(io_service_t service, task_port_t owning_task,
+/// uint32_t type, io_connect_t *connect)`.
+///
+/// Nothing here has an in-kernel driver to connect to, so a live service is
+/// refused as unsupported rather than handed a null connection the caller would
+/// later dereference. The out-parameter is zeroed on every failure path.
+pub unsafe extern "C" fn IOServiceOpen(
+    service: IoObject,
+    _owning_task: u32,
+    _kind: u32,
+    connect: *mut IoObject,
+) -> IOReturn {
+    if connect.is_null() {
+        return BAD_ARGUMENT;
+    }
+    // SAFETY: checked non-null above.
+    unsafe { connect.write(0) };
+    match crate::api::device_for_service(service) {
+        Some(_) => UNSUPPORTED,
+        None => NO_DEVICE,
+    }
 }
 
 /// `io_object_t IOIteratorNext(io_iterator_t)`. Zero ends the loop.
@@ -722,6 +747,18 @@ pub unsafe extern "C" fn KextManagerCopyLoadedKextInfo(
     empty_dictionary()
 }
 
+/// `CFURLRef KextManagerCreateURLForBundleIdentifier(CFAllocatorRef,
+/// CFStringRef kextIdentifier)`.
+///
+/// No kext is loaded on a host without XNU, so no bundle identifier resolves to
+/// a URL. Null is what Darwin returns for an identifier it does not know.
+pub unsafe extern "C" fn KextManagerCreateURLForBundleIdentifier(
+    _allocator: CFTypeRef,
+    _kext_identifier: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
 /// `CFDictionaryRef IODisplayCreateInfoDictionary(io_service_t, IOOptionBits)`.
 ///
 /// Empty, which is what IOGraphicsLib answers when no display service stands
@@ -797,11 +834,13 @@ pub unsafe extern "C" fn IORegistryEntryGetName(entry: IoObject, name: *mut c_ch
 exports::exports! {
     functions {
         "KextManagerCopyLoadedKextInfo" => KextManagerCopyLoadedKextInfo,
+        "KextManagerCreateURLForBundleIdentifier" => KextManagerCreateURLForBundleIdentifier,
         "IODisplayCreateInfoDictionary" => IODisplayCreateInfoDictionary,
         "IOServiceMatching" => IOServiceMatching,
         "IORegistryEntryIDMatching" => IORegistryEntryIDMatching,
         "IOServiceGetMatchingServices" => IOServiceGetMatchingServices,
         "IOServiceGetMatchingService" => IOServiceGetMatchingService,
+        "IOServiceOpen" => IOServiceOpen,
         "IOIteratorNext" => IOIteratorNext,
         "IOIteratorIsValid" => IOIteratorIsValid,
         "IOIteratorReset" => IOIteratorReset,
@@ -885,6 +924,31 @@ mod tests {
         assert_eq!(
             unsafe { IORegistryEntryGetName(0, name.as_mut_ptr().cast()) },
             NO_DEVICE
+        );
+    }
+
+    #[test]
+    fn service_open_never_leaves_a_dangling_connection() {
+        // SAFETY: a null out-parameter, rejected before it is written.
+        assert_eq!(
+            unsafe { IOServiceOpen(0, 0, 0, std::ptr::null_mut()) },
+            BAD_ARGUMENT
+        );
+        let mut connection: IoObject = 0xdead_beef;
+        // SAFETY: a writable out-parameter; this id names no live device.
+        assert_eq!(
+            unsafe { IOServiceOpen(u32::MAX, 0, 0, &mut connection) },
+            NO_DEVICE
+        );
+        assert_eq!(connection, 0);
+    }
+
+    #[test]
+    fn an_unknown_kext_has_no_url() {
+        // SAFETY: two null handles, neither read.
+        assert!(
+            unsafe { KextManagerCreateURLForBundleIdentifier(std::ptr::null(), std::ptr::null()) }
+                .is_null()
         );
     }
 }

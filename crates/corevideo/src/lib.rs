@@ -2,6 +2,10 @@
 #![allow(non_snake_case)]
 
 pub mod pixel_buffer;
+pub use pixel_buffer::metal_texture::{
+    CVMetalTextureCacheCreate, CVMetalTextureCacheCreateTextureFromImage, CVMetalTextureCacheFlush,
+    CVMetalTextureGetTexture,
+};
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -492,6 +496,10 @@ exports::exports! {
         "CVDisplayLinkSetOutputHandler" => CVDisplayLinkSetOutputHandler,
         "CVDisplayLinkGetCurrentTime" => CVDisplayLinkGetCurrentTime,
         "CVGetHostClockFrequency" => CVGetHostClockFrequency,
+        "CVMetalTextureCacheCreate" => CVMetalTextureCacheCreate,
+        "CVMetalTextureCacheCreateTextureFromImage" => CVMetalTextureCacheCreateTextureFromImage,
+        "CVMetalTextureCacheFlush" => CVMetalTextureCacheFlush,
+        "CVMetalTextureGetTexture" => CVMetalTextureGetTexture,
         "CVBufferRetain" => pixel_buffer::CVBufferRetain,
         "CVBufferRelease" => pixel_buffer::CVBufferRelease,
         "CVPixelBufferCreate" => pixel_buffer::CVPixelBufferCreate,

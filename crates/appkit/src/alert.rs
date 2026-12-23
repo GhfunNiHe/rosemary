@@ -47,18 +47,18 @@ pub const ALERT_OTHER_RETURN: i64 = -1;
 /// `NSAlertErrorReturn`, returned when no panel could be displayed.
 const ALERT_ERROR_RETURN: i64 = -2;
 
-/// Display the legacy `NSRunAlertPanel` UI after its format has been rendered.
+/// The dialog and its button codes for a legacy alert panel call.
 ///
 /// The title is the alert's message and the rendered format its informative
 /// text, as AppKit lays the function out today. A missing default button is
 /// OK; a missing alternate or other button is left out.
-pub fn run_alert_panel(
+fn panel_request(
     title: &[u8],
     message: &[u8],
     default: Option<&[u8]>,
     alternate: Option<&[u8]>,
     other: Option<&[u8]>,
-) -> i64 {
+) -> (crate::dialog::Request, Vec<i64>) {
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let mut buttons = vec![(
         default.map_or_else(|| "OK".to_string(), text),
@@ -75,10 +75,62 @@ pub fn run_alert_panel(
         application_icon: true,
         ..Default::default()
     };
-    match crate::dialog::run(&request) {
-        Some(chosen) => buttons[chosen].1,
+    (request, buttons.into_iter().map(|(_, code)| code).collect())
+}
+
+/// Show a legacy panel through `display`, and translate the chosen button.
+fn run_panel(
+    title: &[u8],
+    message: &[u8],
+    default: Option<&[u8]>,
+    alternate: Option<&[u8]>,
+    other: Option<&[u8]>,
+    display: impl FnOnce(&crate::dialog::Request) -> Option<usize>,
+) -> i64 {
+    let (request, buttons) = panel_request(title, message, default, alternate, other);
+    match display(&request) {
+        Some(chosen) => buttons.get(chosen).copied().unwrap_or(ALERT_ERROR_RETURN),
         None => ALERT_ERROR_RETURN,
     }
+}
+
+/// Display the legacy `NSRunAlertPanel` UI after its format has been rendered.
+pub fn run_alert_panel(
+    title: &[u8],
+    message: &[u8],
+    default: Option<&[u8]>,
+    alternate: Option<&[u8]>,
+    other: Option<&[u8]>,
+) -> i64 {
+    run_panel(
+        title,
+        message,
+        default,
+        alternate,
+        other,
+        crate::dialog::run,
+    )
+}
+
+/// Display the legacy `NSRunInformationalAlertPanel` UI.
+///
+/// FIXME (ACCURACY): the informational panel's icon and style are not drawn by
+/// this dialog, so it uses the same presentation as `NSRunAlertPanel`.
+pub fn run_informational_alert_panel(
+    title: &[u8],
+    message: &[u8],
+    default: Option<&[u8]>,
+    alternate: Option<&[u8]>,
+    other: Option<&[u8]>,
+) -> i64 {
+    run_panel(
+        title,
+        message,
+        default,
+        alternate,
+        other,
+        crate::dialog::run,
+    )
 }
 
 fn alert_of<'a>(receiver: Id) -> &'a mut Alert {
@@ -637,5 +689,52 @@ mod tests {
         assert!(!first.is_null());
         assert_eq!(unsafe { window(alert, objc::sel::get("window")) }, first);
         objc::arc::release(alert);
+    }
+
+    #[test]
+    fn legacy_alert_panels_map_buttons_to_their_returns() {
+        let (request, codes) = panel_request(
+            b"Warning",
+            b"Disk full",
+            Some(b"Overwrite"),
+            Some(b"Cancel"),
+            Some(b"Save As"),
+        );
+        assert_eq!(request.title, "Warning");
+        assert_eq!(request.informative, "Disk full");
+        assert_eq!(request.buttons, ["Overwrite", "Cancel", "Save As"]);
+        assert_eq!(
+            codes,
+            [
+                ALERT_DEFAULT_RETURN,
+                ALERT_ALTERNATE_RETURN,
+                ALERT_OTHER_RETURN
+            ]
+        );
+
+        let (request, codes) = panel_request(b"Title", b"Message", None, None, None);
+        assert_eq!(request.buttons, ["OK"]);
+        assert_eq!(codes, [ALERT_DEFAULT_RETURN]);
+    }
+
+    #[test]
+    fn a_legacy_panel_answers_with_the_chosen_buttons_code() {
+        let answer = |chosen| {
+            run_panel(
+                b"Warning",
+                b"Disk full",
+                Some(b"Overwrite"),
+                Some(b"Cancel"),
+                Some(b"Save As"),
+                |request| {
+                    assert_eq!(request.buttons, ["Overwrite", "Cancel", "Save As"]);
+                    chosen
+                },
+            )
+        };
+        assert_eq!(answer(Some(0)), ALERT_DEFAULT_RETURN);
+        assert_eq!(answer(Some(1)), ALERT_ALTERNATE_RETURN);
+        assert_eq!(answer(Some(2)), ALERT_OTHER_RETURN);
+        assert_eq!(answer(None), ALERT_ERROR_RETURN);
     }
 }

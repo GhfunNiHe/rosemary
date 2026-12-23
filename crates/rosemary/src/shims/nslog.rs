@@ -79,7 +79,12 @@ pub fn run_alert_panel(
 
     if crate::frameworks::using_builtin() {
         let [default, alternate, other] = [ctx.rdx, ctx.rcx, ctx.r8].map(cf_string_bytes);
-        ctx.rax = appkit::alert::run_alert_panel(
+        let run = if symbol == "NSRunInformationalAlertPanel" {
+            appkit::alert::run_informational_alert_panel
+        } else {
+            appkit::alert::run_alert_panel
+        };
+        ctx.rax = run(
             &title,
             &out,
             default.as_deref(),
@@ -570,6 +575,12 @@ pub mod native {
         alert_trampoline as *const c_void
     }
 
+    /// The address `_NSRunInformationalAlertPanel` is bound to by the built-in
+    /// frameworks.
+    pub fn run_informational_alert_panel() -> *const c_void {
+        informational_alert_trampoline as *const c_void
+    }
+
     /// The address `_CFStringCreateWithFormat` is bound to by the built-in
     /// frameworks.
     pub fn cfstring_create_with_format() -> *const c_void {
@@ -724,6 +735,27 @@ pub mod native {
         )
     }
 
+    unsafe extern "C" fn render_informational_alert_native(
+        title: u64,
+        format: u64,
+        default_button: u64,
+        alternate_button: u64,
+        other_button: u64,
+        tail: u64,
+    ) -> i64 {
+        let title = cf_string_bytes(title).unwrap_or_default();
+        let message = render_tail("NSRunInformationalAlertPanel", format, tail).unwrap_or_default();
+        let [default, alternate, other] =
+            [default_button, alternate_button, other_button].map(cf_string_bytes);
+        appkit::alert::run_informational_alert_panel(
+            &title,
+            &message,
+            default.as_deref(),
+            alternate.as_deref(),
+            other.as_deref(),
+        )
+    }
+
     /// Darwin's AArch64 ABI passes every variadic argument on the stack, so
     /// `va_start` is the stack pointer on entry and nothing has to be spilled.
     #[cfg(target_arch = "aarch64")]
@@ -733,18 +765,6 @@ pub mod native {
             "mov x1, sp",
             "b   {render}",
             render = sym render_native,
-        )
-    }
-
-    /// Darwin puts the variadic tail after the five named arguments on the
-    /// stack. Pass that address alongside the named arguments already in x0-x4.
-    #[cfg(target_arch = "aarch64")]
-    #[unsafe(naked)]
-    unsafe extern "C" fn alert_trampoline() {
-        core::arch::naked_asm!(
-            "mov x5, sp",
-            "b   {render}",
-            render = sym render_alert_native,
         )
     }
 
@@ -793,45 +813,60 @@ pub mod native {
         )
     }
 
-    /// Build the SysV `va_list` for the tail after five named integer
-    /// arguments. Only r9 remains available to the variadic arguments.
-    #[cfg(not(target_arch = "aarch64"))]
-    #[unsafe(naked)]
-    unsafe extern "C" fn alert_trampoline() {
-        core::arch::naked_asm!(
-            "push rbp",
-            "mov  rbp, rsp",
-            "sub  rsp, 208",
-            "mov  [rsp],      rdi",
-            "mov  [rsp + 8],  rsi",
-            "mov  [rsp + 16], rdx",
-            "mov  [rsp + 24], rcx",
-            "mov  [rsp + 32], r8",
-            "mov  [rsp + 40], r9",
-            "test al, al",
-            "je   2f",
-            "movaps [rsp + 48],  xmm0",
-            "movaps [rsp + 64],  xmm1",
-            "movaps [rsp + 80],  xmm2",
-            "movaps [rsp + 96],  xmm3",
-            "movaps [rsp + 112], xmm4",
-            "movaps [rsp + 128], xmm5",
-            "movaps [rsp + 144], xmm6",
-            "movaps [rsp + 160], xmm7",
-            "2:",
-            "mov  dword ptr [rsp + 176], 40",
-            "mov  dword ptr [rsp + 180], 48",
-            "lea  rax, [rbp + 16]",
-            "mov  [rsp + 184], rax",
-            "mov  [rsp + 192], rsp",
-            "lea  r9, [rsp + 176]",
-            "call {render}",
-            "mov  rsp, rbp",
-            "pop  rbp",
-            "ret",
-            render = sym render_alert_native,
-        )
+    /// Capture the variadic tail after five named integer arguments.
+    macro_rules! alert_entry {
+        ($name:ident, $render:ident) => {
+            #[unsafe(naked)]
+            unsafe extern "C" fn $name() {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::naked_asm!(
+                    "mov x5, sp",
+                    "b   {render}",
+                    render = sym $render,
+                );
+                #[cfg(not(target_arch = "aarch64"))]
+                core::arch::naked_asm!(
+                    "push rbp",
+                    "mov  rbp, rsp",
+                    "sub  rsp, 208",
+                    "mov  [rsp],      rdi",
+                    "mov  [rsp + 8],  rsi",
+                    "mov  [rsp + 16], rdx",
+                    "mov  [rsp + 24], rcx",
+                    "mov  [rsp + 32], r8",
+                    "mov  [rsp + 40], r9",
+                    "test al, al",
+                    "je   2f",
+                    "movaps [rsp + 48],  xmm0",
+                    "movaps [rsp + 64],  xmm1",
+                    "movaps [rsp + 80],  xmm2",
+                    "movaps [rsp + 96],  xmm3",
+                    "movaps [rsp + 112], xmm4",
+                    "movaps [rsp + 128], xmm5",
+                    "movaps [rsp + 144], xmm6",
+                    "movaps [rsp + 160], xmm7",
+                    "2:",
+                    "mov  dword ptr [rsp + 176], 40",
+                    "mov  dword ptr [rsp + 180], 48",
+                    "lea  rax, [rbp + 16]",
+                    "mov  [rsp + 184], rax",
+                    "mov  [rsp + 192], rsp",
+                    "lea  r9, [rsp + 176]",
+                    "call {render}",
+                    "mov  rsp, rbp",
+                    "pop  rbp",
+                    "ret",
+                    render = sym $render,
+                );
+            }
+        };
     }
+
+    alert_entry!(alert_trampoline, render_alert_native);
+    alert_entry!(
+        informational_alert_trampoline,
+        render_informational_alert_native
+    );
 
     /// The tail after three named integer arguments, which leaves `rcx`, `r8`
     /// and `r9` to it.

@@ -534,6 +534,34 @@ fn object_and_applier(
     Ok(())
 }
 
+/// `uint32_t notify_register_dispatch(const char *, int *, dispatch_queue_t,
+/// notify_handler_t)`. Copying the block can already enter its helpers.
+fn notify_register_dispatch(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (name, out, queue, block) = (ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx);
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+    }
+    // The shimmed symbol is published by darwin's selected framework provider.
+    type Register = unsafe extern "C" fn(
+        *const core::ffi::c_char,
+        *mut core::ffi::c_int,
+        *mut c_void,
+        *mut c_void,
+    ) -> u32;
+    let host = host_or_refuse(symbol)?;
+    // SAFETY: the four pointers are identity-mapped, with block helpers thunked.
+    ctx.rax = unsafe {
+        let register = core::mem::transmute::<u64, Register>(host);
+        register(name as _, out as _, queue as _, block as _) as u64
+    };
+    Ok(())
+}
+
 /// `void xpc_connection_send_message_with_reply(xpc_connection_t, xpc_object_t,
 /// dispatch_queue_t, xpc_handler_t)`: the block is the fourth argument.
 fn xpc_send_with_reply(
@@ -634,6 +662,9 @@ pub fn shim_for(name: &str) -> Option<Shim> {
         "nw_path_enumerate_interfaces" => {
             Some(bind!(callback "nw_path_enumerate_interfaces" => object_and_block))
         }
+        "notify_register_dispatch" => {
+            Some(bind!(callback "notify_register_dispatch" => notify_register_dispatch))
+        }
         "xpc_connection_set_event_handler" => {
             Some(bind!(callback "xpc_connection_set_event_handler" => object_and_block))
         }
@@ -666,24 +697,123 @@ pub fn shim_for(name: &str) -> Option<Shim> {
 mod tests {
     use super::*;
 
+    use std::cell::Cell;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BlockLayout {
+        isa: u64,
+        flags: u32,
+        reserved: u32,
+        invoke: u64,
+        descriptor: u64,
+        captured: *const Cell<(u32, u32)>,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Descriptor {
+        reserved: u64,
+        size: u64,
+        copy: u64,
+        dispose: u64,
+    }
+
+    #[test]
+    fn emulated_notify_copies_and_disposes_the_capture_once() {
+        if !darwin::libc_backend::using_builtin() || !crate::frameworks::using_builtin() {
+            // Do not hand a builtin queue to macOS libnotify.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(darwin::libc_backend::VAR, "builtin")
+                .env("ROSEMARY_OBJC", "builtin")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        const GUEST_INVOKE: u64 = 0x1000;
+        const GUEST_COPY: u64 = 0x2000;
+        const GUEST_DISPOSE: u64 = 0x3000;
+        extern "C" fn invoke(_: *mut c_void, _: i32) {}
+        unsafe extern "C" fn copy(_: *mut c_void, source: *const c_void) {
+            // SAFETY: the captured counters live through synchronous cancellation.
+            let counts = unsafe { &*(*source.cast::<BlockLayout>()).captured };
+            let (copies, disposals) = counts.get();
+            counts.set((copies + 1, disposals));
+        }
+        unsafe extern "C" fn dispose(block: *mut c_void) {
+            // SAFETY: this is the heap copy of the same literal.
+            let counts = unsafe { &*(*block.cast::<BlockLayout>()).captured };
+            let (copies, disposals) = counts.get();
+            counts.set((copies, disposals + 1));
+        }
+        struct Thunks;
+        impl Callbacks for Thunks {
+            fn substitute(&self, _: &str, va: u64) -> Result<u64> {
+                Ok(match va {
+                    GUEST_INVOKE => invoke as *const () as u64,
+                    GUEST_COPY => copy as *const () as u64,
+                    GUEST_DISPOSE => dispose as *const () as u64,
+                    _ => panic!("unexpected callback {va:#x}"),
+                })
+            }
+        }
+
+        darwin::dispatch::block::set_runtime(
+            crate::objc::host::symbol("_Block_copy").unwrap(),
+            crate::objc::host::symbol("_Block_release").unwrap(),
+        );
+        let counts = Cell::new((0, 0));
+        let mut descriptor = Descriptor {
+            size: size_of::<BlockLayout>() as u64,
+            copy: GUEST_COPY,
+            dispose: GUEST_DISPOSE,
+            ..Default::default()
+        };
+        let mut block = BlockLayout {
+            isa: block_classes()[0],
+            flags: BLOCK_HAS_COPY_DISPOSE,
+            invoke: GUEST_INVOKE,
+            descriptor: &raw mut descriptor as u64,
+            captured: &counts,
+            ..Default::default()
+        };
+        let mut id = -1i32;
+        let mut ctx = RegisterContext::new();
+        ctx.rdi = c"com.rosemary.test".as_ptr() as u64;
+        ctx.rsi = &raw mut id as u64;
+        ctx.rdx = darwin::dispatch::queue::main_queue();
+        ctx.rcx = &raw mut block as u64;
+        let mut mem = crate::vm::GuestView::new(vec![
+            ctx.rcx..ctx.rcx + descriptor.size,
+            block.descriptor..block.descriptor + size_of::<Descriptor>() as u64,
+        ]);
+        let register = darwin::net::resolv::symbol("notify_register_dispatch").unwrap();
+        let cancel = darwin::net::resolv::symbol("notify_cancel").unwrap();
+        crate::abi::call_import_with(
+            "_notify_register_dispatch",
+            0,
+            register,
+            &mut ctx,
+            &mut mem,
+            &Thunks,
+        )
+        .unwrap();
+        assert_eq!(ctx.rax, 0);
+        assert!(id > 0);
+        assert_eq!(block.invoke, invoke as *const () as u64);
+        assert_eq!(counts.get(), (1, 0));
+        ctx.rdi = id as u64;
+        crate::abi::call_import("_notify_cancel", 0, cancel, &mut ctx, &mut mem).unwrap();
+        assert_eq!(ctx.rax, 0);
+        assert_eq!(counts.get(), (1, 1));
+    }
+
     /// The layout claim, which is what a wrong answer would violate silently.
     #[test]
     fn the_offsets_are_the_blocks_abi_layout() {
-        #[repr(C)]
-        struct BlockLayout {
-            isa: u64,
-            flags: u32,
-            reserved: u32,
-            invoke: u64,
-            descriptor: u64,
-        }
-        let block = BlockLayout {
-            isa: 0,
-            flags: 0,
-            reserved: 0,
-            invoke: 0,
-            descriptor: 0,
-        };
+        let block = BlockLayout::default();
         let base = &block as *const BlockLayout as u64;
         assert_eq!(&block.flags as *const u32 as u64 - base, FLAGS_OFFSET);
         assert_eq!(&block.invoke as *const u64 as u64 - base, INVOKE_OFFSET);
@@ -697,19 +827,7 @@ mod tests {
     /// helpers live: `reserved` and `size` come first.
     #[test]
     fn the_helper_offsets_follow_reserved_and_size() {
-        #[repr(C)]
-        struct Descriptor {
-            reserved: u64,
-            size: u64,
-            copy: u64,
-            dispose: u64,
-        }
-        let d = Descriptor {
-            reserved: 0,
-            size: 0,
-            copy: 0,
-            dispose: 0,
-        };
+        let d = Descriptor::default();
         let base = &d as *const Descriptor as u64;
         assert_eq!(&d.copy as *const u64 as u64 - base, COPY_OFFSET);
         assert_eq!(&d.dispose as *const u64 as u64 - base, DISPOSE_OFFSET);

@@ -2477,7 +2477,501 @@ mod iso8601 {
     }
 }
 
-/// Register the three classes, so that a guest binding `_OBJC_CLASS_$_NSCalendar`
+/// `NSPersonNameComponents` and `NSPersonNameComponentsFormatter`.
+mod person_name {
+    use objc::class::Class;
+    use objc::object::Id;
+    use objc::sel::Sel;
+
+    use crate::define::{class_methods, methods};
+
+    /// `NSPersonNameComponentsFormatterStyle`, Apple's enum values.
+    const STYLE_DEFAULT: i64 = 0;
+    const STYLE_SHORT: i64 = 1;
+    const STYLE_MEDIUM: i64 = 2;
+    const STYLE_LONG: i64 = 3;
+    const STYLE_ABBREVIATED: i64 = 4;
+
+    /// `NSPersonNameComponentsFormatterOptions.phonetic`.
+    const OPTION_PHONETIC: u64 = 1;
+
+    #[derive(Clone, Default)]
+    struct Components {
+        name_prefix: String,
+        given_name: String,
+        middle_name: String,
+        family_name: String,
+        name_suffix: String,
+        nickname: String,
+        phonetic: Option<Box<Components>>,
+    }
+
+    #[derive(Default)]
+    struct Format {
+        style: i64,
+        options: u64,
+        uses_phonetic: bool,
+    }
+
+    fn components_class() -> &'static Class {
+        crate::boxed::register::<Components>(c"NSPersonNameComponents", None)
+    }
+
+    fn formatter_class() -> &'static Class {
+        let base = objc::class::lookup(c"NSFormatter").expect("declared by bootstrap");
+        crate::boxed::register::<Format>(c"NSPersonNameComponentsFormatter", Some(base))
+    }
+
+    /// # Safety
+    ///
+    /// `object` must be null or an object this runtime allocated.
+    unsafe fn components<'a>(object: Id) -> Option<&'a mut Components> {
+        unsafe { crate::boxed::contents::<Components>(object, components_class()) }
+    }
+
+    /// # Safety
+    ///
+    /// `object` must be null or an object this runtime allocated.
+    unsafe fn format<'a>(object: Id) -> Option<&'a mut Format> {
+        unsafe { crate::boxed::contents::<Format>(object, formatter_class()) }
+    }
+
+    unsafe extern "C" fn components_init(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: an instance of the class registered for `Components`.
+        unsafe { crate::boxed::fill(receiver, Components::default()) };
+        receiver
+    }
+
+    unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: Id) -> Id {
+        // SAFETY: a components object.
+        let copy = unsafe { components(receiver) }.cloned().unwrap_or_default();
+        crate::boxed::make(components_class(), copy)
+    }
+
+    fn text_of(value: Id) -> String {
+        if value.is_null() {
+            return String::new();
+        }
+        // SAFETY: an `NSString` by the setter's prototype.
+        String::from_utf8_lossy(&unsafe { crate::string::bytes(value) }).into_owned()
+    }
+
+    fn autoreleased(text: &str) -> Id {
+        objc::arc::autorelease(crate::string::from_str(text))
+    }
+
+    macro_rules! field {
+        ($get:ident, $set:ident, $field:ident) => {
+            unsafe extern "C" fn $get(receiver: Id, _sel: Sel) -> Id {
+                // SAFETY: a components object.
+                let text =
+                    unsafe { components(receiver) }.map_or(String::new(), |c| c.$field.clone());
+                autoreleased(&text)
+            }
+            unsafe extern "C" fn $set(receiver: Id, _sel: Sel, value: Id) {
+                // SAFETY: a components object and an `NSString` or nil.
+                if let Some(c) = unsafe { components(receiver) } {
+                    c.$field = text_of(value);
+                }
+            }
+        };
+    }
+    field!(name_prefix, set_name_prefix, name_prefix);
+    field!(given_name, set_given_name, given_name);
+    field!(middle_name, set_middle_name, middle_name);
+    field!(family_name, set_family_name, family_name);
+    field!(name_suffix, set_name_suffix, name_suffix);
+    field!(nickname, set_nickname, nickname);
+
+    unsafe extern "C" fn phonetic_representation(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a components object.
+        let Some(phonetic) =
+            unsafe { components(receiver) }.and_then(|c| c.phonetic.as_deref().cloned())
+        else {
+            return std::ptr::null_mut();
+        };
+        objc::arc::autorelease(crate::boxed::make(components_class(), phonetic))
+    }
+
+    unsafe extern "C" fn set_phonetic_representation(receiver: Id, _sel: Sel, value: Id) {
+        // Clone `value` before borrowing `receiver` mutably so self-assignment
+        // (`value == receiver`) never produces aliasing `&mut Components`.
+        let next = if value.is_null() {
+            Some(None)
+        } else {
+            // SAFETY: checked non-null; `components` verifies the class.
+            unsafe { components(value) }.map(|p| Some(Box::new(p.clone())))
+        };
+        let Some(next) = next else {
+            return;
+        };
+        // SAFETY: `components` verifies `receiver`'s class.
+        if let Some(c) = unsafe { components(receiver) } {
+            c.phonetic = next;
+        }
+    }
+
+    unsafe extern "C" fn formatter_init(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: an instance of the class registered for `Format`.
+        unsafe { crate::boxed::fill(receiver, Format::default()) };
+        receiver
+    }
+
+    unsafe extern "C" fn style(receiver: Id, _sel: Sel) -> i64 {
+        unsafe { format(receiver) }.map_or(STYLE_DEFAULT, |f| f.style)
+    }
+
+    unsafe extern "C" fn set_style(receiver: Id, _sel: Sel, value: i64) {
+        if let Some(f) = unsafe { format(receiver) } {
+            f.style = value;
+        }
+    }
+
+    unsafe extern "C" fn options(receiver: Id, _sel: Sel) -> u64 {
+        unsafe { format(receiver) }.map_or(0, |f| f.options)
+    }
+
+    unsafe extern "C" fn set_options(receiver: Id, _sel: Sel, value: u64) {
+        if let Some(f) = unsafe { format(receiver) } {
+            f.options = value;
+        }
+    }
+
+    unsafe extern "C" fn uses_phonetic(receiver: Id, _sel: Sel) -> u8 {
+        u8::from(unsafe { format(receiver) }.is_some_and(|f| f.uses_phonetic))
+    }
+
+    unsafe extern "C" fn set_uses_phonetic(receiver: Id, _sel: Sel, value: u8) {
+        if let Some(f) = unsafe { format(receiver) } {
+            f.uses_phonetic = value != 0;
+        }
+    }
+
+    fn initial(name: &str) -> String {
+        match name.chars().next() {
+            Some(c) => format!("{c}."),
+            None => String::new(),
+        }
+    }
+
+    fn join(parts: &[&str]) -> String {
+        parts
+            .iter()
+            .filter(|part| !part.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// FIXME (ACCURACY): name order and locale-dependent particle handling are
+    /// not modeled; the English order is used for every locale.
+    fn render(c: &Components, style: i64) -> String {
+        let (prefix, suffix, given, middle, family) = match style {
+            STYLE_SHORT => (
+                "",
+                "",
+                initial(&c.given_name),
+                String::new(),
+                c.family_name.clone(),
+            ),
+            STYLE_MEDIUM => (
+                "",
+                "",
+                c.given_name.clone(),
+                initial(&c.middle_name),
+                c.family_name.clone(),
+            ),
+            STYLE_LONG => (
+                c.name_prefix.as_str(),
+                c.name_suffix.as_str(),
+                c.given_name.clone(),
+                c.middle_name.clone(),
+                c.family_name.clone(),
+            ),
+            STYLE_ABBREVIATED => (
+                "",
+                "",
+                initial(&c.given_name),
+                String::new(),
+                initial(&c.family_name),
+            ),
+            _ => (
+                "",
+                "",
+                c.given_name.clone(),
+                String::new(),
+                c.family_name.clone(),
+            ),
+        };
+        join(&[prefix, &given, &middle, &family, suffix])
+    }
+
+    unsafe extern "C" fn string_from_components(receiver: Id, _sel: Sel, value: Id) -> Id {
+        // SAFETY: a formatter and a components object.
+        let (Some(f), Some(c)) = (unsafe { format(receiver) }, unsafe { components(value) }) else {
+            return std::ptr::null_mut();
+        };
+        let c = if (f.options & OPTION_PHONETIC != 0 || f.uses_phonetic) && c.phonetic.is_some() {
+            c.phonetic.as_deref().expect("checked above")
+        } else {
+            c
+        };
+        autoreleased(&render(c, f.style))
+    }
+
+    unsafe extern "C" fn annotated_string_from_components(receiver: Id, sel: Sel, value: Id) -> Id {
+        // SAFETY: the same prototype as `-stringFromPersonNameComponents:`.
+        unsafe { string_from_components(receiver, sel, value) }
+    }
+
+    unsafe extern "C" fn components_from_string(_receiver: Id, _sel: Sel, value: Id) -> Id {
+        if value.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: an `NSString`.
+        let words: Vec<String> = String::from_utf8_lossy(&unsafe { crate::string::bytes(value) })
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let mut c = Components::default();
+        match words.len() {
+            0 => return std::ptr::null_mut(),
+            1 => c.given_name = words[0].clone(),
+            _ => {
+                c.given_name = words[0].clone();
+                c.middle_name = words[1..words.len() - 1].join(" ");
+                c.family_name = words[words.len() - 1].clone();
+            }
+        }
+        objc::arc::autorelease(crate::boxed::make(components_class(), c))
+    }
+
+    unsafe extern "C" fn localized_string(
+        _class: Id,
+        _sel: Sel,
+        value: Id,
+        style: i64,
+        options: u64,
+    ) -> Id {
+        // SAFETY: a components object.
+        let Some(c) = (unsafe { components(value) }) else {
+            return std::ptr::null_mut();
+        };
+        let c = if options & OPTION_PHONETIC != 0 && c.phonetic.is_some() {
+            c.phonetic.as_deref().expect("checked above")
+        } else {
+            c
+        };
+        autoreleased(&render(c, style))
+    }
+
+    pub(super) fn install() {
+        let components = components_class();
+        methods!(components, {
+            "init" => components_init, c"@16@0:8";
+            "copyWithZone:" => copy_with_zone, c"@24@0:8@16";
+            "namePrefix" => name_prefix, c"@16@0:8";
+            "setNamePrefix:" => set_name_prefix, c"v24@0:8@16";
+            "givenName" => given_name, c"@16@0:8";
+            "setGivenName:" => set_given_name, c"v24@0:8@16";
+            "middleName" => middle_name, c"@16@0:8";
+            "setMiddleName:" => set_middle_name, c"v24@0:8@16";
+            "familyName" => family_name, c"@16@0:8";
+            "setFamilyName:" => set_family_name, c"v24@0:8@16";
+            "nameSuffix" => name_suffix, c"@16@0:8";
+            "setNameSuffix:" => set_name_suffix, c"v24@0:8@16";
+            "nickname" => nickname, c"@16@0:8";
+            "setNickname:" => set_nickname, c"v24@0:8@16";
+            "phoneticRepresentation" => phonetic_representation, c"@16@0:8";
+            "setPhoneticRepresentation:" => set_phonetic_representation, c"v24@0:8@16";
+        });
+        let formatter = formatter_class();
+        class_methods!(formatter, {
+            "localizedStringFromPersonNameComponents:style:options:" => localized_string, c"@40@0:8@16q24Q32";
+        });
+        methods!(formatter, {
+            "init" => formatter_init, c"@16@0:8";
+            "style" => style, c"q16@0:8";
+            "setStyle:" => set_style, c"v24@0:8q16";
+            "options" => options, c"Q16@0:8";
+            "setOptions:" => set_options, c"v24@0:8Q16";
+            "usesPhoneticRepresentation" => uses_phonetic, c"c16@0:8";
+            "setUsesPhoneticRepresentation:" => set_uses_phonetic, c"v20@0:8c16";
+            "stringFromPersonNameComponents:" => string_from_components, c"@24@0:8@16";
+            "annotatedStringFromPersonNameComponents:" => annotated_string_from_components, c"@24@0:8@16";
+            "personNameComponentsFromString:" => components_from_string, c"@24@0:8@16";
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn new_components() -> Id {
+            crate::bootstrap();
+            let object = objc::object::create_instance(components_class(), 0);
+            // SAFETY: an instance of the class registered for `Components`.
+            unsafe { components_init(object, objc::sel::get("init")) }
+        }
+
+        fn new_formatter() -> Id {
+            crate::bootstrap();
+            let object = objc::object::create_instance(formatter_class(), 0);
+            // SAFETY: an instance of the class registered for `Format`.
+            unsafe { formatter_init(object, objc::sel::get("init")) }
+        }
+
+        fn text(value: Id) -> String {
+            // SAFETY: an `NSString` this test made.
+            String::from_utf8_lossy(&unsafe { crate::string::bytes(value) }).into_owned()
+        }
+
+        #[test]
+        fn components_round_trip_their_fields() {
+            let c = new_components();
+            let prefix = crate::string::from_str("Dr.");
+            let given = crate::string::from_str("John");
+            let middle = crate::string::from_str("Michael");
+            let family = crate::string::from_str("Appleseed");
+            let suffix = crate::string::from_str("Jr.");
+            let nick = crate::string::from_str("Jack");
+            // SAFETY: a components object and `NSString`s.
+            unsafe {
+                set_name_prefix(c, objc::sel::get("setNamePrefix:"), prefix);
+                set_given_name(c, objc::sel::get("setGivenName:"), given);
+                set_middle_name(c, objc::sel::get("setMiddleName:"), middle);
+                set_family_name(c, objc::sel::get("setFamilyName:"), family);
+                set_name_suffix(c, objc::sel::get("setNameSuffix:"), suffix);
+                set_nickname(c, objc::sel::get("setNickname:"), nick);
+                assert_eq!(text(name_prefix(c, objc::sel::get("namePrefix"))), "Dr.");
+                assert_eq!(text(given_name(c, objc::sel::get("givenName"))), "John");
+                assert_eq!(
+                    text(middle_name(c, objc::sel::get("middleName"))),
+                    "Michael"
+                );
+                assert_eq!(
+                    text(family_name(c, objc::sel::get("familyName"))),
+                    "Appleseed"
+                );
+                assert_eq!(text(name_suffix(c, objc::sel::get("nameSuffix"))), "Jr.");
+                assert_eq!(text(nickname(c, objc::sel::get("nickname"))), "Jack");
+                let copy = copy_with_zone(c, objc::sel::get("copyWithZone:"), std::ptr::null_mut());
+                assert_eq!(text(given_name(copy, objc::sel::get("givenName"))), "John");
+                objc::arc::release(copy);
+            }
+            for s in [prefix, given, middle, family, suffix, nick] {
+                objc::arc::release(s);
+            }
+            objc::arc::release(c);
+        }
+
+        #[test]
+        fn formatter_renders_each_style_and_parses_a_name() {
+            let c = new_components();
+            let f = new_formatter();
+            let name = crate::string::from_str("John Michael Appleseed");
+            let prefix = crate::string::from_str("Dr.");
+            // SAFETY: a components object, a formatter, and `NSString`s.
+            unsafe {
+                let sel = objc::sel::get("personNameComponentsFromString:");
+                let parsed = components_from_string(std::ptr::null_mut(), sel, name);
+                let get = objc::sel::get("givenName");
+                assert_eq!(text(given_name(parsed, get)), "John");
+                assert_eq!(text(middle_name(parsed, get)), "Michael");
+                assert_eq!(text(family_name(parsed, get)), "Appleseed");
+
+                set_given_name(c, objc::sel::get("setGivenName:"), given_name(parsed, get));
+                set_middle_name(
+                    c,
+                    objc::sel::get("setMiddleName:"),
+                    middle_name(parsed, get),
+                );
+                set_family_name(
+                    c,
+                    objc::sel::get("setFamilyName:"),
+                    family_name(parsed, get),
+                );
+                set_name_prefix(c, objc::sel::get("setNamePrefix:"), prefix);
+
+                let render = objc::sel::get("stringFromPersonNameComponents:");
+                let set_style_sel = objc::sel::get("setStyle:");
+                for (style, expected) in [
+                    (STYLE_DEFAULT, "John Appleseed"),
+                    (STYLE_SHORT, "J. Appleseed"),
+                    (STYLE_MEDIUM, "John M. Appleseed"),
+                    (STYLE_LONG, "Dr. John Michael Appleseed"),
+                    (STYLE_ABBREVIATED, "J. A."),
+                ] {
+                    set_style(f, set_style_sel, style);
+                    assert_eq!(text(string_from_components(f, render, c)), expected);
+                }
+            }
+            objc::arc::release(prefix);
+            objc::arc::release(name);
+            objc::arc::release(f);
+            objc::arc::release(c);
+        }
+
+        #[test]
+        fn phonetic_option_selects_the_phonetic_representation() {
+            let c = new_components();
+            let phonetic = new_components();
+            let f = new_formatter();
+            let given = crate::string::from_str("John");
+            let family = crate::string::from_str("Appleseed");
+            let yomi = crate::string::from_str("Yamada");
+            // SAFETY: components objects, a formatter, and `NSString`s.
+            unsafe {
+                set_given_name(c, objc::sel::get("setGivenName:"), given);
+                set_family_name(c, objc::sel::get("setFamilyName:"), family);
+                set_family_name(phonetic, objc::sel::get("setFamilyName:"), yomi);
+                set_phonetic_representation(
+                    c,
+                    objc::sel::get("setPhoneticRepresentation:"),
+                    phonetic,
+                );
+                let render = objc::sel::get("stringFromPersonNameComponents:");
+                let get_options = objc::sel::get("options");
+                let set_options_sel = objc::sel::get("setOptions:");
+                assert_eq!(options(f, get_options), 0);
+                assert_eq!(text(string_from_components(f, render, c)), "John Appleseed");
+                set_options(f, set_options_sel, OPTION_PHONETIC);
+                assert_eq!(text(string_from_components(f, render, c)), "Yamada");
+                let string = localized_string(
+                    formatter_class() as *const Class as Id,
+                    objc::sel::get("localizedStringFromPersonNameComponents:style:options:"),
+                    c,
+                    STYLE_DEFAULT,
+                    OPTION_PHONETIC,
+                );
+                assert_eq!(text(string), "Yamada");
+                // Self-assignment must snapshot without aliasing UB, and nil clears.
+                set_phonetic_representation(c, objc::sel::get("setPhoneticRepresentation:"), c);
+                assert!(
+                    !phonetic_representation(c, objc::sel::get("phoneticRepresentation")).is_null()
+                );
+                assert_eq!(text(string_from_components(f, render, c)), "John Appleseed");
+                set_phonetic_representation(
+                    c,
+                    objc::sel::get("setPhoneticRepresentation:"),
+                    std::ptr::null_mut(),
+                );
+                assert!(
+                    phonetic_representation(c, objc::sel::get("phoneticRepresentation")).is_null()
+                );
+                assert_eq!(text(string_from_components(f, render, c)), "John Appleseed");
+            }
+            for s in [given, family, yomi] {
+                objc::arc::release(s);
+            }
+            objc::arc::release(f);
+            objc::arc::release(phonetic);
+            objc::arc::release(c);
+        }
+    }
+}
+
+/// Register the classes, so that a guest binding `_OBJC_CLASS_$_NSCalendar`
 /// gets the same class this module allocates from.
 pub fn install() {
     number_class();
@@ -2486,6 +2980,7 @@ pub fn install() {
     objc_api::install();
     number_api::install();
     iso8601::install();
+    person_name::install();
 }
 
 /// The C entry points, and the property keys that go with them.

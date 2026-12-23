@@ -465,7 +465,7 @@ fn unregister_weak(slot: *mut Id) {
 }
 
 /// Zero every weak slot that pointed at `object`.
-fn clear_weak_references(object: Id) {
+pub(crate) fn clear_weak_references(object: Id) {
     // Asked under the shared lock first: nearly every object freed was never
     // pointed at weakly, and the exclusive lock would serialize every thread
     // freeing anything.

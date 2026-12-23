@@ -285,6 +285,18 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "AudioUnit",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: None,
+        symbol: None,
+        links: Links {
+            reexports: &[framework!("AudioToolbox"), framework!("CoreAudio")],
+            dependencies: &[framework!("CoreFoundation"), LIBSYSTEM],
+        },
+    },
+    Framework {
         leaf: "CoreMedia",
         version: 'A',
         umbrellas: &[],
@@ -1081,6 +1093,10 @@ fn shimmed() -> Vec<(&'static str, *const ())> {
         (
             "NSRunAlertPanel",
             crate::shims::nslog::native::run_alert_panel() as *const (),
+        ),
+        (
+            "NSRunInformationalAlertPanel",
+            crate::shims::nslog::native::run_informational_alert_panel() as *const (),
         ),
     ]
 }

@@ -9,10 +9,38 @@
 //! return null or a kDNSServiceErr_Unsupported-style error instead of crashing.
 
 use std::ffi::{c_char, c_int, c_void};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering};
 
+use crate::dispatch::{block, object};
 use crate::library;
 
 const ERR_UNSUPPORTED: i32 = -65563; // kDNSServiceErr_Unsupported
+
+const NOTIFY_STATUS_OK: u32 = 0;
+const NOTIFY_STATUS_INVALID_TOKEN: u32 = 2;
+const NOTIFY_STATUS_INVALID_REQUEST: u32 = 6;
+const NOTIFY_STATUS_FAILED: u32 = 1_000_000;
+
+enum Registration {
+    Plain,
+    Dispatch { queue: u64, handler: u64 },
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Self::Dispatch { queue, handler } = self {
+            block::release(*handler);
+            // SAFETY: registration took a reference to this queue.
+            unsafe { object::release(*queue) };
+        }
+    }
+}
+
+/// All notify registrations share one namespace. Only dispatch owns resources.
+static NEXT_NOTIFY_ID: AtomicI32 = AtomicI32::new(1);
+static REGISTRATIONS: Mutex<std::collections::BTreeMap<c_int, Registration>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 /// `int DNSServiceRefSockFD(DNSServiceRef sdRef)`.
 unsafe extern "C" fn dns_service_ref_sock_fd(_reference: *mut c_void) -> c_int {
@@ -95,20 +123,17 @@ unsafe extern "C" fn si_async_handle_reply(_module: *mut c_void, _handle: *mut c
 }
 
 /// notify(3) entry points used by libresolv.
-unsafe extern "C" fn notify_register_check(name: *const c_char, token: *mut c_int) -> i32 {
-    if name.is_null() || token.is_null() {
-        return -1;
-    }
-    unsafe { token.write(-1) };
-    0
+unsafe extern "C" fn notify_register_check(name: *const c_char, out: *mut c_int) -> u32 {
+    // FIXME (ACCURACY): without a notify server there is no shared check slot.
+    unsafe { notify_register_plain(name, out) }
 }
 
-unsafe extern "C" fn notify_register_plain(name: *const c_char, token: *mut c_int) -> i32 {
-    if name.is_null() || token.is_null() {
-        return -1;
+unsafe extern "C" fn notify_register_plain(name: *const c_char, out: *mut c_int) -> u32 {
+    if name.is_null() || out.is_null() {
+        return NOTIFY_STATUS_INVALID_REQUEST;
     }
-    unsafe { token.write(-1) };
-    0
+    // SAFETY: the caller supplies a writable output slot.
+    unsafe { register(out, Registration::Plain) }
 }
 
 unsafe extern "C" fn notify_monitor_file(name: *const c_char, token: *mut c_int) -> i32 {
@@ -119,8 +144,57 @@ unsafe extern "C" fn notify_monitor_file(name: *const c_char, token: *mut c_int)
     0
 }
 
-unsafe extern "C" fn notify_cancel(_token: c_int) -> i32 {
-    0
+/// `uint32_t notify_register_dispatch(const char *name, int *out_token,
+/// dispatch_queue_t queue, notify_handler_t handler)`.
+///
+/// The name is only checked for presence: this host never delivers a notify
+/// event, so there is nothing to fire. The token is still tracked so that a
+/// later `notify_cancel` retires it, as a caller expects.
+unsafe extern "C" fn notify_register_dispatch(
+    name: *const c_char,
+    out_token: *mut c_int,
+    queue: *mut c_void,
+    handler: *mut c_void,
+) -> u32 {
+    if name.is_null() || out_token.is_null() || queue.is_null() || handler.is_null() {
+        return NOTIFY_STATUS_INVALID_REQUEST;
+    }
+    let queue = queue as u64;
+    // SAFETY: the caller supplies a live dispatch object.
+    if unsafe { object::typed(queue, object::Kind::Queue) }.is_none() {
+        return NOTIFY_STATUS_INVALID_REQUEST;
+    }
+    // FIXME (ACCURACY): there is no notify server to deliver events yet.
+    let Some(handler) = block::copy(handler as u64) else {
+        return NOTIFY_STATUS_FAILED;
+    };
+    object::retain(queue);
+    // SAFETY: the caller supplies a writable output slot.
+    unsafe { register(out_token, Registration::Dispatch { queue, handler }) }
+}
+
+unsafe fn register(out_token: *mut c_int, registration: Registration) -> u32 {
+    let token = NEXT_NOTIFY_ID.fetch_add(1, Ordering::Relaxed);
+    let mut registrations = REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if token <= 0 || registrations.contains_key(&token) {
+        return NOTIFY_STATUS_FAILED;
+    }
+    registrations.insert(token, registration);
+    // SAFETY: the caller supplied a writable out-parameter.
+    unsafe { out_token.write(token) };
+    NOTIFY_STATUS_OK
+}
+
+unsafe extern "C" fn notify_cancel(token: c_int) -> u32 {
+    // Block disposal and queue finalizers may reenter notify.
+    let registration = REGISTRATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&token);
+    if registration.is_none() {
+        return NOTIFY_STATUS_INVALID_TOKEN;
+    }
+    NOTIFY_STATUS_OK
 }
 
 unsafe extern "C" fn notify_check(_token: c_int, check: *mut u32) -> i32 {
@@ -160,6 +234,7 @@ exports::exports! {
         "notify_monitor_file" => notify_monitor_file,
         "notify_register_check" => notify_register_check,
         "notify_register_plain" => notify_register_plain,
+        "notify_register_dispatch" => notify_register_dispatch,
     }
 }
 
@@ -181,5 +256,75 @@ mod tests {
         let rc =
             unsafe { dns_service_set_dispatch_queue(std::ptr::null_mut(), std::ptr::null_mut()) };
         assert_eq!(rc, ERR_UNSUPPORTED);
+    }
+
+    #[test]
+    fn check_and_plain_registrations_cancel_independently_once() {
+        let name = c"com.rosemary.test".as_ptr();
+        let (mut check, mut plain) = (-1, -1);
+        // SAFETY: both outputs are writable and the name is static.
+        unsafe {
+            assert_eq!(notify_register_check(name, &mut check), NOTIFY_STATUS_OK);
+            assert_eq!(notify_register_plain(name, &mut plain), NOTIFY_STATUS_OK);
+            assert!(check > 0 && plain > 0);
+            assert_ne!(check, plain);
+            for id in [check, plain] {
+                assert_eq!(notify_cancel(id), NOTIFY_STATUS_OK);
+                assert_eq!(notify_cancel(id), NOTIFY_STATUS_INVALID_TOKEN);
+            }
+        }
+    }
+
+    #[test]
+    fn register_dispatch_hands_out_a_cancellable_token() {
+        let mut token: c_int = -1;
+        // As in the XPC tests, a global block has identity copy and no disposal.
+        extern "C" fn copy(block: u64) -> u64 {
+            block
+        }
+        extern "C" fn release(_block: u64) {}
+        block::set_runtime(copy as *const () as u64, release as *const () as u64);
+        static HANDLER: u64 = 0;
+        let queue = crate::dispatch::queue::create_serial("notify.test");
+        // SAFETY: a live queue and a static handle for the test block runtime.
+        unsafe {
+            let status = notify_register_dispatch(
+                c"com.rosemary.test".as_ptr(),
+                &mut token,
+                queue as *mut c_void,
+                (&raw const HANDLER).cast_mut().cast(),
+            );
+            assert_eq!(status, NOTIFY_STATUS_OK);
+            assert!(token > 0);
+            assert_eq!(object::retain_count(queue), 2);
+            assert_eq!(notify_cancel(token), NOTIFY_STATUS_OK);
+            assert_eq!(object::retain_count(queue), 1);
+            assert_eq!(notify_cancel(token), NOTIFY_STATUS_INVALID_TOKEN);
+            assert_eq!(notify_cancel(-1), NOTIFY_STATUS_INVALID_TOKEN);
+            object::release(queue);
+        }
+    }
+
+    #[test]
+    fn register_dispatch_requires_all_four_arguments() {
+        use std::ptr::{null, null_mut};
+        let name = c"com.rosemary.test".as_ptr();
+        let mut output = -1;
+        let out = &raw mut output;
+        let queue = crate::dispatch::queue::main_queue() as *mut c_void;
+        let handler = std::ptr::dangling_mut::<c_void>();
+        for (name, out, queue, handler) in [
+            (null(), out, queue, handler),
+            (name, null_mut(), queue, handler),
+            (name, out, null_mut(), handler),
+            (name, out, queue, null_mut()),
+        ] {
+            // SAFETY: each missing argument is rejected before any pointer access.
+            assert_eq!(
+                unsafe { notify_register_dispatch(name, out, queue, handler) },
+                NOTIFY_STATUS_INVALID_REQUEST
+            );
+        }
+        assert_eq!(output, -1);
     }
 }

@@ -192,6 +192,9 @@ fn foundation_variadic(name: &str) -> Option<Shim> {
     match name {
         "NSLog" => Some(bind!("NSLog" => nslog::nslog)),
         "NSRunAlertPanel" => Some(bind!("NSRunAlertPanel" => nslog::run_alert_panel)),
+        "NSRunInformationalAlertPanel" => {
+            Some(bind!("NSRunInformationalAlertPanel" => nslog::run_alert_panel))
+        }
         "CFStringCreateWithFormat" => {
             Some(bind!("CFStringCreateWithFormat" => nslog::cfstring_format))
         }
@@ -387,6 +390,23 @@ pub(crate) fn bad_pointer(symbol: &str, addr: u64) -> AbiError {
 #[cfg(test)]
 mod tests {
     use crate::abi::Classification;
+
+    #[test]
+    fn notify_registration_uses_the_block_shim_and_preserves_failure_status() {
+        let symbol = "_notify_register_dispatch";
+        assert!(super::is_shimmed(symbol));
+        let Some(super::Resolved::WithCallbacks(register)) = super::resolve(symbol) else {
+            panic!("missing notify block shim");
+        };
+        if darwin::libc_backend::using_builtin() {
+            const NOTIFY_STATUS_INVALID_REQUEST: u64 = 6;
+            let mut ctx = super::RegisterContext::new();
+            ctx.rax = u64::MAX;
+            let mut mem = crate::vm::GuestView::new(Vec::new());
+            register(&mut ctx, &mut mem, &crate::abi::NoCallbacks).unwrap();
+            assert_eq!(ctx.rax, NOTIFY_STATUS_INVALID_REQUEST);
+        }
+    }
 
     #[test]
     fn a_function_shim_is_inlined_only_in_front_of_its_target() {

@@ -73,6 +73,10 @@ const _: () = assert!(std::mem::offset_of!(AudioBufferList, buffers) == 8);
 /// thread.
 pub const MAX_BUFFERS: usize = 8;
 
+/// An output or converter unit has one input element, bus 0.
+const OUTPUT_INPUT_BUS: u32 = 0;
+const CONVERTER_INPUT_BUS: u32 = 0;
+
 /// Frames pulled per call, which is also the size of the scratch below.
 ///
 /// SDL asks in bytes and an `AURenderCallback` answers in frames, so one of the
@@ -158,7 +162,14 @@ pub unsafe extern "C" fn feed(
         // installs a callback instead. The connection wins, as CoreAudio's does.
         let rendered = match source {
             0 => match callback {
-                Some(callback) => pull(&mut unit.rendered, callback, format, frames, filled),
+                Some(callback) => pull(
+                    &mut unit.rendered,
+                    callback,
+                    OUTPUT_INPUT_BUS,
+                    format,
+                    frames,
+                    filled,
+                ),
                 None => false,
             },
             source => render_from_unit(source, format, frames, filled, 0),
@@ -186,6 +197,7 @@ pub unsafe extern "C" fn feed(
 fn pull(
     rendered: &mut u64,
     callback: Callback,
+    bus: u32,
     format: Format,
     frames: usize,
     into: &mut [u8],
@@ -240,14 +252,14 @@ fn pull(
     // for the guest's function, and every structure it is given outlives the
     // call.
     let status = unsafe {
-        (callback.proc)(
+        darwin::call_as_darwin!((callback.proc)(
             callback.ref_con,
             &mut action_flags,
             &now,
-            0,
+            bus,
             frames as u32,
             &mut list,
-        )
+        ))
     };
     if status != SUCCESS {
         note_pull_failure(status, frames);
@@ -604,6 +616,7 @@ fn fill_pending(
                 Some(callback) => pull(
                     &mut unit.rendered,
                     callback,
+                    CONVERTER_INPUT_BUS,
                     source_format,
                     frames,
                     &mut scratch,
@@ -695,7 +708,7 @@ fn mix(unit: &mut crate::Unit, format: Format, frames: usize, into: &mut [u8], d
     let mut scratch = vec![0u8; frames * size_of::<f32>() * MAX_BUFFERS];
     let mut voices = 0usize;
 
-    for element in &mut elements {
+    for (bus, element) in elements.iter_mut().enumerate() {
         let amplitude = element.amplitude();
         if amplitude == 0.0 || (element.callback.is_none() && element.source == 0) {
             continue;
@@ -714,6 +727,7 @@ fn mix(unit: &mut crate::Unit, format: Format, frames: usize, into: &mut [u8], d
                 Some(callback) => pull(
                     &mut element.rendered,
                     callback,
+                    bus as u32,
                     source_format,
                     frames,
                     piece,
@@ -903,5 +917,124 @@ mod tests {
         let mut buffer = *b"L1L2R1R2";
         interleave(&mut buffer, 2, 2, 2);
         assert_eq!(&buffer, b"L1R1L2R2");
+    }
+
+    const TEST_BUS: u32 = 5;
+
+    /// Stores the bus it was asked about in the `AtomicU32` its cookie names.
+    unsafe extern "C" fn record_bus(
+        ref_con: *mut c_void,
+        _flags: *mut u32,
+        _timestamp: *const TimeStamp,
+        bus: u32,
+        _frames: u32,
+        _list: *mut AudioBufferList,
+    ) -> i32 {
+        use std::sync::atomic::Ordering;
+        // SAFETY: the cookie the test passed, which outlives the call.
+        unsafe { &*ref_con.cast::<std::sync::atomic::AtomicU32>() }.store(bus, Ordering::SeqCst);
+        SUCCESS
+    }
+
+    /// A callback is told which input bus it fills, and gets its own cookie.
+    #[test]
+    fn a_pull_passes_the_real_bus_and_cookie() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let seen = AtomicU32::new(u32::MAX);
+        let callback = Callback {
+            proc: record_bus,
+            ref_con: std::ptr::from_ref(&seen).cast_mut().cast(),
+        };
+        let format = Format::default();
+        let frames = 4;
+        let mut into = vec![0u8; frames * format.bytes_per_frame() * 2];
+        let mut rendered = 0;
+        assert!(pull(
+            &mut rendered,
+            callback,
+            TEST_BUS,
+            format,
+            frames,
+            &mut into
+        ));
+        assert_eq!(seen.load(Ordering::SeqCst), TEST_BUS);
+        assert_eq!(rendered, frames as u64);
+    }
+
+    /// A mixer pulls the callback installed on element 5 with bus 5, not 0.
+    #[test]
+    fn a_mixer_pulls_a_nonzero_element_with_its_bus() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        const ELEMENT_COUNT: u32 = 11;
+        const SET_RENDER_CALLBACK: u32 = 23;
+        const INPUT_SCOPE: u32 = 1;
+        const FRAMES: usize = 4;
+        let seen = AtomicU32::new(u32::MAX);
+        let bus_count: u32 = TEST_BUS + 1;
+        let callback: [*const c_void; 2] = [
+            record_bus as *const c_void,
+            std::ptr::from_ref(&seen).cast(),
+        ];
+        let description = crate::ComponentDescription {
+            kind: crate::mixer::TYPE_MIXER,
+            subtype: u32::from_be_bytes(*b"mcmx"),
+            ..Default::default()
+        };
+        let (mut left, mut right) = ([0f32; FRAMES], [0f32; FRAMES]);
+        let mut list = AudioBufferList {
+            count: 2,
+            buffers: [AudioBuffer {
+                channels: 1,
+                byte_size: (FRAMES * size_of::<f32>()) as u32,
+                data: std::ptr::null_mut(),
+            }; MAX_BUFFERS],
+        };
+        list.buffers[0].data = left.as_mut_ptr().cast();
+        list.buffers[1].data = right.as_mut_ptr().cast();
+        let mut unit = std::ptr::null_mut();
+        // SAFETY: this crate's own component, live structures of the sizes
+        // declared, and a list whose buffers hold `FRAMES` samples each.
+        let status = unsafe {
+            let component = crate::AudioComponentFindNext(std::ptr::null_mut(), &description);
+            assert!(!component.is_null());
+            assert_eq!(
+                crate::AudioComponentInstanceNew(component, &mut unit),
+                SUCCESS
+            );
+            assert_eq!(
+                crate::property::AudioUnitSetProperty(
+                    unit,
+                    ELEMENT_COUNT,
+                    INPUT_SCOPE,
+                    0,
+                    std::ptr::from_ref(&bus_count).cast(),
+                    size_of::<u32>() as u32,
+                ),
+                SUCCESS
+            );
+            assert_eq!(
+                crate::property::AudioUnitSetProperty(
+                    unit,
+                    SET_RENDER_CALLBACK,
+                    INPUT_SCOPE,
+                    TEST_BUS,
+                    callback.as_ptr().cast(),
+                    size_of_val(&callback) as u32,
+                ),
+                SUCCESS
+            );
+            let status = crate::AudioUnitRender(
+                unit,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                FRAMES as u32,
+                &mut list,
+            );
+            crate::AudioComponentInstanceDispose(unit);
+            status
+        };
+        assert_eq!(status, SUCCESS);
+        assert_eq!(seen.load(Ordering::SeqCst), TEST_BUS);
     }
 }

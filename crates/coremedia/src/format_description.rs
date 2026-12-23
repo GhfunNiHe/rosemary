@@ -1,4 +1,4 @@
-//! `CMFormatDescription`, for video.
+//! `CMFormatDescription`, for audio and video.
 //!
 //! The extensions dictionary carries what a decoder or a guest reads back: the
 //! `avcC` atom, and the VUI fields CoreMedia mirrors as CoreVideo attachment
@@ -131,8 +131,27 @@ pub struct Dimensions {
     pub height: i32,
 }
 
+const AUDIO: u32 = u32::from_be_bytes(*b"soun");
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct AudioStreamBasicDescription {
+    pub sample_rate: f64,
+    pub format_id: u32,
+    pub format_flags: u32,
+    pub bytes_per_packet: u32,
+    pub frames_per_packet: u32,
+    pub bytes_per_frame: u32,
+    pub channels_per_frame: u32,
+    pub bits_per_channel: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(size_of::<AudioStreamBasicDescription>() == 40);
+
 struct State {
     media_type: u32,
+    audio: Option<AudioStreamBasicDescription>,
     subtype: u32,
     dimensions: Dimensions,
     /// Owned, or null for a description created without any.
@@ -168,7 +187,7 @@ fn state<'a>(description: CFTypeRef) -> Option<&'a State> {
         return None;
     }
     // SAFETY: a guest-supplied CF object, checked against our class.
-    unsafe { corefoundation::boxed::contents::<State>(description, class()) }.map(|s| &*s)
+    unsafe { corefoundation::boxed::contents_ref::<State>(description, class()) }
 }
 
 fn key(text: &str) -> CFTypeRef {
@@ -347,6 +366,7 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
     }
     let state = State {
         media_type: VIDEO,
+        audio: None,
         subtype: AVC1,
         dimensions: Dimensions {
             width: sps.width as i32,
@@ -440,6 +460,7 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionCreate(
     };
     let state = State {
         media_type: VIDEO,
+        audio: None,
         subtype: codec,
         dimensions: Dimensions { width, height },
         extensions: copy,
@@ -503,6 +524,32 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
     SUCCESS
 }
 
+/// A retained description for an audio track with no layout or magic cookie.
+pub fn create_audio(format: AudioStreamBasicDescription) -> CFTypeRef {
+    corefoundation::boxed::make(
+        class(),
+        State {
+            media_type: AUDIO,
+            audio: Some(format),
+            subtype: format.format_id,
+            dimensions: Dimensions::default(),
+            extensions: std::ptr::null(),
+            parameter_sets: Vec::new(),
+            nal_length: 0,
+        },
+    )
+}
+
+/// Borrowed until the description's last release.
+pub unsafe extern "C" fn CMAudioFormatDescriptionGetStreamBasicDescription(
+    description: CFTypeRef,
+) -> *const AudioStreamBasicDescription {
+    state(description)
+        .filter(|s| s.media_type == AUDIO)
+        .and_then(|s| s.audio.as_ref())
+        .map_or(std::ptr::null(), std::ptr::from_ref)
+}
+
 pub unsafe extern "C" fn CMFormatDescriptionGetTypeID() -> usize {
     corefoundation::base::type_id(class())
 }
@@ -545,6 +592,7 @@ pub unsafe extern "C" fn CMFormatDescriptionEqual(a: CFTypeRef, b: CFTypeRef) ->
     let extensions = |s: &State| unsafe { corefoundation::propertylist::value_of(s.extensions) };
     let same = a.media_type == b.media_type
         && a.subtype == b.subtype
+        && a.audio == b.audio
         && a.dimensions == b.dimensions
         && extensions(a) == extensions(b);
     same as u8
@@ -564,6 +612,7 @@ exports::exports! {
         "CMVideoFormatDescriptionCreateFromH264ParameterSets" => CMVideoFormatDescriptionCreateFromH264ParameterSets,
         "CMVideoFormatDescriptionGetH264ParameterSetAtIndex" => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
         "CMVideoFormatDescriptionGetDimensions" => CMVideoFormatDescriptionGetDimensions,
+        "CMAudioFormatDescriptionGetStreamBasicDescription" => CMAudioFormatDescriptionGetStreamBasicDescription,
         "CMFormatDescriptionGetTypeID" => CMFormatDescriptionGetTypeID,
         "CMFormatDescriptionGetMediaType" => CMFormatDescriptionGetMediaType,
         "CMFormatDescriptionGetMediaSubType" => CMFormatDescriptionGetMediaSubType,
@@ -577,6 +626,27 @@ exports::exports! {
 mod tests {
     use super::*;
     use crate::h264::tests::{PPS_1080P_HIGH, SPS_720P_FULL_RANGE, SPS_1080P_HIGH};
+
+    #[test]
+    fn audio_description_owns_a_stable_stream_description() {
+        let format = AudioStreamBasicDescription {
+            sample_rate: 48000.0,
+            format_id: u32::from_be_bytes(*b"lpcm"),
+            channels_per_frame: 2,
+            ..Default::default()
+        };
+        let audio = create_audio(format);
+        let video = create(&[SPS_1080P_HIGH, PPS_1080P_HIGH], 4).unwrap();
+        unsafe {
+            let get = CMAudioFormatDescriptionGetStreamBasicDescription;
+            assert!(get(std::ptr::null()).is_null());
+            assert!(get(video).is_null());
+            assert_eq!(get(audio).as_ref(), Some(&format));
+            assert_eq!(get(audio), get(audio));
+            corefoundation::api::CFRelease(video);
+            corefoundation::api::CFRelease(audio);
+        }
+    }
 
     fn create(sets: &[&[u8]], nal_length: i32) -> Result<CFTypeRef, i32> {
         let pointers: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();

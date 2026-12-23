@@ -534,6 +534,23 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("AudioComponentFindNext", P, P, P),
     sig!("AudioComponentInstanceDispose", I32, P),
     sig!("AudioComponentInstanceNew", I32, P, P),
+    cbsig!([3], "AudioComponentRegister", P, P, P, U32, P),
+    sig!("AudioFileClose", I32, P),
+    sig!("AudioFileGetProperty", I32, P, U32, P, P),
+    sig!("AudioFileGetPropertyInfo", I32, P, U32, P, P),
+    cbsig!(
+        [1, 2, 3, 4],
+        "AudioFileOpenWithCallbacks",
+        I32,
+        P,
+        P,
+        P,
+        P,
+        P,
+        U32,
+        P
+    ),
+    rsig!("AudioFileReadPacketData", I32, P, BOOL, P, P, I64, P, P),
     //
     // The render callback is installed as an `AURenderCallbackStruct`
     // property rather than as an argument, so `AudioUnitSetProperty` is an
@@ -556,6 +573,30 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `AudioUnit` takes one inside a structure - so `cbsig!` describes it and
     // the thunk is made at the seam.
     sig!("AudioQueueAllocateBuffer", I32, P, U32, P),
+    sig!(
+        "AudioQueueAllocateBufferWithPacketDescriptions",
+        I32,
+        P,
+        U32,
+        U32,
+        P
+    ),
+    sig!(
+        "AudioQueueEnqueueBufferWithParameters",
+        I32,
+        P,
+        P,
+        U32,
+        P,
+        U32,
+        U32,
+        U32,
+        P,
+        P,
+        P
+    ),
+    rsig!("AudioQueueOfflineRender", I32, P, P, P, U32),
+    sig!("AudioQueueSetOfflineRenderFormat", I32, P, P, P),
     sig!("AudioQueueDispose", I32, P, BOOL),
     sig!("AudioQueueEnqueueBuffer", I32, P, P, U32, P),
     sig!("AudioQueueFlush", I32, P),
@@ -569,7 +610,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("AudioUnitGetProperty", I32, P, U32, U32, U32, P, P),
     sig!("AudioUnitGetPropertyInfo", I32, P, U32, U32, U32, P, P),
     sig!("AudioUnitInitialize", I32, P),
-    sig!("AudioUnitRender", I32, P, P, P, U32, U32, P),
+    rsig!("AudioUnitRender", I32, P, P, P, U32, U32, P),
     sig!("AudioUnitSetProperty", I32, P, U32, U32, U32, P, U32),
     sig!("AudioUnitUninitialize", I32, P),
     //
@@ -586,6 +627,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // AudioUnit *out)` - both outputs optional.
     sig!("AUGraphNodeInfo", I32, P, I32, P, P),
     sig!("AUGraphOpen", I32, P),
+    sig!("AUGraphClose", I32, P),
+    sig!("AUGraphRemoveNode", I32, P, I32),
+    // The shim substitutes the proc inside AURenderCallbackStruct.
+    rsig!("AUGraphSetNodeInputCallback", I32, P, I32, U32, P),
     sig!("AUGraphStart", I32, P),
     sig!("AUGraphStop", I32, P),
     // `AUGraphUpdate(AUGraph, Boolean *isUpdated)`, whose second argument is an
@@ -1865,6 +1910,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     ),
     sig!("IOServiceGetMatchingServices", I32, U32, P, P),
     sig!("IOServiceMatching", P, P),
+    sig!("IOServiceOpen", I32, U32, U32, U32, P),
+    sig!("IOHIDGetAccelerationWithKey", I32, U32, P, P),
+    sig!("IOHIDSetAccelerationWithKey", I32, U32, P, F64),
+    sig!("KextManagerCreateURLForBundleIdentifier", P, P, P),
     sig!("KextManagerCopyLoadedKextInfo", P, P, P),
     sig!("clGetPlatformIDs", I32, U32, P, P),
     sig!("clGetPlatformInfo", I32, P, U32, U64, P, P),
@@ -2111,6 +2160,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // Shimmed, and listed for the reason `NSLog` is. The format is the *second*
     // argument, so the entry names five pointers before the tail.
     vsig!("NSRunAlertPanel", I64, P, P, P, P, P),
+    vsig!("NSRunInformationalAlertPanel", I64, P, P, P, P, P),
     sig!("NSHomeDirectory", P),
     sig!("NSHomeDirectoryForUser", P, P),
     sig!("NSUserName", P),
@@ -2142,6 +2192,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("OSAtomicCompareAndSwapPtr", BOOL, P, P, P),
     sig!("OSAtomicCompareAndSwapPtrBarrier", BOOL, P, P, P),
     sig!("OSAtomicDecrement32Barrier", I32, P),
+    sig!("OSAtomicDequeue", P, P, U64),
+    sig!("OSAtomicEnqueue", V, P, P, U64),
     sig!("OSAtomicIncrement32Barrier", I32, P),
     sig!("OSMemoryBarrier", V),
     // `OSSpinLock` is a bare `int32_t` the guest allocates itself, and the
@@ -3614,6 +3666,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("labs", I64, I64),
     sig!("ldexp", F64, F64, I32),
     sig!("ldexpf", F32, F32, I32),
+    sig!("launch_data_alloc", P, U32),
+    sig!("launch_data_dict_insert", BOOL, P, P, P),
+    sig!("launch_data_free", V, P),
+    sig!("launch_data_new_string", P, P),
+    sig!("launch_msg", P, P),
     sig!("listen", I32, I32, I32),
     sig!("listxattr", I64, P, P, U64, I32),
     sig!("flistxattr", I64, I32, P, U64, I32),
@@ -3660,6 +3717,35 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("mach_host_self", U32),
     // The three Mach IPC calls `libsteam_api.dylib` makes to talk to the Steam
     // client. They need no translation at all.
+    sig!("exception_raise", I32, U32, U32, U32, I32, P, U32),
+    sig!(
+        "exception_raise_state",
+        I32,
+        U32,
+        I32,
+        P,
+        U32,
+        P,
+        P,
+        U32,
+        P,
+        P
+    ),
+    sig!(
+        "exception_raise_state_identity",
+        I32,
+        U32,
+        U32,
+        U32,
+        I32,
+        P,
+        U32,
+        P,
+        P,
+        U32,
+        P,
+        P
+    ),
     sig!("mach_msg", I32, P, I32, U32, U32, U32, U32, U32),
     sig!("mach_msg_destroy", V, P),
     sig!("mach_msg_send", I32, P),
@@ -4063,7 +4149,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("recv", I64, I32, P, U64, I32),
     sig!("recvfrom", I64, I32, P, U64, I32, P, P),
     sig!("recvmsg", I64, I32, P, I32),
+    // Releasing the last handler can synchronously run its dispose helper.
+    rsig!("notify_cancel", U32, I32),
+    sig!("notify_register_check", U32, P, P),
+    // The block shim thunks the handler before its copy helper can run.
+    rsig!("notify_register_dispatch", U32, P, P, P, P),
+    sig!("notify_register_plain", U32, P, P),
     sig!("remove", I32, P),
+    rsig!("removefile", I32, P, P, U32),
     sig!("rename", I32, P, P),
     sig!("renameat", I32, I32, P, I32, P),
     // Rosemary's own extension API, exported only when
@@ -4509,6 +4602,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CMBlockBufferCopyDataBytes", I32, P, U64, U64, P),
     sig!("CMBlockBufferReplaceDataBytes", I32, P, P, U64, U64),
     sig!("CMCopyDictionaryOfAttachments", P, P, P, U32),
+    sig!("CMAudioFormatDescriptionGetStreamBasicDescription", P, P),
     sig!("CMFormatDescriptionEqual", BOOL, P, P),
     sig!("CMFormatDescriptionGetExtension", P, P, P),
     sig!("CMFormatDescriptionGetExtensions", P, P),
@@ -4613,7 +4707,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         P
     ),
     sig!("CVMetalTextureCacheCreate", I32, P, P, P, P, P),
-    sig!(
+    sig!("CVMetalTextureCacheFlush", V, P, U64),
+    rsig!(
         "CVMetalTextureCacheCreateTextureFromImage",
         I32,
         P,
@@ -5783,6 +5878,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_callbacks_distinguish_direct_pointers_from_stored_procs() {
+        for (name, indices, reentrant) in [
+            ("AudioFileOpenWithCallbacks", &[1u8, 2, 3, 4][..], false),
+            ("AudioFileReadPacketData", &[][..], true),
+            ("AUGraphSetNodeInputCallback", &[][..], true),
+            ("AudioComponentRegister", &[3][..], false),
+        ] {
+            let Lookup::Known(abi) = lookup(0, name) else {
+                panic!("missing {name}")
+            };
+            assert_eq!(abi.callbacks, indices, "{name}");
+            assert_eq!(abi.reenters_guest, reentrant, "{name}");
+        }
+    }
+
+    #[test]
     fn audited_darwin_signatures_match_sdk_types() {
         let cases: &[(&str, &[T])] = &[
             (
@@ -5877,6 +5988,14 @@ mod tests {
             };
             assert!(abi.reenters_guest, "{symbol}");
             assert_eq!(abi.callbacks, &[1], "{symbol}");
+        }
+    }
+
+    #[test]
+    fn notify_block_copy_and_dispose_require_synchronized_guest_state() {
+        use crate::abi::{Classification, classify};
+        for symbol in ["_notify_register_dispatch", "_notify_cancel"] {
+            assert_eq!(classify(0, symbol), Classification::Slow, "{symbol}");
         }
     }
 

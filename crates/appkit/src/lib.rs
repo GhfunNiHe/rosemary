@@ -582,6 +582,8 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     application::DID_CHANGE_SCREEN_PARAMETERS,
     workspace::WILL_SLEEP,
     workspace::DID_WAKE,
+    workspace::SESSION_DID_BECOME_ACTIVE,
+    workspace::SESSION_DID_RESIGN_ACTIVE,
     workspace::SCREENS_DID_SLEEP,
     workspace::SCREENS_DID_WAKE,
     view::FRAME_DID_CHANGE,
@@ -911,6 +913,15 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSHTMLTextDocumentType", "NSHTML"),
     ("_NSRTFTextDocumentType", "NSRTF"),
     ("_NSBaselineOffsetAttributeName", "NSBaselineOffset"),
+    ("_NSPlainTextDocumentType", text::PLAIN_TEXT_DOCUMENT_TYPE),
+    (
+        "_NSStrokeColorAttributeName",
+        text::STROKE_COLOR_ATTRIBUTE_NAME,
+    ),
+    (
+        "_NSStrokeWidthAttributeName",
+        text::STROKE_WIDTH_ATTRIBUTE_NAME,
+    ),
     // `NSViewAnimation`'s dictionary keys and effects, Apple's strings.
     ("_NSViewAnimationTargetKey", "NSViewAnimationTargetKey"),
     (
@@ -929,6 +940,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ),
     // Accessibility attribute names, whose values are Apple's strings. Nothing
     // here reads accessibility overrides, but a program sets them by name.
+    (
+        "_NSAccessibilityLayoutAreaRole",
+        accessibility::LAYOUT_AREA_ROLE,
+    ),
     ("_NSAccessibilityHelpAttribute", "AXHelp"),
     ("_NSAccessibilityTitleAttribute", "AXTitle"),
     ("_NSAccessibilityDescriptionAttribute", "AXDescription"),
@@ -1349,5 +1364,41 @@ mod tests {
             unsafe { foundation::string::bytes(object) },
             b"NSCursor".to_vec()
         );
+    }
+
+    /// A data import that resolves to zero faults on the guest's next load;
+    /// these six AppKit keys and roles must each be a cell holding an NSString.
+    #[test]
+    fn missing_appkit_keys_and_roles_are_exported_as_cells() {
+        let symbols = data_symbols();
+        for (symbol, value) in [
+            ("_NSAccessibilityLayoutAreaRole", "AXLayoutArea"),
+            ("_NSPlainTextDocumentType", "NSPlainText"),
+            ("_NSStrokeColorAttributeName", "NSStrokeColor"),
+            ("_NSStrokeWidthAttributeName", "NSStrokeWidth"),
+            (
+                "_NSWorkspaceSessionDidBecomeActiveNotification",
+                "NSWorkspaceSessionDidBecomeActiveNotification",
+            ),
+            (
+                "_NSWorkspaceSessionDidResignActiveNotification",
+                "NSWorkspaceSessionDidResignActiveNotification",
+            ),
+        ] {
+            let matches: Vec<u64> = symbols
+                .iter()
+                .filter(|(name, _)| name == symbol)
+                .map(|(_, address)| *address)
+                .collect();
+            assert_eq!(matches.len(), 1, "{symbol} is exported exactly once");
+            // SAFETY: `string_globals` and `named_string_globals` register each
+            // value as a pointer-sized cell, and the test has its address.
+            let object = unsafe { *(matches[0] as *const objc::object::Id) };
+            assert!(!object.is_null(), "{symbol} must hold an NSString");
+            assert_eq!(
+                unsafe { foundation::string::bytes(object) },
+                value.as_bytes()
+            );
+        }
     }
 }

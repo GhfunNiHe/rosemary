@@ -408,6 +408,44 @@ pub(crate) fn finalized(object: Id) -> bool {
     true
 }
 
+/// Drop debug weak-slot records pointing at `object` and zero those slots.
+pub(crate) fn clear_weak_slots(object: Id) {
+    if !enabled() || object.is_null() {
+        return;
+    }
+    let slots: Vec<usize> = WEAK_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|&(_, &target)| target == object as usize)
+        .map(|(&slot, _)| slot)
+        .collect();
+    for slot in slots {
+        crate::arc::destroy_weak(slot as *mut Id);
+    }
+}
+
+/// Discard a fresh instance whose `.cxx_construct` answered nil before
+/// `free_instance` finalizes it.
+pub(crate) fn discard_unconstructed(object: Id) {
+    if !enabled() || object.is_null() {
+        return;
+    }
+    validate(object, "construct");
+    let mut objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(allocation) = objects.get_mut(&(object as usize)) else {
+        return;
+    };
+    if allocation.state != State::Live {
+        violation(
+            "construct",
+            object,
+            "the failed instance was already finalized",
+        );
+    }
+    allocation.state = State::Deallocating;
+}
+
 /// Require a custom `-dealloc` implementation to end at `NSObject`'s
 /// finalizer.
 pub(crate) fn require_finalized(object: Id) {

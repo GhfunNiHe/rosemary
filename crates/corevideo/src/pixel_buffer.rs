@@ -28,7 +28,6 @@ const NV12_VIDEO: u32 = u32::from_be_bytes(*b"420v");
 const NV12_FULL: u32 = u32::from_be_bytes(*b"420f");
 const I420_VIDEO: u32 = u32::from_be_bytes(*b"y420");
 const I420_FULL: u32 = u32::from_be_bytes(*b"f420");
-#[cfg(test)]
 const READ_ONLY: u64 = 1;
 const DEFAULT_ALIGNMENT: usize = 64;
 const MAX_STORAGE: usize = 256 * 1024 * 1024;
@@ -175,12 +174,18 @@ fn class() -> &'static Class {
     unsafe { &*(addr as *const Class) }
 }
 
+/// The buffer's contents for the read-only queries.
+///
+/// Every caller only reads, so this must hold a shared borrow: two threads
+/// asking for the dimensions or pixels at once would otherwise each claim an
+/// exclusive `&mut State` to the same contents, which is undefined even though
+/// neither writes. `contents_ref` gives the `&State` they actually need.
 fn state<'a>(buffer: CFTypeRef) -> Option<&'a State> {
     if buffer.is_null() {
         return None;
     }
     // SAFETY: caller holds a live CF object; its class is checked first.
-    unsafe { corefoundation::boxed::contents::<State>(buffer, class()) }.map(|s| &*s)
+    unsafe { corefoundation::boxed::contents_ref::<State>(buffer, class()) }
 }
 
 /// The host CoreVideo's entry point `name`, when `object` is a buffer or pool
@@ -331,7 +336,7 @@ fn requires_unsupported_backing(attrs: CFTypeRef) -> Result<bool, i32> {
     // a dictionary, as CoreVideo validates them.
     let iosurface = attribute(attrs, "IOSurfaceProperties");
     if !iosurface.is_null()
-        && unsafe { corefoundation::collections::dictionary(iosurface) }.is_none()
+        && unsafe { corefoundation::collections::dictionary_view(iosurface) }.is_none()
     {
         return Err(INVALID_ATTRIBUTES);
     }
@@ -549,7 +554,8 @@ unsafe fn check_create(allocator: CFTypeRef, attrs: CFTypeRef, out: *mut CFTypeR
     if !corefoundation::api::supports_malloc_allocator(allocator.cast()) {
         return UNSUPPORTED;
     }
-    if !attrs.is_null() && unsafe { corefoundation::collections::dictionary(attrs) }.is_none() {
+    if !attrs.is_null() && unsafe { corefoundation::collections::dictionary_view(attrs) }.is_none()
+    {
         return INVALID_ATTRIBUTES;
     }
     match requires_unsupported_backing(attrs) {
@@ -1013,6 +1019,597 @@ pub unsafe extern "C" fn CVPixelBufferUnlockBaseAddress(buffer: CFTypeRef, flags
     {
         Ok(_) => SUCCESS,
         Err(_) => ERROR,
+    }
+}
+
+pub mod metal_texture {
+    use super::*;
+    use corefoundation::boxed;
+    use objc::object::Id;
+    use objc::sel::Sel;
+
+    const R8_UNORM: u64 = 10;
+    const RG8_UNORM: u64 = 30;
+    const BGRA8_UNORM: u64 = 80;
+    const BGRA8_UNORM_SRGB: u64 = 81;
+    const NEW_TEXTURE: &str = "newTextureWithDescriptor:";
+    const DESCRIPTOR: &str = "texture2DDescriptorWithPixelFormat:width:height:mipmapped:";
+    const REPLACE: &str = "replaceRegion:mipmapLevel:withBytes:bytesPerRow:";
+    // kCVMetalTextureCacheMaximumTextureAgeKey's CFString value.
+    const MAXIMUM_TEXTURE_AGE_KEY: &str = "MaximumTextureAge";
+
+    struct Owned(Id);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            objc::arc::release(self.0);
+        }
+    }
+
+    fn wrapper_class(slot: &'static OnceLock<usize>, name: &'static CStr) -> &'static Class {
+        let addr = *slot.get_or_init(|| {
+            corefoundation::bootstrap();
+            objc::class::ptr(boxed::register::<Owned>(name, None, true)) as usize
+        });
+        // SAFETY: the runtime keeps registered classes alive.
+        unsafe { &*(addr as *const Class) }
+    }
+
+    fn cache_class() -> &'static Class {
+        static CLASS: OnceLock<usize> = OnceLock::new();
+        wrapper_class(&CLASS, c"__NSCVMetalTextureCache")
+    }
+
+    fn texture_class() -> &'static Class {
+        static CLASS: OnceLock<usize> = OnceLock::new();
+        wrapper_class(&CLASS, c"__NSCVMetalTexture")
+    }
+
+    unsafe fn publish_object(class: &'static Class, object: Owned, out: *mut CFTypeRef) -> i32 {
+        let wrapper = boxed::make(class, object);
+        if wrapper.is_null() {
+            return ALLOCATION_FAILED;
+        }
+        unsafe { *out = wrapper };
+        SUCCESS
+    }
+
+    unsafe fn check_attributes(attrs: CFTypeRef) -> i32 {
+        if attrs.is_null() {
+            return SUCCESS;
+        }
+        // SAFETY: the caller's CF object; a non-dictionary reports None.
+        let Some(view) = (unsafe { corefoundation::collections::dictionary_view(attrs) }) else {
+            return INVALID_ATTRIBUTES;
+        };
+        if !view.is_empty() {
+            return UNSUPPORTED;
+        }
+        SUCCESS
+    }
+
+    /// Whether `cache_attrs` holds only keys `CVMetalTextureCacheCreate` reads.
+    ///
+    /// Unlike the pixel-buffer attribute rules, a cache key this runtime does
+    /// not implement is refused rather than silently ignored: creating a cache
+    /// that then behaves differently from what was asked is worse than failing.
+    ///
+    /// # Safety
+    /// `attrs` is null or a CF object.
+    unsafe fn check_cache_attributes(attrs: CFTypeRef) -> i32 {
+        if attrs.is_null() {
+            return SUCCESS;
+        }
+        // SAFETY: the caller's CF object; a non-dictionary reports None.
+        let Some(view) = (unsafe { corefoundation::collections::dictionary_view(attrs) }) else {
+            return INVALID_ATTRIBUTES;
+        };
+        let supported = key(MAXIMUM_TEXTURE_AGE_KEY);
+        for &(stored, value) in view.entries() {
+            // SAFETY: live CF keys; CFEqual compares strings by value.
+            if unsafe { corefoundation::api::CFEqual(stored, supported) } == 0 {
+                return INVALID_ARGUMENT;
+            }
+            // Every upload makes a fresh texture, so no texture here is ever
+            // aged out; the key still requires a CFNumber value.
+            if unsafe { corefoundation::api::CFGetTypeID(value) }
+                != unsafe { corefoundation::api::CFNumberGetTypeID() }
+            {
+                return INVALID_ARGUMENT;
+            }
+        }
+        SUCCESS
+    }
+
+    /// What `CVMetalTextureCacheCreate` checks before its own arguments.
+    ///
+    /// `cache_attrs` is validated against the cache's own keys, not the
+    /// pixel-buffer keys [`check_create`] enforces.
+    ///
+    /// # Safety
+    /// `out` must be null or writable; `cache_attrs` null or a CF object.
+    unsafe fn check_cache_create(
+        allocator: CFTypeRef,
+        cache_attrs: CFTypeRef,
+        out: *mut CFTypeRef,
+    ) -> i32 {
+        if out.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        // SAFETY: the caller's obligation.
+        unsafe { *out = std::ptr::null() };
+        if !corefoundation::api::supports_malloc_allocator(allocator.cast()) {
+            return UNSUPPORTED;
+        }
+        unsafe { check_cache_attributes(cache_attrs) }
+    }
+
+    unsafe fn method(receiver: Id, name: &str) -> Result<(objc::class::Imp, Sel), i32> {
+        let sel = objc::sel::get(name);
+        let class = unsafe { objc::object::class_of(receiver) }.ok_or(INVALID_ARGUMENT)?;
+        let imp = class.method(sel).ok_or(UNSUPPORTED)?.implementation();
+        if imp.is_null() {
+            return Err(UNSUPPORTED);
+        }
+        Ok((imp, sel))
+    }
+
+    pub unsafe extern "C" fn CVMetalTextureCacheCreate(
+        allocator: CFTypeRef,
+        cache_attrs: CFTypeRef,
+        device: Id,
+        texture_attrs: CFTypeRef,
+        out: *mut CFTypeRef,
+    ) -> i32 {
+        let status = unsafe { check_cache_create(allocator, cache_attrs, out) };
+        if status != SUCCESS {
+            return status;
+        }
+        if device.is_null() || unsafe { method(device, NEW_TEXTURE) }.is_err() {
+            return INVALID_ARGUMENT;
+        }
+        let status = unsafe { check_attributes(texture_attrs) };
+        if status != SUCCESS {
+            return status;
+        }
+        unsafe { publish_object(cache_class(), Owned(objc::arc::retain(device)), out) }
+    }
+
+    /// There are no reusable texture allocations after an upload.
+    pub unsafe extern "C" fn CVMetalTextureCacheFlush(_cache: CFTypeRef, _options: u64) {}
+
+    pub unsafe extern "C" fn CVMetalTextureGetTexture(texture: CFTypeRef) -> Id {
+        unsafe { boxed::contents_ref::<Owned>(texture, texture_class()) }
+            .map_or(std::ptr::null_mut(), |texture| texture.0)
+    }
+
+    fn texel_size(format: u32, plane: usize, pixel_format: u64) -> Result<usize, i32> {
+        match (format, plane, pixel_format) {
+            (BGRA, 0, BGRA8_UNORM | BGRA8_UNORM_SRGB) => Ok(4),
+            (NV12_VIDEO | NV12_FULL, 0, R8_UNORM) => Ok(1),
+            (NV12_VIDEO | NV12_FULL, 1, RG8_UNORM) => Ok(2),
+            (I420_VIDEO | I420_FULL, 0..=2, R8_UNORM) => Ok(1),
+            _ => Err(INVALID_PIXEL_FORMAT),
+        }
+    }
+
+    unsafe fn make_texture(
+        device: Id,
+        format: u64,
+        width: usize,
+        height: usize,
+    ) -> Result<Owned, i32> {
+        type Descriptor = unsafe extern "C" fn(Id, Sel, u64, u64, u64, bool) -> Id;
+        type NewTexture = unsafe extern "C" fn(Id, Sel, Id) -> Id;
+        let class = objc::class::lookup(c"MTLTextureDescriptor").ok_or(UNSUPPORTED)?;
+        let receiver = objc::class::ptr(class) as Id;
+        // SAFETY: the Metal factory and device selectors have these prototypes.
+        unsafe {
+            let (imp, selector) = method(receiver, DESCRIPTOR)?;
+            let descriptor = std::mem::transmute::<objc::class::Imp, Descriptor>(imp);
+            let (imp, new_selector) = method(device, NEW_TEXTURE)?;
+            let new_texture = std::mem::transmute::<objc::class::Imp, NewTexture>(imp);
+            let pool = objc::arc::pool_push();
+            let desc = darwin::call_as_darwin!(descriptor(
+                receiver,
+                selector,
+                format,
+                width as u64,
+                height as u64,
+                false
+            ));
+            let texture = if desc.is_null() {
+                std::ptr::null_mut()
+            } else {
+                darwin::call_as_darwin!(new_texture(device, new_selector, desc))
+            };
+            objc::arc::pool_pop(pool);
+            if texture.is_null() {
+                return Err(ALLOCATION_FAILED);
+            }
+            Ok(Owned(texture))
+        }
+    }
+
+    #[repr(C)]
+    struct Region {
+        origin: [u64; 3],
+        size: [u64; 3],
+    }
+
+    // FIXME (ACCURACY): CPU-backed images are snapshots, not shared IOSurfaces.
+    unsafe fn upload(
+        device: Id,
+        image: CFTypeRef,
+        format: u64,
+        width: usize,
+        height: usize,
+        plane: usize,
+    ) -> Result<Owned, i32> {
+        type Replace = unsafe extern "C" fn(Id, Sel, Region, u64, *const u8, u64);
+        let source_format = unsafe { CVPixelBufferGetPixelFormatType(image) };
+        let texel = texel_size(source_format, plane, format)?;
+        let planar = source_format != BGRA;
+        let (w, h, stride) = unsafe {
+            if planar {
+                (
+                    CVPixelBufferGetWidthOfPlane(image, plane),
+                    CVPixelBufferGetHeightOfPlane(image, plane),
+                    CVPixelBufferGetBytesPerRowOfPlane(image, plane),
+                )
+            } else {
+                (
+                    CVPixelBufferGetWidth(image),
+                    CVPixelBufferGetHeight(image),
+                    CVPixelBufferGetBytesPerRow(image),
+                )
+            }
+        };
+        if width == 0
+            || height == 0
+            || (width, height) != (w, h)
+            || !stride.is_multiple_of(texel)
+            || stride / texel < width
+            || u32::try_from(stride / texel).is_err()
+            || u32::try_from(height).is_err()
+            || stride
+                .checked_mul(height)
+                .is_none_or(|size| size > isize::MAX as usize)
+        {
+            return Err(INVALID_SIZE);
+        }
+        let texture = unsafe { make_texture(device, format, width, height) }?;
+        let (imp, selector) = unsafe { method(texture.0, REPLACE) }?;
+        let replace = unsafe { std::mem::transmute::<objc::class::Imp, Replace>(imp) };
+        let status = unsafe { CVPixelBufferLockBaseAddress(image, READ_ONLY) };
+        if status != SUCCESS {
+            return Err(status);
+        }
+        // SAFETY: replaceRegion copies synchronously while the plane is locked.
+        unsafe {
+            let bytes = if planar {
+                CVPixelBufferGetBaseAddressOfPlane(image, plane)
+            } else {
+                CVPixelBufferGetBaseAddress(image)
+            };
+            if !bytes.is_null() {
+                let region = Region {
+                    origin: [0; 3],
+                    size: [width as u64, height as u64, 1],
+                };
+                darwin::call_as_darwin!(replace(
+                    texture.0,
+                    selector,
+                    region,
+                    0,
+                    bytes.cast(),
+                    stride as u64
+                ));
+            }
+            let status = CVPixelBufferUnlockBaseAddress(image, READ_ONLY);
+            if status != SUCCESS {
+                return Err(status);
+            }
+            if bytes.is_null() {
+                return Err(INVALID_ARGUMENT);
+            }
+        }
+        Ok(texture)
+    }
+
+    pub unsafe extern "C" fn CVMetalTextureCacheCreateTextureFromImage(
+        allocator: CFTypeRef,
+        cache: CFTypeRef,
+        image: CFTypeRef,
+        attrs: CFTypeRef,
+        format: u64,
+        width: usize,
+        height: usize,
+        plane: usize,
+        out: *mut CFTypeRef,
+    ) -> i32 {
+        let status = unsafe { check_create(allocator, std::ptr::null(), out) };
+        if status != SUCCESS {
+            return status;
+        }
+        let status = unsafe { check_attributes(attrs) };
+        if status != SUCCESS {
+            return status;
+        }
+        if image.is_null() {
+            return INVALID_ARGUMENT;
+        }
+        let Some(device) = (unsafe { boxed::contents_ref::<Owned>(cache, cache_class()) }) else {
+            return INVALID_ARGUMENT;
+        };
+        match unsafe { upload(device.0, image, format, width, height, plane) } {
+            Ok(texture) => unsafe { publish_object(texture_class(), texture, out) },
+            Err(status) => status,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use corefoundation::api::{CFRelease, CFRetain};
+        use std::ptr::null;
+
+        #[test]
+        fn chroma_views_require_the_correct_texel_width() {
+            assert_eq!(texel_size(NV12_VIDEO, 0, R8_UNORM), Ok(1));
+            assert_eq!(texel_size(NV12_FULL, 1, RG8_UNORM), Ok(2));
+            assert_eq!(
+                texel_size(NV12_FULL, 1, R8_UNORM),
+                Err(INVALID_PIXEL_FORMAT)
+            );
+            assert_eq!(texel_size(I420_FULL, 2, R8_UNORM), Ok(1));
+        }
+
+        /// `CVMetalTextureCacheCreate` reads only its own keys from
+        /// `cache_attrs`; a non-empty dictionary with any other key must be
+        /// refused instead of silently succeeding with a different cache.
+        #[test]
+        fn cache_attributes_accept_only_the_keys_this_runtime_reads() {
+            use corefoundation::callbacks::Policy;
+            use corefoundation::collections::number_type;
+
+            unsafe extern "C" fn new_texture(_: Id, _: Sel, _: Id) -> Id {
+                std::ptr::null_mut()
+            }
+            corefoundation::bootstrap();
+            let device_class = boxed::register::<()>(c"RosemaryCVTestCacheDevice", None, false);
+            device_class.replace_method(
+                objc::sel::get(NEW_TEXTURE),
+                new_texture as *const c_void,
+                c"@@:@",
+            );
+            let device = boxed::make(device_class, ()) as Id;
+            let policy = Policy::from_type_callbacks();
+            unsafe {
+                let empty = corefoundation::collections::new_dictionary(&[], policy, policy, false);
+                let mut cache = null();
+                assert_eq!(
+                    CVMetalTextureCacheCreate(null(), empty, device, null(), &mut cache),
+                    SUCCESS
+                );
+                assert!(!cache.is_null());
+                CFRelease(cache);
+                CFRelease(empty);
+
+                let age: i64 = 8;
+                let number = corefoundation::api::CFNumberCreate(
+                    null(),
+                    number_type::SINT64,
+                    (&age as *const i64).cast(),
+                );
+                let supported = corefoundation::collections::new_dictionary(
+                    &[(super::super::key(MAXIMUM_TEXTURE_AGE_KEY), number)],
+                    policy,
+                    policy,
+                    false,
+                );
+                cache = null();
+                assert_eq!(
+                    CVMetalTextureCacheCreate(null(), supported, device, null(), &mut cache),
+                    SUCCESS
+                );
+                assert!(!cache.is_null());
+                CFRelease(cache);
+                CFRelease(supported);
+
+                let unknown = corefoundation::collections::new_dictionary(
+                    &[(super::super::key("NotACacheAttribute"), number)],
+                    policy,
+                    policy,
+                    false,
+                );
+                cache = 1usize as CFTypeRef;
+                assert_eq!(
+                    CVMetalTextureCacheCreate(null(), unknown, device, null(), &mut cache),
+                    INVALID_ARGUMENT
+                );
+                assert!(cache.is_null());
+                CFRelease(unknown);
+                CFRelease(number);
+                objc::arc::release(device);
+            }
+        }
+
+        /// `MaximumTextureAge` must hold a CFNumber even though this cache
+        /// never reuses textures; other value types are malformed attributes.
+        #[test]
+        fn maximum_texture_age_requires_a_cf_number() {
+            use corefoundation::callbacks::Policy;
+            use corefoundation::collections::number_type;
+
+            unsafe extern "C" fn new_texture(_: Id, _: Sel, _: Id) -> Id {
+                std::ptr::null_mut()
+            }
+            corefoundation::bootstrap();
+            let device_class = boxed::register::<()>(c"RosemaryCVTestAgeDevice", None, false);
+            device_class.replace_method(
+                objc::sel::get(NEW_TEXTURE),
+                new_texture as *const c_void,
+                c"@@:@",
+            );
+            let device = boxed::make(device_class, ()) as Id;
+            let policy = Policy::from_type_callbacks();
+            unsafe {
+                let age: i64 = 8;
+                let number = corefoundation::api::CFNumberCreate(
+                    null(),
+                    number_type::SINT64,
+                    (&age as *const i64).cast(),
+                );
+                let string = corefoundation::string::from_bytes(b"8", false);
+                for (value, status) in [
+                    (number, SUCCESS),
+                    (string, INVALID_ARGUMENT),
+                    (corefoundation::collections::boolean(true), INVALID_ARGUMENT),
+                ] {
+                    let attrs = corefoundation::collections::new_dictionary(
+                        &[(super::super::key(MAXIMUM_TEXTURE_AGE_KEY), value)],
+                        policy,
+                        policy,
+                        false,
+                    );
+                    let mut cache = 1usize as CFTypeRef;
+                    assert_eq!(
+                        CVMetalTextureCacheCreate(null(), attrs, device, null(), &mut cache),
+                        status
+                    );
+                    assert_eq!(cache.is_null(), status != SUCCESS);
+                    if !cache.is_null() {
+                        CFRelease(cache);
+                    }
+                    CFRelease(attrs);
+                }
+                CFRelease(string);
+                CFRelease(number);
+                objc::arc::release(device);
+            }
+        }
+
+        #[test]
+        fn texture_is_a_borrowed_snapshot_and_outlives_the_cache() {
+            unsafe extern "C" fn descriptor(
+                class: Id,
+                _: Sel,
+                format: u64,
+                w: u64,
+                h: u64,
+                mip: bool,
+            ) -> Id {
+                if (format, w, h, mip) == (BGRA8_UNORM, 1, 2, false) {
+                    class
+                } else {
+                    std::ptr::null_mut()
+                }
+            }
+            unsafe extern "C" fn new_texture(device: Id, _: Sel, _: Id) -> Id {
+                let class = unsafe { objc::object::class_of(device) }.unwrap();
+                boxed::make(class, Vec::<u8>::new()) as Id
+            }
+            unsafe extern "C" fn replace(
+                texture: Id,
+                _: Sel,
+                region: Region,
+                _: u64,
+                data: *const u8,
+                stride: u64,
+            ) {
+                let class = unsafe { objc::object::class_of(texture) }.unwrap();
+                let bytes = unsafe { boxed::contents::<Vec<u8>>(texture, class) }.unwrap();
+                for row in 0..region.size[1] {
+                    bytes.push(unsafe { *data.add((row * stride) as usize) });
+                }
+            }
+            corefoundation::bootstrap();
+            let desc = boxed::register::<()>(c"MTLTextureDescriptor", None, false);
+            desc.metaclass().replace_method(
+                objc::sel::get(DESCRIPTOR),
+                descriptor as *const c_void,
+                c"@@:QQQB",
+            );
+            let class = boxed::register::<Vec<u8>>(c"RosemaryCVTestMetalObject", None, false);
+            class.replace_method(
+                objc::sel::get(NEW_TEXTURE),
+                new_texture as *const c_void,
+                c"@@:@",
+            );
+            class.replace_method(
+                objc::sel::get(REPLACE),
+                replace as *const c_void,
+                c"v@:{MTLRegion=QQQQQQ}Q^vQ",
+            );
+            let device = boxed::make(class, Vec::<u8>::new()) as Id;
+            let (mut cache, mut image, mut wrapper) = (null(), null(), null());
+            let mut pixels = [1u8, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+            unsafe {
+                assert_eq!(
+                    CVMetalTextureCacheCreate(null(), null(), device, null(), &mut cache),
+                    SUCCESS
+                );
+                objc::arc::release(device);
+                assert_eq!(
+                    CVPixelBufferCreateWithBytes(
+                        null(),
+                        1,
+                        2,
+                        BGRA,
+                        pixels.as_mut_ptr().cast(),
+                        8,
+                        None,
+                        std::ptr::null_mut(),
+                        null(),
+                        &mut image
+                    ),
+                    SUCCESS
+                );
+                let create = CVMetalTextureCacheCreateTextureFromImage;
+                assert_eq!(
+                    create(
+                        null(),
+                        cache,
+                        image,
+                        null(),
+                        R8_UNORM,
+                        1,
+                        2,
+                        0,
+                        &mut wrapper
+                    ),
+                    INVALID_PIXEL_FORMAT
+                );
+                assert!(wrapper.is_null());
+                assert_eq!(
+                    create(
+                        null(),
+                        cache,
+                        image,
+                        null(),
+                        BGRA8_UNORM,
+                        1,
+                        2,
+                        0,
+                        &mut wrapper
+                    ),
+                    SUCCESS
+                );
+                assert!(CVPixelBufferGetBaseAddress(image).is_null());
+                CFRelease(image);
+                CFRelease(cache);
+                CFRetain(wrapper);
+                CFRelease(wrapper);
+                let texture = CVMetalTextureGetTexture(wrapper);
+                assert_eq!(objc::arc::retain_count(texture), 1);
+                assert_eq!(
+                    boxed::contents_ref::<Vec<u8>>(texture, class).unwrap(),
+                    &[1, 2]
+                );
+                CFRelease(wrapper);
+            }
+        }
     }
 }
 
@@ -2315,6 +2912,119 @@ mod tests {
             t.join().unwrap();
         }
         unsafe { CVPixelBufferRelease(b) };
+    }
+
+    /// Many threads reading one buffer's metadata at once must not each claim
+    /// an exclusive `&mut State`: the shared-borrow accessors are the point.
+    /// Covers the dimensions and strides the texture upload reads before it
+    /// locks the pixels.
+    #[test]
+    fn concurrent_read_only_metadata_queries_share_the_buffer() {
+        let b = create(7, 5, NV12_VIDEO);
+        let (width, height, format, planar, planes, row_bytes, data_size) = unsafe {
+            (
+                CVPixelBufferGetWidth(b),
+                CVPixelBufferGetHeight(b),
+                CVPixelBufferGetPixelFormatType(b),
+                CVPixelBufferIsPlanar(b),
+                CVPixelBufferGetPlaneCount(b),
+                CVPixelBufferGetBytesPerRow(b),
+                CVPixelBufferGetDataSize(b),
+            )
+        };
+        let (plane_width, plane_height, plane_row_bytes) = unsafe {
+            (
+                CVPixelBufferGetWidthOfPlane(b, 1),
+                CVPixelBufferGetHeightOfPlane(b, 1),
+                CVPixelBufferGetBytesPerRowOfPlane(b, 1),
+            )
+        };
+        let encoded = unsafe { CVImageBufferGetEncodedSize(b) };
+        let address = b as usize;
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let buffer = address as CFTypeRef;
+                    unsafe {
+                        let retained = CVPixelBufferRetain(buffer);
+                        for _ in 0..500 {
+                            assert_eq!(CVPixelBufferGetWidth(retained), width);
+                            assert_eq!(CVPixelBufferGetHeight(retained), height);
+                            assert_eq!(CVPixelBufferGetPixelFormatType(retained), format);
+                            assert_eq!(CVPixelBufferIsPlanar(retained), planar);
+                            assert_eq!(CVPixelBufferGetPlaneCount(retained), planes);
+                            assert_eq!(CVPixelBufferGetBytesPerRow(retained), row_bytes);
+                            assert_eq!(CVPixelBufferGetDataSize(retained), data_size);
+                            assert_eq!(CVPixelBufferGetWidthOfPlane(retained, 1), plane_width);
+                            assert_eq!(CVPixelBufferGetHeightOfPlane(retained, 1), plane_height);
+                            assert_eq!(
+                                CVPixelBufferGetBytesPerRowOfPlane(retained, 1),
+                                plane_row_bytes
+                            );
+                            assert_eq!(CVImageBufferGetEncodedSize(retained), encoded);
+                        }
+                        CVPixelBufferRelease(retained);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        unsafe { CVPixelBufferRelease(b) };
+    }
+
+    /// Threads creating buffers from one immutable attributes dictionary must
+    /// not each claim an exclusive `&mut DictionaryContents` on it.
+    #[test]
+    fn concurrent_creation_shares_one_immutable_attributes_dictionary() {
+        use corefoundation::callbacks::Policy;
+        corefoundation::bootstrap();
+        let policy = Policy::from_type_callbacks();
+        unsafe {
+            let iosurface = corefoundation::collections::new_dictionary(&[], policy, policy, false);
+            let attrs = corefoundation::collections::new_dictionary(
+                &[
+                    (key("IOSurfaceProperties"), iosurface),
+                    (
+                        key("OpenGLCompatibility"),
+                        corefoundation::collections::boolean(true),
+                    ),
+                ],
+                policy,
+                policy,
+                false,
+            );
+            let address = attrs as usize;
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    std::thread::spawn(move || {
+                        let dictionary = address as CFTypeRef;
+                        for _ in 0..200 {
+                            let mut out = std::ptr::null();
+                            assert_eq!(
+                                CVPixelBufferCreate(
+                                    std::ptr::null(),
+                                    7,
+                                    5,
+                                    BGRA,
+                                    dictionary,
+                                    &mut out
+                                ),
+                                SUCCESS
+                            );
+                            assert_eq!(CVPixelBufferGetWidth(out), 7);
+                            CVPixelBufferRelease(out);
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            corefoundation::api::CFRelease(attrs);
+            corefoundation::api::CFRelease(iosurface);
+        }
     }
 
     #[test]

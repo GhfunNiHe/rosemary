@@ -12,6 +12,15 @@ use corefoundation::base::CFTypeRef;
 use crate::boxed::{contents, fill, make, register};
 use crate::define::{class_methods, methods};
 
+/// `NSFileHandleDataAvailableNotification`, published as data in
+/// `crate::STRING_GLOBALS`.
+pub const DATA_AVAILABLE_NOTIFICATION: &str = "NSFileHandleDataAvailableNotification";
+
+/// `NSUbiquityIdentityDidChangeNotification`, published as data in
+/// `crate::STRING_GLOBALS`.
+pub const UBIQUITY_IDENTITY_DID_CHANGE_NOTIFICATION: &str =
+    "NSUbiquityIdentityDidChangeNotification";
+
 /// A descriptor, and whether this handle is the one that closes it.
 struct Handle {
     /// -1 once closed.

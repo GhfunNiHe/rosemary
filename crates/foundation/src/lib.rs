@@ -350,6 +350,8 @@ pub const CLASSES: &[&str] = &[
     "NSJSONSerialization",
     "NSProcessInfo",
     "NSDateFormatter",
+    "NSPersonNameComponents",
+    "NSPersonNameComponentsFormatter",
     "NSISO8601DateFormatter",
     "NSNumberFormatter",
     "NSCalendar",
@@ -465,6 +467,14 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSOSStatusErrorDomain", "NSOSStatusErrorDomain"),
     ("_NSMachErrorDomain", "NSMachErrorDomain"),
     (
+        "_NSFileHandleDataAvailableNotification",
+        filehandle::DATA_AVAILABLE_NOTIFICATION,
+    ),
+    (
+        "_NSUbiquityIdentityDidChangeNotification",
+        filehandle::UBIQUITY_IDENTITY_DID_CHANGE_NOTIFICATION,
+    ),
+    (
         "_NSFileHandleNotificationDataItem",
         "NSFileHandleNotificationDataItem",
     ),
@@ -509,6 +519,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     (
         "_NSURLErrorFailingURLStringErrorKey",
         "NSErrorFailingURLStringKey",
+    ),
+    (
+        "_NSURLErrorFailingURLPeerTrustErrorKey",
+        error::NSURL_ERROR_FAILING_URL_PEER_TRUST_ERROR_KEY,
     ),
     ("_NSHTTPCookieDiscard", "Discard"),
     ("_NSHTTPCookieDomain", "Domain"),
@@ -661,6 +675,37 @@ mod tests {
             let object = unsafe { *(*address as *const Id) };
             assert!(!object.is_null(), "{symbol} must hold an NSString");
             assert_eq!(unsafe { string::bytes(object) }, value.as_bytes());
+        }
+    }
+
+    /// The file-handle, ubiquity and URL error keys are read as `NSString *`
+    /// variables, so a missing cell leaves the GOT slot zero and faults.
+    #[test]
+    fn new_foundation_data_globals_hold_their_string_values() {
+        bootstrap();
+        let symbols = data_symbols();
+        for value in [
+            "NSFileHandleDataAvailableNotification",
+            "NSUbiquityIdentityDidChangeNotification",
+            "NSURLErrorFailingURLPeerTrustErrorKey",
+        ] {
+            let symbol = format!("_{value}");
+            let (_, address) = symbols
+                .iter()
+                .find(|(name, _)| name == &symbol)
+                .unwrap_or_else(|| panic!("missing Foundation data symbol {symbol}"));
+            // SAFETY: `string_globals` registers each value as a pointer-sized
+            // cell and the test just looked up its actual returned address.
+            let object = unsafe { *(*address as *const Id) };
+            assert!(!object.is_null(), "{symbol} must hold an NSString");
+            assert_eq!(unsafe { string::bytes(object) }, value.as_bytes());
+        }
+        for name in ["NSPersonNameComponents", "NSPersonNameComponentsFormatter"] {
+            let symbol = format!("_OBJC_CLASS_$_{name}");
+            assert!(
+                symbols.iter().any(|(n, addr)| n == &symbol && *addr != 0),
+                "{symbol} is exported"
+            );
         }
     }
 

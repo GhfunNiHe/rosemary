@@ -48,6 +48,8 @@ exports::exports! {
         "IOHIDDeviceCreate" => api::IOHIDDeviceCreate,
         "IOHIDDeviceGetProperty" => api::IOHIDDeviceGetProperty,
         "IOHIDDeviceCopyMatchingElements" => api::IOHIDDeviceCopyMatchingElements,
+        "IOHIDGetAccelerationWithKey" => api::IOHIDGetAccelerationWithKey,
+        "IOHIDSetAccelerationWithKey" => api::IOHIDSetAccelerationWithKey,
         "IOHIDDeviceOpen" => api::IOHIDDeviceOpen,
         "IOHIDDeviceClose" => api::IOHIDDeviceClose,
         "IOHIDDeviceGetTypeID" => api::IOHIDDeviceGetTypeID,

@@ -5,12 +5,32 @@ use crate::class::{Class, ptr};
 /// An object pointer.
 pub type Id = *mut c_void;
 
-/// Allocate and zero an instance of `class`, with `extra` bytes after the ivars.
+/// Allocate and zero an instance of `class`, with `extra` bytes after the ivars,
+/// then run its `.cxx_construct`s as Apple's `class_createInstance` does.
 ///
 /// Null for unregistered classes or OS objects, whose constructors must also
-/// initialize the dispatch header used by ARC.
+/// initialize the dispatch header used by ARC, and for an instance whose
+/// `.cxx_construct` failed.
 #[track_caller]
 pub fn create_instance(class: &'static Class, extra: usize) -> Id {
+    let object = allocate_instance(class, extra, true);
+    if object.is_null() {
+        return object;
+    }
+    // SAFETY: a zeroed instance of `class`, which is what a constructor expects.
+    if unsafe { construct_instance(object, class) } {
+        return object;
+    }
+    // SAFETY: nothing else has seen the object.
+    crate::debug::discard_unconstructed(object);
+    unsafe { free_instance(object) };
+    std::ptr::null_mut()
+}
+
+/// [`create_instance`] without the constructors, for a caller that fills the
+/// instance itself, as Apple's `object_copy` does.
+#[track_caller]
+pub fn create_instance_unconstructed(class: &'static Class, extra: usize) -> Id {
     allocate_instance(class, extra, true)
 }
 
@@ -65,6 +85,60 @@ fn allocate_instance(class: &'static Class, extra: usize, zeroed: bool) -> Id {
     unsafe { crate::debug::allocated(memory, class, size) };
     crate::census::allocated(class);
     memory
+}
+
+/// Run every `.cxx_construct` of `class`'s chain, root-first, as Apple's
+/// `object_cxxConstructFromClass` does. `false` if one answered nil after
+/// destroying the ancestors that had already constructed.
+///
+/// # Safety
+///
+/// `object` must be a zeroed, unshared instance of `class`.
+pub unsafe fn construct_instance(object: Id, class: &'static Class) -> bool {
+    let construct = crate::sel::get(".cxx_construct");
+    // The chain-wide lookup is cached, and answers every class without one.
+    if class.method(construct).is_none() {
+        return true;
+    }
+    let chain: Vec<_> = class.chain().collect();
+    let mut constructed_classes: Vec<&'static Class> = Vec::with_capacity(chain.len());
+    for class in chain.into_iter().rev() {
+        // Only a class's own: an inherited one runs once, for its own class.
+        let Some(method) = class.own_method(construct) else {
+            continue;
+        };
+        // SAFETY: `.cxx_construct` is `id (*)(id, SEL)`, compiled for this
+        // class's ivars, which `object` has.
+        let constructed = unsafe {
+            let f: unsafe extern "C" fn(Id, crate::sel::Sel) -> Id =
+                std::mem::transmute(method.implementation());
+            f(object, construct)
+        };
+        if constructed.is_null() {
+            let destruct = crate::sel::get(".cxx_destruct");
+            for done in constructed_classes.into_iter().rev() {
+                if let Some(dtor) = done.own_method(destruct) {
+                    // SAFETY: `.cxx_destruct` is `void (*)(id, SEL)` for a
+                    // class whose `.cxx_construct` already succeeded.
+                    unsafe {
+                        let f: unsafe extern "C" fn(Id, crate::sel::Sel) =
+                            std::mem::transmute(dtor.implementation());
+                        f(object, destruct);
+                    }
+                }
+            }
+            // The instance never became live: drop the associations and weak
+            // slots the runtime registered against it, so a reused address
+            // inherits nothing. Only the ancestors that constructed are torn
+            // down here - the whole chain's `.cxx_destruct` must not run.
+            crate::debug::clear_weak_slots(object);
+            crate::arc::clear_weak_references(object);
+            crate::arc::remove_associated(object);
+            return false;
+        }
+        constructed_classes.push(class);
+    }
+    true
 }
 
 /// Run every `.cxx_destruct` of `object`'s classes, nearest first, as Apple's
@@ -125,6 +199,16 @@ pub unsafe fn dispose_instance(object: Id) {
     }
     // SAFETY: the caller's obligation; the object is still intact.
     unsafe { destruct_instance(object) };
+    // SAFETY: the caller's obligation.
+    unsafe { free_instance(object) };
+}
+
+/// Release an instance's memory and bookkeeping, without running destructors.
+///
+/// # Safety
+///
+/// As [`dispose_instance`], for an object that is not null.
+unsafe fn free_instance(object: Id) {
     // SAFETY: the object is still readable, which is what names its class.
     unsafe { crate::census::freed(object) };
     crate::arc::forget_count(object);

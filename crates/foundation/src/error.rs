@@ -21,6 +21,11 @@ struct Contents {
 
 pub const NSURL_ERROR_DOMAIN: &str = "NSURLErrorDomain";
 
+/// `NSURLErrorFailingURLPeerTrustErrorKey`, published as data in
+/// `crate::STRING_GLOBALS`.
+pub const NSURL_ERROR_FAILING_URL_PEER_TRUST_ERROR_KEY: &str =
+    "NSURLErrorFailingURLPeerTrustErrorKey";
+
 /// `NSURLErrorUnknown`. The URL error codes are negative, and this is the one
 /// for a failure with no more specific code - which is every failure here, since
 /// what this runtime learns from a transport error is a message rather than a

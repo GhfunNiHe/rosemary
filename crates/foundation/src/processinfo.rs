@@ -289,9 +289,63 @@ unsafe extern "C" fn begin_activity(_receiver: Id, _sel: Sel, _options: u64, _re
 
 unsafe extern "C" fn end_activity(_receiver: Id, _sel: Sel, _activity: Id) {}
 
-/// `-disableAutomaticTermination:` and `-enableAutomaticTermination:`. Nothing
-/// here terminates an idle program, so there is no count to keep.
-unsafe extern "C" fn automatic_termination(_receiver: Id, _sel: Sel, _reason: Id) {}
+/// The termination state `NSProcessInfo` keeps for a guest.
+///
+/// Apple balances `disableSuddenTermination` and `enableSuddenTermination` as a
+/// count, and `disableAutomaticTermination:` and `enableAutomaticTermination:`
+/// as one reason per call. Nothing here terminates an idle or backgrounded
+/// process, but the counts still have to be balanced so a guest's own
+/// bookkeeping sees what it asked for.
+#[derive(Default)]
+struct Termination {
+    sudden_disables: usize,
+    automatic_disables: usize,
+    automatic_support: bool,
+}
+
+static TERMINATION: std::sync::Mutex<Termination> = std::sync::Mutex::new(Termination {
+    sudden_disables: 0,
+    automatic_disables: 0,
+    automatic_support: false,
+});
+
+fn termination() -> std::sync::MutexGuard<'static, Termination> {
+    TERMINATION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe extern "C" fn disable_sudden_termination(_receiver: Id, _sel: Sel) {
+    let mut state = termination();
+    state.sudden_disables = state.sudden_disables.saturating_add(1);
+}
+
+unsafe extern "C" fn enable_sudden_termination(_receiver: Id, _sel: Sel) {
+    let mut state = termination();
+    state.sudden_disables = state.sudden_disables.saturating_sub(1);
+}
+
+unsafe extern "C" fn automatic_termination_support_enabled(_receiver: Id, _sel: Sel) -> u8 {
+    u8::from(termination().automatic_support)
+}
+
+unsafe extern "C" fn set_automatic_termination_support_enabled(
+    _receiver: Id,
+    _sel: Sel,
+    enabled: u8,
+) {
+    termination().automatic_support = enabled != 0;
+}
+
+/// `-disableAutomaticTermination:` and `-enableAutomaticTermination:`; the
+/// reason is the caller's name for the count, which it balances by itself.
+unsafe extern "C" fn disable_automatic_termination(_receiver: Id, _sel: Sel, _reason: Id) {
+    let mut state = termination();
+    state.automatic_disables = state.automatic_disables.saturating_add(1);
+}
+
+unsafe extern "C" fn enable_automatic_termination(_receiver: Id, _sel: Sel, _reason: Id) {
+    let mut state = termination();
+    state.automatic_disables = state.automatic_disables.saturating_sub(1);
+}
 
 pub(crate) fn install() {
     let class =
@@ -320,8 +374,12 @@ pub(crate) fn install() {
         "hostName" => host_name, c"@16@0:8";
         "beginActivityWithOptions:reason:" => begin_activity, c"@32@0:8Q16@24";
         "endActivity:" => end_activity, c"v24@0:8@16";
-        "disableAutomaticTermination:" => automatic_termination, c"v24@0:8@16";
-        "enableAutomaticTermination:" => automatic_termination, c"v24@0:8@16";
+        "disableAutomaticTermination:" => disable_automatic_termination, c"v24@0:8@16";
+        "enableAutomaticTermination:" => enable_automatic_termination, c"v24@0:8@16";
+        "automaticTerminationSupportEnabled" => automatic_termination_support_enabled, c"c16@0:8";
+        "setAutomaticTerminationSupportEnabled:" => set_automatic_termination_support_enabled, c"v20@0:8c16";
+        "disableSuddenTermination" => disable_sudden_termination, c"v16@0:8";
+        "enableSuddenTermination" => enable_sudden_termination, c"v16@0:8";
     });
 }
 
@@ -416,5 +474,71 @@ mod tests {
         };
         assert!(!a.is_null());
         assert_eq!(a, b);
+    }
+
+    /// `disableSuddenTermination` is the first message Dead Island 2 sends to
+    /// `NSProcessInfo`; an unknown selector there is an immediate crash.
+    #[test]
+    fn sudden_termination_disable_and_enable_are_balanced() {
+        crate::bootstrap();
+        let class = corefoundation::base::register(
+            c"NSProcessInfo",
+            None,
+            std::mem::size_of::<usize>(),
+            false,
+        );
+        let class = objc::class::ptr(class) as Id;
+        // SAFETY: `processInfo` is `id (Class, SEL)`.
+        let info = unsafe { process_info(class, objc::sel::get("processInfo")) };
+        let disable = objc::sel::get("disableSuddenTermination");
+        let enable = objc::sel::get("enableSuddenTermination");
+        // SAFETY: `void (id, SEL)` selectors installed above.
+        unsafe {
+            let class_of = objc::object::class_of(info).expect("a class");
+            assert!(class_of.method(disable).is_some());
+            assert!(class_of.method(enable).is_some());
+            disable_sudden_termination(info, disable);
+            disable_sudden_termination(info, disable);
+            assert_eq!(termination().sudden_disables, 2);
+            enable_sudden_termination(info, enable);
+            assert_eq!(termination().sudden_disables, 1);
+            enable_sudden_termination(info, enable);
+            assert_eq!(termination().sudden_disables, 0);
+            enable_sudden_termination(info, enable);
+            assert_eq!(termination().sudden_disables, 0);
+        }
+    }
+
+    #[test]
+    fn automatic_termination_support_and_reasons_are_tracked() {
+        crate::bootstrap();
+        let reason = crate::string::from_str("test");
+        let get = objc::sel::get("automaticTerminationSupportEnabled");
+        let set = objc::sel::get("setAutomaticTerminationSupportEnabled:");
+        let disable = objc::sel::get("disableAutomaticTermination:");
+        let enable = objc::sel::get("enableAutomaticTermination:");
+        // SAFETY: direct calls with the signatures installed above.
+        unsafe {
+            assert_eq!(
+                automatic_termination_support_enabled(std::ptr::null_mut(), get),
+                0
+            );
+            set_automatic_termination_support_enabled(std::ptr::null_mut(), set, 1);
+            assert_eq!(
+                automatic_termination_support_enabled(std::ptr::null_mut(), get),
+                1
+            );
+            disable_automatic_termination(std::ptr::null_mut(), disable, reason);
+            disable_automatic_termination(std::ptr::null_mut(), disable, reason);
+            assert_eq!(termination().automatic_disables, 2);
+            enable_automatic_termination(std::ptr::null_mut(), enable, reason);
+            assert_eq!(termination().automatic_disables, 1);
+            set_automatic_termination_support_enabled(std::ptr::null_mut(), set, 0);
+            assert_eq!(
+                automatic_termination_support_enabled(std::ptr::null_mut(), get),
+                0
+            );
+        }
+        objc::arc::release(reason);
     }
 }

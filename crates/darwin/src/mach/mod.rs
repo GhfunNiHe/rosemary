@@ -101,6 +101,61 @@ unsafe extern "C" fn current_media_time() -> f64 {
     media_time()
 }
 
+use kern::KERN_NOT_SUPPORTED;
+
+/// `kern_return_t exception_raise(exception_port, thread, task, exception,
+/// code, code_count)`.
+///
+/// The MIG server-side routine an exception port calls to forward a caught
+/// exception. This runtime never delivers exceptions between tasks.
+pub unsafe extern "C" fn exception_raise(
+    _exception_port: u32,
+    _thread: u32,
+    _task: u32,
+    _exception: i32,
+    _code: *mut i32,
+    _code_count: u32,
+) -> i32 {
+    // FIXME (ACCURACY): there is no cross-task exception delivery here, so this
+    // reports failure rather than leaving a caller waiting for a reply.
+    KERN_NOT_SUPPORTED
+}
+
+/// `kern_return_t exception_raise_state(...)`; refused like [`exception_raise`].
+pub unsafe extern "C" fn exception_raise_state(
+    _exception_port: u32,
+    _exception: i32,
+    _code: *mut i32,
+    _code_count: u32,
+    _flavor: *mut i32,
+    _old_state: *mut u32,
+    _old_state_count: u32,
+    _new_state: *mut u32,
+    _new_state_count: *mut u32,
+) -> i32 {
+    // FIXME (ACCURACY): see `exception_raise`.
+    KERN_NOT_SUPPORTED
+}
+
+/// `kern_return_t exception_raise_state_identity(...)`; refused like
+/// [`exception_raise`].
+pub unsafe extern "C" fn exception_raise_state_identity(
+    _exception_port: u32,
+    _thread: u32,
+    _task: u32,
+    _exception: i32,
+    _code: *mut i32,
+    _code_count: u32,
+    _flavor: *mut i32,
+    _old_state: *mut u32,
+    _old_state_count: u32,
+    _new_state: *mut u32,
+    _new_state_count: *mut u32,
+) -> i32 {
+    // FIXME (ACCURACY): see `exception_raise`.
+    KERN_NOT_SUPPORTED
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_KERNEL {
         "mach_absolute_time" => absolute_time,
@@ -164,6 +219,9 @@ exports::exports! {
         "task_swap_exception_ports"
             | "host_swap_exception_ports"
             | "thread_swap_exception_ports" => task::task_swap_exception_ports,
+        "exception_raise" => exception_raise,
+        "exception_raise_state" => exception_raise_state,
+        "exception_raise_state_identity" => exception_raise_state_identity,
 
         "mach_port_allocate" => space::mach_port_allocate,
         "mach_port_deallocate" => space::mach_port_deallocate,
@@ -291,6 +349,48 @@ mod tests {
             assert_eq!(timebase_info(&mut info as *mut _ as *mut c_void), 0);
             assert_eq!((info.numer, info.denom), (1, 1));
             assert_eq!(timebase_info(std::ptr::null_mut()), 4);
+        }
+    }
+
+    #[test]
+    fn exception_forwarding_is_refused_as_unsupported() {
+        assert_eq!(KERN_NOT_SUPPORTED, 46);
+        // SAFETY: no argument is dereferenced; every pointer is null.
+        unsafe {
+            assert_eq!(
+                exception_raise(0, 0, 0, 0, std::ptr::null_mut(), 0),
+                KERN_NOT_SUPPORTED
+            );
+            assert_eq!(
+                exception_raise_state(
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                KERN_NOT_SUPPORTED
+            );
+            assert_eq!(
+                exception_raise_state_identity(
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                KERN_NOT_SUPPORTED
+            );
         }
     }
 

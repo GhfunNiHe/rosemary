@@ -364,6 +364,8 @@ entries! {
     fn objc_disposeClassPair(cls: Class);
 
     fn object_getClass(obj: Class) -> Class;
+    fn objc_setAssociatedObject(object: Class, key: *const c_void, value: Class, policy: usize);
+    fn objc_getAssociatedObject(object: Class, key: *const c_void) -> Class;
     fn class_getName(cls: Class) -> *const c_char;
     fn class_getSuperclass(cls: Class) -> Class;
     fn class_getInstanceSize(cls: Class) -> usize;
@@ -386,6 +388,7 @@ entries! {
     fn class_getInstanceMethod(cls: Class, name: Sel) -> Method;
     /// Allocate and **zero** an instance of `cls`.
     fn class_createInstance(cls: Class, extra: usize) -> Class;
+    fn object_dispose(obj: Class) -> Class;
     fn class_getClassMethod(cls: Class, name: Sel) -> Method;
     fn class_getMethodImplementation(cls: Class, name: Sel) -> Imp;
 

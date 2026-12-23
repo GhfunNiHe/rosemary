@@ -688,21 +688,22 @@ pub unsafe extern "C" fn AudioUnitRender(
         false => unsafe { *timestamp },
     };
     let mut action = 0u32;
+    let action_flags: *mut u32 = match flags.is_null() {
+        true => &raw mut action,
+        false => flags,
+    };
     // SAFETY: `callback.proc` is a host-callable pointer this runtime was
     // handed for the guest's function, and every structure it is given outlives
     // the call.
     let status = unsafe {
-        (callback.proc)(
+        darwin::call_as_darwin!((callback.proc)(
             callback.ref_con,
-            match flags.is_null() {
-                true => &mut action,
-                false => flags,
-            },
+            action_flags,
             &now,
             bus,
             frames,
             list,
-        )
+        ))
     };
     if status == SUCCESS {
         unit.rendered += u64::from(frames);
@@ -1171,6 +1172,60 @@ mod tests {
             AudioComponentInstanceDispose(converter);
             assert_eq!(status, status::NO_CONNECTION);
         }
+    }
+
+    /// A program that drives an output unit itself pulls its callback through
+    /// `AudioUnitRender`; that call is guest code and must enter the Darwin
+    /// context like every other.
+    #[test]
+    fn directly_driven_output_callback_fills_the_callers_buffers() {
+        const FRAMES: usize = 4;
+        let mut handle = std::ptr::null_mut();
+        let callback: [*const c_void; 2] = [constant_source as *const c_void, std::ptr::null()];
+        let mut left = [0f32; FRAMES];
+        let mut right = [0f32; FRAMES];
+        let mut list = render::AudioBufferList {
+            count: 2,
+            buffers: [render::AudioBuffer {
+                channels: 1,
+                byte_size: (FRAMES * size_of::<f32>()) as u32,
+                data: std::ptr::null_mut(),
+            }; render::MAX_BUFFERS],
+        };
+        list.buffers[0].data = left.as_mut_ptr().cast();
+        list.buffers[1].data = right.as_mut_ptr().cast();
+        // SAFETY: this crate's own component, a live callback pair, and a list
+        // whose buffers hold `FRAMES` samples each.
+        let status = unsafe {
+            assert_eq!(
+                AudioComponentInstanceNew(output_component(), &mut handle),
+                SUCCESS
+            );
+            assert_eq!(
+                property::AudioUnitSetProperty(
+                    handle,
+                    23,
+                    1,
+                    0,
+                    callback.as_ptr().cast(),
+                    size_of_val(&callback) as u32,
+                ),
+                SUCCESS
+            );
+            let status = AudioUnitRender(
+                handle,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                FRAMES as u32,
+                &mut list,
+            );
+            AudioComponentInstanceDispose(handle);
+            status
+        };
+        assert_eq!(status, SUCCESS);
+        assert_eq!(left, [0.5; FRAMES]);
+        assert_eq!(right, [-0.25; FRAMES]);
     }
 
     /// Starting a unit nothing initialized is the framework's own error, not a

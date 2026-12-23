@@ -503,20 +503,25 @@ unsafe extern "C" fn default_exception_preprocessor(exception: Id) -> Id {
     exception
 }
 
-pub(crate) static DEFAULT_EXCEPTION_PREPROCESSOR: ExceptionPreprocessor = default_exception_preprocessor;
+pub(crate) static DEFAULT_EXCEPTION_PREPROCESSOR: ExceptionPreprocessor =
+    default_exception_preprocessor;
 static EXCEPTION_PREPROCESSOR: std::sync::Mutex<ExceptionPreprocessor> =
     std::sync::Mutex::new(DEFAULT_EXCEPTION_PREPROCESSOR);
 
 pub unsafe extern "C" fn objc_setExceptionPreprocessor(
     new: ExceptionPreprocessor,
 ) -> ExceptionPreprocessor {
-    let mut current = EXCEPTION_PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut current = EXCEPTION_PREPROCESSOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::mem::replace(&mut *current, new)
 }
 
 /// Take a snapshot so the callback can replace itself during a throw.
 pub fn exception_preprocessor() -> ExceptionPreprocessor {
-    *EXCEPTION_PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner())
+    *EXCEPTION_PREPROCESSOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 // The hooks a Swift runtime installs, so the Objective-C runtime can ask it
@@ -837,6 +842,10 @@ pub unsafe extern "C" fn objc_constructInstance(cls: *const c_void, bytes: *mut 
     }
     // SAFETY: the caller says `bytes` is at least `instance_size` bytes.
     unsafe { *(bytes as *mut *mut Class) = crate::class::ptr(cls) };
+    // SAFETY: `bytes` now holds an instance of `cls`.
+    if !unsafe { crate::object::construct_instance(bytes, cls) } {
+        return std::ptr::null_mut();
+    }
     bytes
 }
 
@@ -857,7 +866,7 @@ pub unsafe extern "C" fn object_copy(object: Id, extra: usize) -> Id {
     let Some(class) = (unsafe { crate::object::class_of(object) }) else {
         return std::ptr::null_mut();
     };
-    let copy = crate::object::create_instance(class, extra);
+    let copy = crate::object::create_instance_unconstructed(class, extra);
     if !copy.is_null() {
         let word = size_of::<usize>();
         // SAFETY: both are `instance_size + extra` bytes, as Apple's contract

@@ -14,6 +14,10 @@ use crate::value;
 type IOReturn = i32;
 const SUCCESS: IOReturn = 0;
 const ERROR: IOReturn = -536_870_212;
+/// `kIOReturnUnsupported`: a valid request this host cannot serve.
+const UNSUPPORTED: IOReturn = 0xe000_02c7u32 as i32;
+/// `kIOReturnBadArgument`: a null or out-of-range argument.
+const BAD_ARGUMENT: IOReturn = 0xe000_02c2u32 as i32;
 
 static MANAGERS: Mutex<Vec<Arc<Manager>>> = Mutex::new(Vec::new());
 
@@ -305,6 +309,37 @@ pub unsafe extern "C" fn IOHIDDeviceGetProperty(device: CFTypeRef, key: CFTypeRe
         // device that does not report it gives - and what a caller checks for.
         _ => std::ptr::null(),
     }
+}
+
+fn acceleration_status(handle: u32, key: CFTypeRef) -> IOReturn {
+    if handle == 0 || key.is_null() {
+        return BAD_ARGUMENT;
+    }
+    // FIXME (ACCURACY): IOServiceOpen does not issue HID connections yet.
+    UNSUPPORTED
+}
+
+/// `kern_return_t IOHIDGetAccelerationWithKey(io_connect_t handle,
+/// CFStringRef key, double *acceleration)`.
+pub unsafe extern "C" fn IOHIDGetAccelerationWithKey(
+    handle: u32,
+    key: CFTypeRef,
+    acceleration: *mut f64,
+) -> IOReturn {
+    if acceleration.is_null() {
+        return BAD_ARGUMENT;
+    }
+    acceleration_status(handle, key)
+}
+
+/// `kern_return_t IOHIDSetAccelerationWithKey(io_connect_t handle,
+/// CFStringRef key, double acceleration)`.
+pub unsafe extern "C" fn IOHIDSetAccelerationWithKey(
+    handle: u32,
+    key: CFTypeRef,
+    _acceleration: f64,
+) -> IOReturn {
+    acceleration_status(handle, key)
 }
 
 /// `IOHIDDeviceCopyMatchingElements`, which a guest walks to build its mapping.
@@ -784,5 +819,39 @@ pub unsafe extern "C" fn IOHIDDeviceRegisterInputReportCallback(
             device.id
         ));
         device.set_report_callback(report, length as usize, callback, context as usize);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acceleration_requires_an_open_connection_and_nonnull_arguments() {
+        corefoundation::bootstrap();
+        let key = corefoundation::string::from_bytes(b"kIOHIDPointerAccelerationKey", false);
+        const UNOPENED: u32 = 1;
+        let mut value = 1.0;
+        // SAFETY: a live CFString and output, or null arguments rejected on entry.
+        unsafe {
+            assert_eq!(IOHIDSetAccelerationWithKey(UNOPENED, key, 2.5), UNSUPPORTED);
+            assert_eq!(
+                IOHIDGetAccelerationWithKey(UNOPENED, key, &mut value),
+                UNSUPPORTED
+            );
+            for (handle, name) in [(0, key), (UNOPENED, std::ptr::null())] {
+                assert_eq!(IOHIDSetAccelerationWithKey(handle, name, 2.5), BAD_ARGUMENT);
+                assert_eq!(
+                    IOHIDGetAccelerationWithKey(handle, name, &mut value),
+                    BAD_ARGUMENT
+                );
+            }
+            assert_eq!(
+                IOHIDGetAccelerationWithKey(UNOPENED, key, std::ptr::null_mut()),
+                BAD_ARGUMENT
+            );
+            assert_eq!(value, 1.0);
+            corefoundation::api::CFRelease(key);
+        }
     }
 }

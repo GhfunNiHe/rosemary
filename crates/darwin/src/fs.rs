@@ -2,7 +2,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::stat::{DARWIN_PATH_MAX, guest_path, may_write, with_fallback};
+use crate::stat::{DARWIN_PATH_MAX, guest_path, may_write, may_write_at, with_fallback};
 
 /// The host path `path` names, or `None` for a null pointer.
 fn host(path: *const c_char) -> Option<CString> {
@@ -184,6 +184,301 @@ pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
         let rc = unsafe { libc::remove(path) };
         (rc, rc == 0)
     })
+}
+
+/// Darwin's `<removefile.h>` flags (`removefile_flags_t`, a `uint32_t`).
+const REMOVEFILE_RECURSIVE: u32 = 1 << 0;
+const REMOVEFILE_KEEP_PARENT: u32 = 1 << 1;
+const REMOVEFILE_SECURE_7_PASS: u32 = 1 << 2;
+const REMOVEFILE_SECURE_35_PASS: u32 = 1 << 3;
+const REMOVEFILE_SECURE_1_PASS: u32 = 1 << 4;
+const REMOVEFILE_SECURE_3_PASS: u32 = 1 << 5;
+const REMOVEFILE_SECURE_1_PASS_ZERO: u32 = 1 << 6;
+const REMOVEFILE_CROSS_MOUNT: u32 = 1 << 7;
+const REMOVEFILE_ALLOW_LONG_PATHS: u32 = 1 << 8;
+const REMOVEFILE_UNSUPPORTED: u32 = REMOVEFILE_SECURE_7_PASS
+    | REMOVEFILE_SECURE_35_PASS
+    | REMOVEFILE_SECURE_1_PASS
+    | REMOVEFILE_SECURE_3_PASS
+    | REMOVEFILE_SECURE_1_PASS_ZERO
+    | REMOVEFILE_CROSS_MOUNT
+    | REMOVEFILE_ALLOW_LONG_PATHS;
+const REMOVEFILE_KNOWN: u32 =
+    REMOVEFILE_RECURSIVE | REMOVEFILE_KEEP_PARENT | REMOVEFILE_UNSUPPORTED;
+
+/// `int removefile(const char *path, removefile_state_t state,
+/// removefile_flags_t flags)`.
+///
+/// Removes a file, symlink, or (with `REMOVEFILE_RECURSIVE`) a directory tree
+/// without ever following a final or nested symlink. `REMOVEFILE_KEEP_PARENT`
+/// keeps a top-level directory while removing its contents.
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string; `state` is null or an opaque handle.
+pub unsafe extern "C" fn removefile(path: *const c_char, state: *mut c_void, flags: u32) -> c_int {
+    if path.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    if flags & !REMOVEFILE_KNOWN != 0 {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    // FIXME (ACCURACY): `removefile_state_t` callbacks, confirmation and
+    // cancellation are not implemented; refuse before mutating anything.
+    if !state.is_null() {
+        crate::errno::set(libc::ENOTSUP);
+        return -1;
+    }
+    // Known Darwin flags whose semantics (secure overwrite, cross-mount,
+    // long-path bypass) cannot be honored here are refused explicitly.
+    if flags & REMOVEFILE_UNSUPPORTED != 0 {
+        crate::errno::set(libc::ENOTSUP);
+        return -1;
+    }
+    // SAFETY: checked non-null above; caller promises a NUL-terminated string.
+    let raw = unsafe { CStr::from_ptr(path) }.to_bytes();
+    if raw.is_empty() {
+        crate::errno::set(libc::ENOENT);
+        return -1;
+    }
+    let trimmed = strip_trailing_slashes(raw);
+    if trimmed.is_empty() {
+        // Refusing to unlink the root directory directly.
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    let Some((parent, leaf)) = remove_parent(trimmed) else {
+        return -1;
+    };
+    let leaf = resolve_leaf_at(parent.0, leaf);
+    let recursive = flags & REMOVEFILE_RECURSIVE != 0;
+    let keep_parent = flags & REMOVEFILE_KEEP_PARENT != 0;
+    remove_entry_at(parent.0, &leaf, recursive, keep_parent, None)
+}
+
+/// Pin even a bare name's parent: another thread can change cwd between calls.
+fn remove_parent(trimmed: &[u8]) -> Option<(OwnedFd, CString)> {
+    let (parent, leaf) = match trimmed.iter().rposition(|&b| b == b'/') {
+        Some(0) => (&b"/"[..], &trimmed[1..]),
+        Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
+        None => (&b"."[..], trimmed),
+    };
+    if leaf == b"." || leaf == b".." {
+        crate::errno::set(libc::EINVAL);
+        return None;
+    }
+    let (Ok(parent), Ok(leaf)) = (CString::new(parent), CString::new(leaf)) else {
+        crate::errno::set(libc::EINVAL);
+        return None;
+    };
+    // Translate only the parent so the final symlink is never resolved.
+    let fd = open_dir_with_fallback(&prefix::ns::to_host(&parent));
+    if fd < 0 {
+        return None;
+    }
+    Some((OwnedFd(fd), leaf))
+}
+
+/// Strip trailing `/` bytes from a guest path so a symlink named `link/` is
+/// inspected and unlinked as the link itself rather than traversed.
+fn strip_trailing_slashes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b'/', rest)) = bytes.split_last() {
+        bytes = rest;
+    }
+    bytes
+}
+
+struct OwnedFd(c_int);
+
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        let _errno = starnix::errno::Held::now();
+        // SAFETY: owned descriptor opened by this module.
+        unsafe { libc::close(self.0) };
+    }
+}
+
+struct OwnedDir(*mut libc::DIR);
+
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        let _errno = starnix::errno::Held::now();
+        // SAFETY: directory stream opened by `fdopendir`.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+impl OwnedDir {
+    fn open_at(dirfd: c_int, name: &CStr) -> Option<Self> {
+        // A racing symlink swap must fail rather than escape the tree.
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: valid directory fd and NUL-terminated entry name.
+        let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fdopendir` takes ownership only on success.
+        let dir = unsafe { libc::fdopendir(fd) };
+        if dir.is_null() {
+            drop(OwnedFd(fd));
+            return None;
+        }
+        Some(Self(dir))
+    }
+
+    fn next_name(&mut self) -> Result<Option<&CStr>, ()> {
+        loop {
+            crate::errno::set(0);
+            // SAFETY: the stream is live and exclusively borrowed.
+            let entry = unsafe { libc::readdir(self.0) };
+            if entry.is_null() {
+                return if crate::errno::get() == 0 {
+                    Ok(None)
+                } else {
+                    Err(())
+                };
+            }
+            // SAFETY: d_name lives until the next read from this stream.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name == c"." || name == c".." {
+                continue;
+            }
+            if name.to_bytes().contains(&b'/') {
+                crate::errno::set(libc::EIO);
+                return Err(());
+            }
+            return Ok(Some(name));
+        }
+    }
+}
+
+fn open_dir_with_fallback(host_path: &CStr) -> c_int {
+    // Unlink needs write and search, not permission to list the parent.
+    #[cfg(target_os = "linux")]
+    const SEARCH: c_int = libc::O_PATH;
+    // Darwin's <sys/fcntl.h> defines O_SEARCH as O_EXEC | O_DIRECTORY.
+    #[cfg(target_os = "macos")]
+    const SEARCH: c_int = crate::fcntl::oflag::O_EXEC;
+    #[cfg(target_os = "freebsd")]
+    const SEARCH: c_int = libc::O_EXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    const SEARCH: c_int = libc::O_RDONLY;
+    let flags = SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: NUL-terminated path.
+    let fd = unsafe { libc::open(host_path.as_ptr(), flags) };
+    if fd >= 0 || crate::errno::get() != libc::ENOENT {
+        return fd;
+    }
+    let Some(folded) = prefix::ns::fold(host_path) else {
+        return fd;
+    };
+    // SAFETY: NUL-terminated folded path.
+    unsafe { libc::open(folded.as_ptr(), flags) }
+}
+
+fn resolve_leaf_at(parent_fd: c_int, leaf: CString) -> CString {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid descriptor, NUL-terminated leaf, writable stat.
+    let rc = unsafe { libc::fstatat(parent_fd, leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 || crate::errno::get() != libc::ENOENT {
+        return leaf;
+    }
+    // An absolute fallback would silently bypass parent_fd in every *at call.
+    let _errno = crate::errno::Held::now();
+    sole_leaf_at(parent_fd, &leaf).unwrap_or(leaf)
+}
+
+fn sole_leaf_at(parent_fd: c_int, leaf: &CStr) -> Option<CString> {
+    let mut dir = OwnedDir::open_at(parent_fd, c".")?;
+    let mut found = None;
+    while let Some(name) = dir.next_name().ok()? {
+        if name.to_bytes().eq_ignore_ascii_case(leaf.to_bytes()) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(name.to_owned());
+        }
+    }
+    found
+}
+
+/// Remove one entry under `dirfd` without following symlinks, verifying prefix
+/// write permissions before touching it.
+fn remove_entry_at(
+    dirfd: c_int,
+    name: &CStr,
+    recursive: bool,
+    keep_parent: bool,
+    root_dev: Option<libc::dev_t>,
+) -> c_int {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: open directory fd, NUL-terminated entry name.
+    if unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return -1;
+    }
+    if root_dev.is_some_and(|dev| st.st_dev != dev) {
+        crate::errno::set(libc::EXDEV);
+        return -1;
+    }
+    let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    if !is_dir {
+        if !may_write_at(dirfd, name.as_ptr()) {
+            return -1;
+        }
+        // SAFETY: `name` is not a directory (may be a symlink, never followed).
+        return unsafe { libc::unlinkat(dirfd, name.as_ptr(), 0) };
+    }
+    if !recursive {
+        if keep_parent {
+            return 0;
+        }
+        if !may_write_at(dirfd, name.as_ptr()) {
+            return -1;
+        }
+        // SAFETY: removes only an empty directory.
+        return unsafe { libc::unlinkat(dirfd, name.as_ptr(), libc::AT_REMOVEDIR) };
+    }
+    if !keep_parent && !may_write_at(dirfd, name.as_ptr()) {
+        return -1;
+    }
+    let Some(mut dir) = OwnedDir::open_at(dirfd, name) else {
+        return -1;
+    };
+    // Check the directory we actually opened, not the earlier path lookup.
+    // SAFETY: dir owns the stream and its fd until after the child calls.
+    let cur_fd = unsafe { libc::dirfd(dir.0) };
+    if unsafe { libc::fstat(cur_fd, &mut st) } != 0 {
+        return -1;
+    }
+    let root_dev = root_dev.unwrap_or(st.st_dev);
+    if st.st_dev != root_dev {
+        crate::errno::set(libc::EXDEV);
+        return -1;
+    }
+    let mut children = Vec::new();
+    loop {
+        match dir.next_name() {
+            Ok(Some(name)) => children.push(name.to_owned()),
+            Ok(None) => break,
+            Err(()) => return -1,
+        }
+    }
+    for child in &children {
+        if remove_entry_at(cur_fd, child, true, false, Some(root_dev)) != 0 {
+            return -1;
+        }
+    }
+    drop(dir);
+    if keep_parent {
+        return 0;
+    }
+    if !may_write_at(dirfd, name.as_ptr()) {
+        return -1;
+    }
+    // SAFETY: children have been removed; remove the directory itself.
+    unsafe { libc::unlinkat(dirfd, name.as_ptr(), libc::AT_REMOVEDIR) }
 }
 
 /// `int unlinkat(int, const char *, int)`
@@ -1456,6 +1751,7 @@ exports::exports! {
     functions in crate::library::SYSTEM_C {
         "getcwd" => getcwd,
         "remove" => remove,
+        "removefile" => removefile,
         "lchflags" => lchflags,
         "mkstemp" => mkstemp,
         "mkstemps" => mkstemps,
@@ -1473,6 +1769,243 @@ mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("rosemary-removefile-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    fn c_path(path: &std::path::Path) -> std::ffi::CString {
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap()
+    }
+
+    #[test]
+    fn removefile_folds_only_a_basename_under_the_pinned_parent() {
+        let root = Scratch::new("remove-fold");
+        std::fs::create_dir(root.0.join("before")).unwrap();
+        std::fs::write(root.0.join("before/Mixed"), b"original").unwrap();
+        let (parent, leaf) = remove_parent(root.c_path("before/mixed").as_bytes()).unwrap();
+        let leaf = resolve_leaf_at(parent.0, leaf);
+        assert!(!leaf.as_bytes().contains(&b'/'));
+        std::fs::rename(root.0.join("before"), root.0.join("after")).unwrap();
+        std::fs::create_dir(root.0.join("before")).unwrap();
+        std::fs::write(root.0.join("before/Mixed"), b"replacement").unwrap();
+        assert_eq!(remove_entry_at(parent.0, &leaf, false, false, None), 0);
+        assert!(!root.0.join("after/Mixed").exists());
+        assert!(root.0.join("before/Mixed").exists());
+    }
+
+    #[test]
+    fn removefile_does_not_guess_between_case_variants() {
+        let root = Scratch::new("remove-ambiguous");
+        std::fs::write(root.0.join("Mixed"), b"one").unwrap();
+        if root.0.join("MIXED").exists() {
+            return; // Case-insensitive volume.
+        }
+        std::fs::write(root.0.join("MIXED"), b"two").unwrap();
+        let path = root.c_path("mixed");
+        // SAFETY: NUL-terminated path and null state.
+        assert_eq!(
+            unsafe { removefile(path.as_ptr(), std::ptr::null_mut(), 0) },
+            -1
+        );
+        assert_eq!(crate::errno::get(), libc::ENOENT);
+        assert!(root.0.join("Mixed").exists() && root.0.join("MIXED").exists());
+    }
+
+    #[test]
+    fn removefile_exact_match_needs_no_parent_read_permission() {
+        let root = Scratch::new("remove-search");
+        let path = root.c_path("file");
+        std::fs::write(root.0.join("file"), b"x").unwrap();
+        let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&root.0, permissions(0o300)).unwrap();
+        // SAFETY: NUL-terminated path and null state.
+        let rc = unsafe { removefile(path.as_ptr(), std::ptr::null_mut(), 0) };
+        std::fs::set_permissions(&root.0, permissions(0o700)).unwrap();
+        assert_eq!(rc, 0);
+        assert!(!root.0.join("file").exists());
+    }
+
+    #[test]
+    fn removefile_bare_name_stays_pinned_across_chdir() {
+        // Isolate the process-wide cwd change from parallel tests.
+        const CHILD: &str = "ROSEMARY_REMOVEFILE_CWD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let root = Scratch::new("remove-cwd");
+        let saved = std::env::current_dir().unwrap();
+        std::fs::create_dir(root.0.join("other")).unwrap();
+        std::fs::write(root.0.join("file"), b"old").unwrap();
+        std::fs::write(root.0.join("other/file"), b"new").unwrap();
+        std::env::set_current_dir(&root.0).unwrap();
+        let (parent, leaf) = remove_parent(b"file").unwrap();
+        std::env::set_current_dir("other").unwrap();
+        let rc = remove_entry_at(parent.0, &leaf, false, false, None);
+        std::env::set_current_dir(saved).unwrap();
+        assert_eq!(rc, 0);
+        assert!(!root.0.join("file").exists());
+        assert!(root.0.join("other/file").exists());
+    }
+
+    #[test]
+    fn removefile_refuses_a_directory_on_another_device_before_descent() {
+        use std::os::unix::fs::MetadataExt;
+        let root = Scratch::new("remove-device");
+        std::fs::create_dir(root.0.join("child")).unwrap();
+        std::fs::write(root.0.join("child/keep"), b"x").unwrap();
+        let parent = root.open(".");
+        // Model a different root volume without requiring mount privileges.
+        let other = !(parent.metadata().unwrap().dev() as libc::dev_t);
+        let rc = remove_entry_at(parent.as_raw_fd(), c"child", true, false, Some(other));
+        assert_eq!(rc, -1);
+        assert_eq!(crate::errno::get(), libc::EXDEV);
+        assert!(root.0.join("child/keep").exists());
+    }
+
+    #[test]
+    fn removefile_recursively_deletes_a_tree() {
+        let root = scratch("tree");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/one"), b"1").unwrap();
+        std::fs::write(root.join("a/b/two"), b"2").unwrap();
+        std::fs::write(root.join("top"), b"3").unwrap();
+        let path = c_path(&root);
+        // SAFETY: a NUL-terminated host path and a null state.
+        let rc = unsafe { removefile(path.as_ptr(), std::ptr::null_mut(), REMOVEFILE_RECURSIVE) };
+        assert_eq!(rc, 0);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn removefile_keep_parent_empties_the_directory() {
+        let root = scratch("keep");
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::write(root.join("child/file"), b"x").unwrap();
+        let path = c_path(&root);
+        let flags = REMOVEFILE_RECURSIVE | REMOVEFILE_KEEP_PARENT;
+        // SAFETY: a NUL-terminated host path and a null state.
+        assert_eq!(
+            unsafe { removefile(path.as_ptr(), std::ptr::null_mut(), flags) },
+            0
+        );
+        assert!(root.is_dir());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn removefile_without_recursive_refuses_a_full_directory() {
+        let root = scratch("full");
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::write(root.join("child/file"), b"x").unwrap();
+        let path = c_path(&root);
+        // SAFETY: a NUL-terminated host path and a null state.
+        assert_eq!(
+            unsafe { removefile(path.as_ptr(), std::ptr::null_mut(), 0) },
+            -1
+        );
+        assert_eq!(crate::errno::get(), libc::ENOTEMPTY);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn removefile_rejects_a_null_path() {
+        // SAFETY: a null path, which is rejected before it is read.
+        assert_eq!(
+            unsafe { removefile(std::ptr::null(), std::ptr::null_mut(), 0) },
+            -1
+        );
+        assert_eq!(crate::errno::get(), libc::EFAULT);
+    }
+
+    #[test]
+    fn removefile_rejects_non_null_state_and_unsupported_or_unknown_flags() {
+        let root = scratch("flags");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("keep");
+        std::fs::write(&file, b"ok").unwrap();
+        let path = c_path(&file);
+        let mut dummy = 0u8;
+        // Non-null state must be refused with ENOTSUP without touching the file.
+        assert_eq!(
+            unsafe { removefile(path.as_ptr(), (&raw mut dummy).cast(), 0) },
+            -1
+        );
+        assert_eq!(crate::errno::get(), libc::ENOTSUP);
+        assert!(file.exists());
+        // Known unsupported flags (e.g. 1-pass secure = 1<<4, cross-mount = 1<<7).
+        for unsupported in [1u32 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 8] {
+            assert_eq!(
+                unsafe { removefile(path.as_ptr(), std::ptr::null_mut(), unsupported) },
+                -1
+            );
+            assert_eq!(crate::errno::get(), libc::ENOTSUP);
+            assert!(file.exists());
+        }
+        // Unknown flag bits are rejected with EINVAL.
+        assert_eq!(
+            unsafe { removefile(path.as_ptr(), std::ptr::null_mut(), 1u32 << 31) },
+            -1
+        );
+        assert_eq!(crate::errno::get(), libc::EINVAL);
+        assert!(file.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn removefile_unlinks_a_directory_symlink_without_touching_its_target() {
+        let root = scratch("symlink");
+        let target = root.join("target");
+        let link = root.join("link");
+        let nested_dir = root.join("tree");
+        let nested_link = nested_dir.join("sublink");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("precious"), b"keep").unwrap();
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::os::unix::fs::symlink(&target, &nested_link).unwrap();
+
+        // Even with a trailing slash and REMOVEFILE_RECURSIVE, only the link goes.
+        let link_with_slash = CString::new(format!("{}/", link.display())).unwrap();
+        assert_eq!(
+            unsafe {
+                removefile(
+                    link_with_slash.as_ptr(),
+                    std::ptr::null_mut(),
+                    REMOVEFILE_RECURSIVE,
+                )
+            },
+            0
+        );
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(target.join("precious").exists());
+
+        // Recursive deletion of a parent containing a directory symlink also spares target.
+        let tree_path = c_path(&nested_dir);
+        assert_eq!(
+            unsafe {
+                removefile(
+                    tree_path.as_ptr(),
+                    std::ptr::null_mut(),
+                    REMOVEFILE_RECURSIVE,
+                )
+            },
+            0
+        );
+        assert!(!nested_dir.exists());
+        assert!(target.join("precious").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// A file with no holes has its data at the start and its only hole, the
     /// implicit one, at the end - whichever way the host numbers the two.

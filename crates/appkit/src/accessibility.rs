@@ -14,6 +14,9 @@ fn responds(receiver: Id, selector: Sel) -> bool {
     unsafe { objc::object::class_of(receiver) }.is_some_and(|c| c.method(selector).is_some())
 }
 
+/// `NSAccessibilityLayoutAreaRole`, published as data in `crate::STRING_GLOBALS`.
+pub const LAYOUT_AREA_ROLE: &str = "AXLayoutArea";
+
 /// `void NSAccessibilityPostNotification(id element, NSString *notification)`.
 pub extern "C" fn NSAccessibilityPostNotification(_element: Id, _notification: Id) {}
 

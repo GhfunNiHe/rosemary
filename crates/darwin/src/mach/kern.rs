@@ -22,6 +22,7 @@ pub const KERN_RIGHT_EXISTS: i32 = 21;
 pub const KERN_NOT_IN_SET: i32 = 23;
 pub const KERN_INVALID_OBJECT: i32 = 29;
 pub const KERN_TERMINATED: i32 = 37;
+pub const KERN_NOT_SUPPORTED: i32 = 46;
 pub const KERN_OPERATION_TIMED_OUT: i32 = 49;
 pub const KERN_INSUFFICIENT_BUFFER_SIZE: i32 = 52;
 
@@ -84,6 +85,7 @@ pub fn describe(code: i32) -> Option<&'static str> {
         KERN_NOT_IN_SET => "(os/kern) not in set",
         KERN_INVALID_OBJECT => "(os/kern) invalid object",
         KERN_TERMINATED => "(os/kern) terminated",
+        KERN_NOT_SUPPORTED => "(os/kern) not supported",
         KERN_OPERATION_TIMED_OUT => "(os/kern) operation timed out",
         MACH_SEND_INVALID_DEST => "(ipc/send) invalid destination port",
         MACH_SEND_TIMED_OUT => "(ipc/send) send timed out",
