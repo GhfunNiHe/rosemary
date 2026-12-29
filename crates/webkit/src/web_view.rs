@@ -552,6 +552,50 @@ unsafe extern "C" fn decide(block: *mut HostBlock<Decision>, policy: isize) {
     engine::unref(engine.api, decision);
 }
 
+/// `void (^)(WKNavigationActionPolicy, WKWebpagePreferences *)` for the
+/// newer navigation delegate selector.
+unsafe extern "C" fn decide_with_preferences(
+    block: *mut HostBlock<Decision>,
+    policy: isize,
+    preferences: Id,
+) {
+    if policy == 1
+        && !preferences.is_null()
+        // SAFETY: `preferences` is a `WKWebpagePreferences` handed to or
+        // returned by the navigation delegate.
+        && let Some(prefs) = unsafe { configuration::webpage_preferences(preferences) }
+        && !prefs.allows_content_javascript
+    {
+        // WebKitGTK has no per-navigation JavaScript disable on
+        // `webkit_policy_decision_use`, so honouring the delegate means
+        // refusing the navigation rather than loading it with scripting on.
+        // FIXME (ACCURACY): implement a per-navigation scripting override and
+        // allow instead of cancelling.
+        let context = unsafe { &(*block).context };
+        eprintln!(
+            "rosemary: webkit: refusing {} because allowsContentJavaScript=false cannot be honoured per navigation",
+            context.url
+        );
+        // SAFETY: the block `decision_handler` made; policy 0 cancels.
+        unsafe { decide(block, 0) };
+        return;
+    }
+    // SAFETY: the block `decision_handler` made.
+    unsafe { decide(block, policy) };
+}
+
+fn preferences_decision_handler(engine: &Engine, decision: Ptr, url: String) -> Id {
+    // SAFETY: a live decision; the reference is released in `decide`.
+    unsafe { (engine.api.g_object_ref)(decision) };
+    engine::host_block(
+        decide_with_preferences as *const std::ffi::c_void,
+        Decision {
+            decision: AtomicUsize::new(decision as usize),
+            url,
+        },
+    )
+}
+
 fn decision_handler(engine: &Engine, decision: Ptr, url: String) -> Id {
     // SAFETY: a live decision; the reference is released in `decide`.
     unsafe { (engine.api.g_object_ref)(decision) };
@@ -587,7 +631,9 @@ unsafe extern "C" fn decide_policy(gtk: Ptr, decision: Ptr, kind: c_int, data: P
     let api = engine.api;
     match kind {
         gtk::POLICY_DECISION_NAVIGATION_ACTION | gtk::POLICY_DECISION_NEW_WINDOW_ACTION => {
-            const SELECTOR: &str = "webView:decidePolicyForNavigationAction:decisionHandler:";
+            const SELECTOR: &str =
+                "webView:decidePolicyForNavigationAction:preferences:decisionHandler:";
+            const LEGACY: &str = "webView:decidePolicyForNavigationAction:decisionHandler:";
             // SAFETY: a navigation decision, with its action.
             let (action, url) = unsafe {
                 let action =
@@ -598,7 +644,10 @@ unsafe extern "C" fn decide_policy(gtk: Ptr, decision: Ptr, kind: c_int, data: P
             if engine::tracing() {
                 eprintln!("rosemary: webkit: navigation to {url}");
             }
-            if !engine::responds(view.navigation, SELECTOR) {
+            // Word only implements the newer form, which hands it the
+            // `WKWebpagePreferences` it may edit before allowing the load.
+            let uses_preferences = engine::responds(view.navigation, SELECTOR);
+            if !uses_preferences && !engine::responds(view.navigation, LEGACY) {
                 return 0;
             }
             // SAFETY: the action belongs to the decision, live for this call.
@@ -610,11 +659,20 @@ unsafe extern "C" fn decide_policy(gtk: Ptr, decision: Ptr, kind: c_int, data: P
                     kind == gtk::POLICY_DECISION_NEW_WINDOW_ACTION,
                 )
             };
-            let handler = decision_handler(engine, decision, url);
             // SAFETY: the delegate answers the selector, whose prototype this is.
             unsafe {
-                send!(view.navigation, "webView:decidePolicyForNavigationAction:decisionHandler:",
-                    view.object => Id, object => Id, handler => Id; ())
+                if uses_preferences {
+                    let handler = preferences_decision_handler(engine, decision, url);
+                    let preferences = objc::arc::autorelease(
+                        configuration::copy_webpage_preferences_of(view.configuration),
+                    );
+                    send!(view.navigation, "webView:decidePolicyForNavigationAction:preferences:decisionHandler:",
+                        view.object => Id, object => Id, preferences => Id, handler => Id; ())
+                } else {
+                    let handler = decision_handler(engine, decision, url);
+                    send!(view.navigation, "webView:decidePolicyForNavigationAction:decisionHandler:",
+                        view.object => Id, object => Id, handler => Id; ())
+                }
             };
             1
         }
