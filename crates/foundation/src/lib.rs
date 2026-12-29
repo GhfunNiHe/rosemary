@@ -14,6 +14,7 @@ pub mod bundle;
 pub mod calculate;
 mod cf_attributed_string;
 pub mod characterset;
+mod condition;
 mod constant;
 pub mod cookies;
 mod date_symbols;
@@ -28,6 +29,7 @@ pub mod filehandle;
 pub mod filemanager;
 pub mod formatter;
 pub mod geometry;
+mod hashtable;
 pub mod indexpath;
 pub mod indexset;
 pub mod json;
@@ -79,6 +81,8 @@ pub fn bootstrap() {
         indexpath::install();
         attributed_string::install();
         collections::install();
+        maptable::install();
+        hashtable::install();
         enumeration::install();
         transformer::install();
         decimal::install();
@@ -107,6 +111,7 @@ pub fn bootstrap() {
         timer::install();
         timezone::install();
         thread::install();
+        condition::install();
         operation::install();
         url::install();
         urlcomponents::install();
@@ -297,6 +302,8 @@ pub const CLASSES: &[&str] = &[
     "NSInputStream",
     "NSSet",
     "NSMutableSet",
+    "NSMapTable",
+    "NSHashTable",
     "NSDictionary",
     "NSMutableDictionary",
     "NSData",
@@ -334,6 +341,7 @@ pub const CLASSES: &[&str] = &[
     "NSTimeZone",
     "NSFormatter",
     "NSThread",
+    "NSCondition",
     "NSLock",
     "NSRecursiveLock",
     "NSOperation",
