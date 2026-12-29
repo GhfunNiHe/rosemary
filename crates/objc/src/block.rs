@@ -98,6 +98,10 @@ struct ByrefHelpers {
 fn latching_incr(flags: &AtomicI32) {
     let mut current = flags.load(Ordering::Relaxed);
     loop {
+        // A dying block is never resurrected by a late copy.
+        if current & flag::DEALLOCATING != 0 {
+            return;
+        }
         if current & flag::REFCOUNT_MASK == flag::REFCOUNT_MASK {
             return;
         }
@@ -271,6 +275,8 @@ pub fn release(block: Id) {
         return;
     }
     crate::debug::begin_deallocation(block as Id);
+    // The latch is set, so no weak load can retain the block from here on.
+    crate::arc::clear_weak_references(block as Id);
     // SAFETY: nothing holds a reference; the dispose helper is the compiler's
     // and undoes exactly what the copy helper did.
     unsafe {
@@ -279,6 +285,7 @@ pub fn release(block: Id) {
         {
             helper(block as *mut c_void);
         }
+        crate::arc::clear_dying_id(block as Id);
         if !crate::debug::finalized(block as Id) {
             crate::allocator::guest_free(block as *mut c_void);
         }
@@ -485,6 +492,79 @@ pub unsafe fn is_block(object: Id) -> bool {
     [&STACK_CLASS, &GLOBAL_CLASS, &MALLOC_CLASS]
         .iter()
         .any(|cell| cell.load(Ordering::Relaxed) == isa)
+}
+
+/// Whether a weak slot may hold `block`: a heap block, whose last release clears
+/// the slots, or a global one, which never dies. A stack block dies with its
+/// frame, silently.
+///
+/// # Safety
+///
+/// `block` must be a block literal.
+pub(crate) unsafe fn is_weak_target(block: Id) -> bool {
+    // SAFETY: the header is the first words of every block.
+    let flags = unsafe { (*(block as *const Block)).flags.load(Ordering::Relaxed) };
+    flags & (flag::NEEDS_FREE | flag::IS_GLOBAL) != 0
+}
+
+/// Add a reference to `block` unless its last release has happened, for a
+/// caller holding none of its own. Global blocks are not counted.
+///
+/// # Safety
+///
+/// `block` must be a block literal whose storage is kept allocated, as the weak
+/// table does until `clear_weak_references`.
+pub(crate) unsafe fn try_retain(block: Id) -> bool {
+    // SAFETY: the caller's obligation.
+    let flags = unsafe { &(*(block as *const Block)).flags };
+    if flags.load(Ordering::Relaxed) & flag::NEEDS_FREE == 0 {
+        return true;
+    }
+    flags
+        .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+            if current & flag::DEALLOCATING != 0 {
+                return None;
+            }
+            // Saturated: the count stops moving, as in `latching_incr`.
+            match current & flag::REFCOUNT_MASK == flag::REFCOUNT_MASK {
+                true => Some(current),
+                false => Some(current + 2),
+            }
+        })
+        .is_ok()
+}
+
+/// Copy a block if it is still live, atomically retaining heap blocks.
+///
+/// # Safety
+///
+/// block must be null or a block literal whose storage remains allocated
+/// while this function reads its header.
+pub(crate) unsafe fn copy_if_alive(block: Id) -> Option<Id> {
+    if block.is_null() {
+        return Some(block);
+    }
+    // SAFETY: the caller's obligation.
+    let flags = unsafe { (*(block as *const Block)).flags.load(Ordering::Relaxed) };
+    if flags & flag::NEEDS_FREE != 0 {
+        // SAFETY: the block storage is kept allocated by the caller.
+        return unsafe { try_retain(block) }.then_some(block);
+    }
+    if flags & flag::IS_GLOBAL != 0 {
+        return Some(block);
+    }
+    Some(copy(block))
+}
+
+/// Whether a heap block's last release has happened.
+///
+/// # Safety
+///
+/// As [`try_retain`].
+pub(crate) unsafe fn is_deallocating(block: Id) -> bool {
+    // SAFETY: the caller's obligation.
+    let flags = unsafe { (*(block as *const Block)).flags.load(Ordering::Acquire) };
+    flags & flag::NEEDS_FREE != 0 && flags & flag::DEALLOCATING != 0
 }
 
 unsafe extern "C" fn block_copy_message(receiver: Id, _sel: Sel) -> Id {
@@ -760,6 +840,67 @@ mod tests {
         crate::arc::release(captured);
     }
 
+    /// A heap block's dying identity survives its dispose helper and is cleared
+    /// before its storage is freed.
+    #[test]
+    fn heap_block_dying_id_is_cleared_after_dispose() {
+        static DISPOSED_IDS: std::sync::Mutex<Vec<(usize, u64)>> =
+            std::sync::Mutex::new(Vec::new());
+
+        unsafe extern "C" fn copy_helper(_destination: *mut c_void, _source: *const c_void) {}
+
+        unsafe extern "C" fn dispose_helper(block: *mut c_void) {
+            DISPOSED_IDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((block as usize, crate::arc::dying_id(block as Id)));
+        }
+
+        static HELPERS: DescriptorHelpers = DescriptorHelpers {
+            reserved: 0,
+            size: size_of::<Literal>(),
+            copy: Some(copy_helper),
+            dispose: Some(dispose_helper),
+        };
+
+        let stack = stack_block(std::ptr::null_mut(), &HELPERS);
+        let heap = copy(&stack as *const Literal as Id);
+        let address = heap as usize;
+        release(heap);
+
+        let disposed = DISPOSED_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        let observed = disposed
+            .iter()
+            .find(|(addr, _)| *addr == address)
+            .map(|(_, id)| *id);
+        assert!(observed.is_some(), "the dispose helper ran");
+        drop(disposed);
+        // If the identity had not been cleared, asking for it at the freed
+        // address would return the same id. Clean up the synthetic check.
+        let fresh = crate::arc::dying_id(address as Id);
+        crate::arc::clear_dying_id(address as Id);
+        assert_ne!(
+            fresh,
+            observed.unwrap(),
+            "a reused block address gets a fresh id"
+        );
+    }
+
+    #[test]
+    fn weak_heap_block_is_zeroed_on_its_last_release() {
+        let (descriptor, _, _) = descriptor!();
+        let stack = stack_block(std::ptr::null_mut(), descriptor);
+        let heap = copy(&stack as *const Literal as Id);
+        let mut weak: Id = std::ptr::null_mut();
+        assert_eq!(crate::arc::store_weak(&mut weak, heap), heap);
+
+        release(heap);
+
+        assert!(weak.is_null());
+        assert!(crate::arc::load_weak_retained(&mut weak).is_null());
+        crate::arc::destroy_weak(&mut weak);
+    }
+
     /// A global block is itself, copied or not, and releasing one does nothing -
     /// it is in `__DATA` and there is nothing to free.
     #[test]
@@ -794,6 +935,56 @@ mod tests {
         );
         crate::arc::release(heap);
         assert_eq!(disposals(), 1);
+    }
+
+    #[test]
+    fn arc_retain_if_alive_handles_every_block_kind() {
+        let (descriptor, _, _) = descriptor!();
+
+        let live_stack = stack_block(std::ptr::null_mut(), descriptor);
+        let live_heap = copy(&live_stack as *const Literal as Id);
+        // SAFETY: `live_heap` is a heap block this test owns.
+        assert_eq!(
+            unsafe { crate::arc::retain_if_alive(live_heap) },
+            Some(live_heap)
+        );
+        assert_eq!(
+            unsafe { (*(live_heap as *const Block)).flags.load(Ordering::SeqCst) }
+                & flag::REFCOUNT_MASK,
+            4
+        );
+        release(live_heap);
+        release(live_heap);
+
+        let dying_stack = stack_block(std::ptr::null_mut(), descriptor);
+        let dying_heap = copy(&dying_stack as *const Literal as Id);
+        unsafe {
+            (*(dying_heap as *mut Block))
+                .flags
+                .store(flag::NEEDS_FREE | flag::DEALLOCATING | 2, Ordering::SeqCst);
+        }
+        // SAFETY: `dying_heap` is still allocated; it is only flagged dying.
+        assert_eq!(unsafe { crate::arc::retain_if_alive(dying_heap) }, None);
+        unsafe {
+            (*(dying_heap as *mut Block))
+                .flags
+                .store(flag::NEEDS_FREE | 2, Ordering::SeqCst);
+        }
+        release(dying_heap);
+
+        let mut global = stack_block(std::ptr::null_mut(), descriptor);
+        global.isa = class_ptr(&GLOBAL_CLASS);
+        global.flags = flag::IS_GLOBAL;
+        let global = &global as *const Literal as Id;
+        // SAFETY: `global` is a block on this test's stack, still live here.
+        assert_eq!(unsafe { crate::arc::retain_if_alive(global) }, Some(global));
+
+        let stack = stack_block(std::ptr::null_mut(), descriptor);
+        // SAFETY: `stack` is a block on this test's stack, still live here.
+        let promoted = unsafe { crate::arc::retain_if_alive(&stack as *const Literal as Id) }
+            .expect("a stack block is copied");
+        assert_ne!(promoted, &stack as *const Literal as Id);
+        release(promoted);
     }
 
     /// A `__block` variable, with the two helpers the compiler gives one.

@@ -205,6 +205,22 @@ pub unsafe extern "C" fn objc_copyStruct(
     unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, size as usize) };
 }
 
+/// A synthesized getter reads the same ivar a setter writes. Lock both
+/// addresses in a stable order, taking a shared stripe just once.
+pub fn copy_cpp_object_atomic(dest: *mut c_void, src: *const c_void, copy: impl FnOnce()) {
+    use std::sync::Mutex;
+    const SHARDS: usize = 64;
+    static LOCKS: [Mutex<()>; SHARDS] = [const { Mutex::new(()) }; SHARDS];
+    let stripe = |address| crate::address::mix(address) as usize % SHARDS;
+    let mut indices = [stripe(dest as u64), stripe(src as u64)];
+    indices.sort_unstable();
+    let [first, second] = indices;
+    let _first = LOCKS[first].lock().unwrap_or_else(|e| e.into_inner());
+    let _second =
+        (first != second).then(|| LOCKS[second].lock().unwrap_or_else(|e| e.into_inner()));
+    copy();
+}
+
 /// `void (*)(void *dest, const void *src)`: a C++ copy assignment.
 type CopyHelper = unsafe extern "C" fn(*mut c_void, *const c_void);
 
@@ -225,34 +241,13 @@ pub unsafe extern "C" fn objc_copyCppObjectAtomic(
     crate::arc::sync_exit(lock);
 }
 
-/// `id (*objc_exception_preprocessor)(id exception)`.
-type ExceptionPreprocessor = unsafe extern "C" fn(Id) -> Id;
-
-unsafe extern "C" fn keep_exception(exception: Id) -> Id {
-    exception
-}
-
-/// One pointer, for the reason [`crate::api::DEFAULT_GET_CLASS_HOOK`] is.
-pub(crate) static DEFAULT_EXCEPTION_PREPROCESSOR: ExceptionPreprocessor = keep_exception;
-
-static PREPROCESSOR: std::sync::Mutex<ExceptionPreprocessor> =
-    std::sync::Mutex::new(DEFAULT_EXCEPTION_PREPROCESSOR);
-
-/// Install what sees every exception as it is thrown, answering with what did.
-pub unsafe extern "C" fn objc_setExceptionPreprocessor(
-    preprocessor: ExceptionPreprocessor,
-) -> ExceptionPreprocessor {
-    let mut installed = PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
-    std::mem::replace(&mut *installed, preprocessor)
-}
-
 /// The exception to throw for `exception`, once the preprocessor has seen it.
 ///
 /// # Safety
 ///
 /// `exception` is a live object about to be thrown.
 pub unsafe fn preprocess_exception(exception: Id) -> Id {
-    let preprocessor = *PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    let preprocessor = crate::api::exception_preprocessor();
     // SAFETY: a preprocessor, given what one takes.
     unsafe { preprocessor(exception) }
 }

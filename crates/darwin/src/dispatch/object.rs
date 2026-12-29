@@ -44,6 +44,7 @@ impl Header {
     pub fn new(kind: Kind) -> Header {
         objc::arc::set_os_object_refcount(objc::arc::OsObjectRefcount {
             retain: |object| retain(object as u64),
+            try_retain: arc_try_retain,
             // SAFETY: ARC releases only what it holds a reference to.
             release: |object| unsafe { release(object as u64) },
             count: |object| retain_count(object as u64),
@@ -111,6 +112,24 @@ pub fn retain(handle: u64) {
     {
         h.refs.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+pub unsafe fn try_retain(handle: u64) -> bool {
+    let Some(h) = (unsafe { header(handle) }) else {
+        return false;
+    };
+    if h.global.load(Ordering::Acquire) {
+        return true;
+    }
+    h.refs
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            n.checked_add(1).filter(|_| n > 0)
+        })
+        .is_ok()
+}
+
+unsafe fn arc_try_retain(object: objc::object::Id) -> bool {
+    unsafe { try_retain(object as u64) }
 }
 
 /// The reference count, as `-retainCount` reports it.

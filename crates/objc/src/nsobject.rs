@@ -193,6 +193,12 @@ fn install_proxy() {
         c"@24@0:8^v16",
     );
     add(meta, "class", class_of_class as Imp, c"#16@0:8");
+    add(
+        meta,
+        "isSubclassOfClass:",
+        is_subclass_of_class as Imp,
+        c"B24@0:8#16",
+    );
     add(meta, "initialize", initialize as Imp, c"v16@0:8");
     add(meta, "load", initialize as Imp, c"v16@0:8");
     add(meta, "respondsToSelector:", responds as Imp, c"B24@0:8:16");
@@ -287,9 +293,9 @@ unsafe fn send1(receiver: Id, sel: Sel, argument: *mut c_void) -> Id {
 
 /// `+alloc` is `[self allocWithZone:nil]`, and not a shortcut to the allocator.
 ///
-/// A class that overrides `+allocWithZone:` - which is how a C++ ivar
-/// constructor gets to run, see `rosemary`'s `objc::cxxivars` - must be the one
-/// that allocates.
+/// A class that overrides `+allocWithZone:` must be the one that allocates. Its
+/// `.cxx_construct`s run in `create_instance`, so whichever allocator it ends
+/// in constructs the instance exactly once.
 unsafe extern "C" fn alloc(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: `+alloc`'s receiver is the class, and `+allocWithZone:` takes one
     // pointer and returns an object.
@@ -364,12 +370,25 @@ unsafe extern "C" fn superclass(receiver: Id, _sel: Sel) -> Id {
         .map_or(std::ptr::null_mut(), |c| crate::class::ptr(c) as Id)
 }
 
-/// `+isSubclassOfClass:`, which a class answers yes to for itself.
+/// `+isSubclassOfClass:`: whether the receiving class is `class` or descends
+/// from it. The receiver is a class object; its `isa` is a metaclass, whose own
+/// superclass chain would answer the wrong question (a root metaclass inherits
+/// from the root *class*), so the class pointer itself is the start of the
+/// chain to walk.
+///
+/// # Safety
+///
+/// `receiver` must be a class pointer and `class` a class pointer or null.
 unsafe extern "C" fn is_subclass_of(receiver: Id, _sel: Sel, class: Id) -> bool {
-    // SAFETY: a class.
-    unsafe { as_class(receiver) }
-        .chain()
-        .any(|c| std::ptr::eq(crate::class::ptr(c), class as *const Class))
+    // SAFETY: a class pointer, or null for a class-message receiver gone wrong.
+    let Some(mine) = (unsafe { crate::class::from_ptr(receiver as *const Class) }) else {
+        return false;
+    };
+    // SAFETY: a class pointer this runtime produced, or null.
+    let Some(theirs) = (unsafe { crate::class::from_ptr(class as *const Class) }) else {
+        return false;
+    };
+    mine.chain().any(|c| std::ptr::eq(c, theirs))
 }
 
 unsafe extern "C" fn instance_superclass(receiver: Id, _sel: Sel) -> Id {
@@ -377,6 +396,11 @@ unsafe extern "C" fn instance_superclass(receiver: Id, _sel: Sel) -> Id {
     unsafe { crate::object::class_of(receiver) }
         .and_then(|c| c.superclass())
         .map_or(std::ptr::null_mut(), |c| crate::class::ptr(c) as Id)
+}
+
+/// `NSProxy`'s `+isSubclassOfClass:`, sharing NSObject's safe implementation.
+unsafe extern "C" fn is_subclass_of_class(receiver: Id, sel: Sel, class: Id) -> bool {
+    unsafe { is_subclass_of(receiver, sel, class) }
 }
 
 unsafe extern "C" fn is_equal(receiver: Id, _sel: Sel, other: Id) -> bool {
@@ -647,39 +671,152 @@ mod tests {
         assert_eq!(DESTRUCTED.with(|d| d.borrow().clone()), ["derived", "base"]);
     }
 
+    thread_local! {
+        static CONSTRUCTED: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn construct_base(receiver: Id, _sel: Sel) -> Id {
+        CONSTRUCTED.with(|c| c.borrow_mut().push("base"));
+        receiver
+    }
+
+    unsafe extern "C" fn construct_derived(receiver: Id, _sel: Sel) -> Id {
+        CONSTRUCTED.with(|c| c.borrow_mut().push("derived"));
+        receiver
+    }
+
+    unsafe extern "C" fn construct_failing(_receiver: Id, _sel: Sel) -> Id {
+        std::ptr::null_mut()
+    }
+
+    /// A base and a derived class with a `.cxx_construct` each, and a middle
+    /// class between them with none.
+    fn constructible_chain(prefix: &str) -> &'static crate::class::Class {
+        crate::bootstrap();
+        let nsobject = crate::class::lookup(c"NSObject").expect("NSObject");
+        let construct = sel::get(".cxx_construct");
+        let name = |part: &str| std::ffi::CString::new(format!("{prefix}{part}")).unwrap();
+        let base =
+            crate::class::allocate_pair(Some(nsobject), &name("Base"), 0).expect("a fresh name");
+        assert!(base.add_method(construct, construct_base as Imp, c"@16@0:8"));
+        crate::class::register_pair(base);
+        let middle =
+            crate::class::allocate_pair(Some(base), &name("Middle"), 0).expect("a fresh name");
+        crate::class::register_pair(middle);
+        let derived =
+            crate::class::allocate_pair(Some(middle), &name("Derived"), 0).expect("a fresh name");
+        assert!(derived.add_method(construct, construct_derived as Imp, c"@16@0:8"));
+        crate::class::register_pair(derived);
+        derived
+    }
+
+    /// `+alloc` reaches `class_createInstance`'s path, which constructs each
+    /// class's own `.cxx_construct` once, root-first.
+    #[test]
+    fn allocating_runs_each_cxx_construct_root_first_once() {
+        let derived = constructible_chain("RosemaryConstructOrder");
+        let class: Id = crate::class::ptr(derived).cast();
+        let object = send(class, "alloc", std::ptr::null());
+        assert!(!object.is_null());
+        assert_eq!(
+            CONSTRUCTED.with(|c| c.borrow().clone()),
+            ["base", "derived"]
+        );
+    }
+
+    /// A copy takes its fields from the original, so nothing constructs them.
+    #[test]
+    fn an_unconstructed_instance_skips_cxx_construct() {
+        let derived = constructible_chain("RosemaryConstructSkipped");
+        assert!(!crate::object::create_instance_unconstructed(derived, 0).is_null());
+        assert!(CONSTRUCTED.with(|c| c.borrow().is_empty()));
+    }
+
+    #[test]
+    fn a_cxx_construct_answering_nil_fails_the_allocation() {
+        crate::bootstrap();
+        let nsobject = crate::class::lookup(c"NSObject").expect("NSObject");
+        let class = crate::class::allocate_pair(Some(nsobject), c"RosemaryConstructFails", 0)
+            .expect("a fresh name");
+        assert!(class.add_method(
+            sel::get(".cxx_construct"),
+            construct_failing as Imp,
+            c"@16@0:8"
+        ));
+        crate::class::register_pair(class);
+        assert!(crate::object::create_instance(class, 0).is_null());
+    }
+
+    /// `+isSubclassOfClass:` is a class method, so it must walk the receiver's
+    /// class chain rather than its metaclass's: a root metaclass's superclass
+    /// is the root class, which would make unrelated classes compare equal if
+    /// the metaclass chain were used.
+    #[test]
+    fn a_class_knows_its_subclasses_and_not_its_siblings() {
+        crate::bootstrap();
+        let nsobject = crate::class::lookup(c"NSObject").expect("NSObject");
+        let base = crate::class::allocate_pair(Some(nsobject), c"RosemarySubclassBase", 0)
+            .expect("a fresh name");
+        crate::class::register_pair(base);
+        let derived = crate::class::allocate_pair(Some(base), c"RosemarySubclassDerived", 0)
+            .expect("a fresh name");
+        crate::class::register_pair(derived);
+        let sibling = crate::class::allocate_pair(Some(nsobject), c"RosemarySubclassSibling", 0)
+            .expect("a fresh name");
+        crate::class::register_pair(sibling);
+
+        // SAFETY: all three are class pointers, and `+isSubclassOfClass:` is
+        // `bool (Class, SEL, Class)`.
+        unsafe {
+            let ask = |receiver: &'static Class, candidate: &'static Class| -> bool {
+                let meta = receiver.metaclass();
+                let imp = crate::class::method_implementation(meta, sel::get("isSubclassOfClass:"));
+                assert!(!imp.is_null(), "NSObject answers +isSubclassOfClass:");
+                let f: unsafe extern "C" fn(Id, Sel, Id) -> bool = std::mem::transmute(imp);
+                f(
+                    crate::class::ptr(receiver) as Id,
+                    sel::get("isSubclassOfClass:"),
+                    crate::class::ptr(candidate) as Id,
+                )
+            };
+            assert!(ask(derived, derived));
+            assert!(ask(derived, base));
+            assert!(ask(derived, nsobject));
+            assert!(!ask(base, derived));
+            assert!(!ask(derived, sibling));
+            assert!(!ask(
+                derived,
+                crate::class::lookup(c"NSProxy").expect("NSProxy")
+            ));
+
+            // The same class method works on the other root's metaclass.
+            let proxy = crate::class::lookup(c"NSProxy").expect("NSProxy");
+            let proxy_child =
+                crate::class::allocate_pair(Some(proxy), c"RosemarySubclassProxyChild", 0)
+                    .expect("a fresh name");
+            crate::class::register_pair(proxy_child);
+            assert!(ask(proxy_child, proxy));
+            assert!(!ask(proxy_child, base));
+        }
+    }
+
     /// Allocated by the host and by `+alloc` alike.
     #[test]
     fn an_instance_has_its_cxx_ivars_constructed_once_from_the_root_down() {
-        thread_local!(static CONSTRUCTED: std::cell::RefCell<Vec<&'static str>> =
-            const { std::cell::RefCell::new(Vec::new()) });
-        unsafe extern "C" fn base(receiver: Id, _sel: Sel) -> Id {
-            CONSTRUCTED.with(|c| c.borrow_mut().push("base"));
-            receiver
-        }
-        unsafe extern "C" fn derived(receiver: Id, _sel: Sel) -> Id {
-            CONSTRUCTED.with(|c| c.borrow_mut().push("derived"));
-            receiver
-        }
-        let construct = sel::get(".cxx_construct");
-        let root = crate::class::lookup(c"NSObject").expect("NSObject");
-        let mut class = root;
-        for (name, imp) in [
-            (c"RosemaryConstructBase", Some(base as Imp)),
-            (c"RosemaryConstructMiddle", None),
-            (c"RosemaryConstructDerived", Some(derived as Imp)),
-        ] {
-            class = crate::class::allocate_pair(Some(class), name, 0).expect("a fresh name");
-            if let Some(imp) = imp {
-                assert!(class.add_method(construct, imp, c"@16@0:8"));
-            }
-            crate::class::register_pair(class);
-        }
-
-        crate::object::create_instance(class, 0);
-        assert_eq!(CONSTRUCTED.take(), ["base", "derived"]);
+        let derived = constructible_chain("RosemaryConstructBoth");
+        assert!(!crate::object::create_instance(derived, 0).is_null());
+        assert_eq!(
+            CONSTRUCTED.with(|c| c.borrow().clone()),
+            ["base", "derived"]
+        );
+        CONSTRUCTED.with(|c| c.borrow_mut().clear());
         // SAFETY: a registered class, whose `+alloc` is `NSObject`'s.
-        unsafe { alloc(crate::class::ptr(class) as Id, sel::get("alloc")) };
-        assert_eq!(CONSTRUCTED.take(), ["base", "derived"]);
+        unsafe { alloc(crate::class::ptr(derived) as Id, sel::get("alloc")) };
+        assert_eq!(
+            CONSTRUCTED.with(|c| c.borrow().clone()),
+            ["base", "derived"]
+        );
     }
 
     #[test]
@@ -791,6 +928,130 @@ mod tests {
         assert_eq!(
             INITIALIZED.with(|i| i.borrow().clone()),
             ["RosemaryInitBase", "RosemaryInitDerived"]
+        );
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The value held by an object's association, so its release is observable
+    /// after the object itself is gone.
+    static ASSOC_VALUE: AtomicUsize = AtomicUsize::new(0);
+    static ASSOC_KEY: u8 = 0;
+
+    thread_local! {
+        static WEAK_SLOT: std::cell::Cell<Id> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+        static ROLLBACK_ORDER: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn rb_construct_a(obj: Id, _sel: Sel) -> Id {
+        ROLLBACK_ORDER.with_borrow_mut(|order| order.push("construct A"));
+        obj
+    }
+
+    unsafe extern "C" fn rb_construct_b(obj: Id, _sel: Sel) -> Id {
+        ROLLBACK_ORDER.with_borrow_mut(|order| order.push("construct B"));
+        // A weak reference to the object under construction, and an owned
+        // association, both of which the failure path must drop.
+        let slot = WEAK_SLOT.with(|slot| slot.as_ptr());
+        // SAFETY: `slot` is this thread's own word.
+        crate::arc::store_weak(slot, obj);
+        let value = ASSOC_VALUE.load(Ordering::SeqCst) as Id;
+        // `ASSOC_KEY` is a static whose address is a stable association key.
+        crate::arc::set_associated_with_policy(
+            obj,
+            (&raw const ASSOC_KEY).cast(),
+            value,
+            crate::arc::OBJC_ASSOCIATION_RETAIN,
+        );
+        obj
+    }
+
+    unsafe extern "C" fn rb_construct_c_fails(_obj: Id, _sel: Sel) -> Id {
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn rb_destruct_a(_obj: Id, _sel: Sel) {
+        ROLLBACK_ORDER.with_borrow_mut(|order| order.push("destruct A"));
+    }
+
+    unsafe extern "C" fn rb_destruct_b(_obj: Id, _sel: Sel) {
+        ROLLBACK_ORDER.with_borrow_mut(|order| order.push("destruct B"));
+    }
+
+    /// The scenario, run in a child with hardening on so the failure path's
+    /// finalization is actually asserted.
+    fn rollback_child() {
+        crate::debug::enable();
+        crate::bootstrap();
+        ROLLBACK_ORDER.with_borrow_mut(|order| order.clear());
+        let nsobject = crate::class::lookup(c"NSObject").expect("NSObject");
+        let construct = sel::get(".cxx_construct");
+        let destruct = sel::get(".cxx_destruct");
+        let a = crate::class::allocate_pair(Some(nsobject), c"RosemaryRollbackA", 0).expect("A");
+        assert!(a.add_method(construct, rb_construct_a as Imp, c"@16@0:8"));
+        assert!(a.add_method(destruct, rb_destruct_a as Imp, c"v16@0:8"));
+        crate::class::register_pair(a);
+        let b = crate::class::allocate_pair(Some(a), c"RosemaryRollbackB", 0).expect("B");
+        assert!(b.add_method(construct, rb_construct_b as Imp, c"@16@0:8"));
+        assert!(b.add_method(destruct, rb_destruct_b as Imp, c"v16@0:8"));
+        crate::class::register_pair(b);
+        let c = crate::class::allocate_pair(Some(b), c"RosemaryRollbackC", 0).expect("C");
+        assert!(c.add_method(construct, rb_construct_c_fails as Imp, c"@16@0:8"));
+        crate::class::register_pair(c);
+
+        // A retain-counted value the association owns, and a zeroed weak slot.
+        let value = crate::object::create_instance(nsobject, 0);
+        assert!(!value.is_null());
+        ASSOC_VALUE.store(value as usize, Ordering::SeqCst);
+        WEAK_SLOT.with(|slot| slot.set(std::ptr::null_mut()));
+
+        let object = crate::object::create_instance(c, 0);
+        assert!(
+            object.is_null(),
+            "a failing .cxx_construct fails the allocation"
+        );
+        assert_eq!(
+            ROLLBACK_ORDER.with_borrow(Clone::clone),
+            ["construct A", "construct B", "destruct B", "destruct A"],
+            "constructed ancestors are destroyed nearest-first"
+        );
+        assert_eq!(
+            WEAK_SLOT.with(|slot| slot.get()),
+            std::ptr::null_mut(),
+            "the weak slot is cleared"
+        );
+        assert_eq!(
+            crate::arc::retain_count(value),
+            1,
+            "the association released its value"
+        );
+        crate::arc::release(value);
+    }
+
+    /// A three-level chain whose `C` constructor fails: the already-built `B`
+    /// and `A` are destroyed in that order, the weak slot and association are
+    /// dropped, the allocation answers nil, and hardening does not abort.
+    #[test]
+    fn failed_construction_rolls_back_and_does_not_abort_under_debug() {
+        if std::env::var("ROSEMARY_OBJC_ROLLBACK_TEST").is_ok() {
+            rollback_child();
+            return;
+        }
+        let executable = std::env::current_exe().expect("current test executable");
+        let output = std::process::Command::new(&executable)
+            .args([
+                "--exact",
+                "nsobject::tests::failed_construction_rolls_back_and_does_not_abort_under_debug",
+                "--nocapture",
+            ])
+            .env("ROSEMARY_OBJC_ROLLBACK_TEST", "1")
+            .output()
+            .expect("run rollback child");
+        assert!(
+            output.status.success(),
+            "child aborted: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

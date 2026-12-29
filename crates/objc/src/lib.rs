@@ -146,8 +146,8 @@ exports::exports! {
         "objc_setHook_lazyClassNamer" => api::objc_setHook_lazyClassNamer,
         "_objc_realizeClassFromSwift" => api::_objc_realizeClassFromSwift,
         "objc_readClassPair" => api::objc_readClassPair,
-        "objc_autoreleasePoolPush" => api::objc_autoreleasePoolPush,
-        "objc_autoreleasePoolPop" => api::objc_autoreleasePoolPop,
+        "objc_autoreleasePoolPush" | "_objc_autoreleasePoolPush" => api::objc_autoreleasePoolPush,
+        "objc_autoreleasePoolPop" | "_objc_autoreleasePoolPop" => api::objc_autoreleasePoolPop,
         "objc_autoreleaseReturnValue" => api::objc_autoreleaseReturnValue,
         "objc_retainAutorelease" => api::objc_retainAutorelease,
         "objc_retainAutoreleaseReturnValue" => api::objc_retainAutoreleaseReturnValue,
@@ -183,10 +183,10 @@ exports::exports! {
         "objc_setProperty_nonatomic_copy" => shorthand::objc_setProperty_nonatomic_copy,
         "objc_copyStruct" => shorthand::objc_copyStruct,
         "objc_copyCppObjectAtomic" => shorthand::objc_copyCppObjectAtomic,
-        "objc_setExceptionPreprocessor" => shorthand::objc_setExceptionPreprocessor,
         "objc_retainBlock" => shorthand::objc_retainBlock,
         "objc_enumerationMutation" => shorthand::objc_enumerationMutation,
         "objc_setEnumerationMutationHandler" => shorthand::objc_setEnumerationMutationHandler,
+        "objc_setExceptionPreprocessor" => api::objc_setExceptionPreprocessor,
         "objc_terminate" => shorthand::objc_terminate,
         "objc_msgSend" => msg::entry() as usize as u64,
         "objc_msgSendSuper" => msg::entry_super() as usize as u64,
@@ -239,14 +239,14 @@ static EMPTY_CACHE: ObjcCache = ObjcCache {
 /// system's libobjc owns too.
 pub const ROOT_CLASSES: &[&str] = &["NSObject", "Protocol"];
 
-/// The hooks each `objc_setHook_*` chain starts with, by the private name a
+/// The hooks each runtime chain starts with, by the private name a
 /// guest that is handed one as the hook it replaced calls it through. Two may
 /// share an address, folded as identical code; their signatures agree.
 pub fn default_hooks() -> [(&'static str, u64); 4] {
     [
         (
             "rosemary_objc_default_exception_preprocessor",
-            shorthand::DEFAULT_EXCEPTION_PREPROCESSOR as *const () as u64,
+            api::DEFAULT_EXCEPTION_PREPROCESSOR as *const () as u64,
         ),
         (
             "rosemary_objc_default_getClass_hook",
@@ -295,6 +295,39 @@ pub fn class_data() -> Vec<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The macOS 13+ libobjc symbols Office imports must all resolve as bare
+    /// C names; the loader turns each into the Mach-O `_`-prefixed spelling.
+    #[test]
+    fn macos_13_runtime_symbols_are_exported() {
+        for name in [
+            "objc_claimAutoreleasedReturnValue",
+            "objc_setExceptionPreprocessor",
+            "method_getName",
+            "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop",
+        ] {
+            assert!(names().contains(&name), "not listed: {name}");
+            assert!(symbol(name).is_some(), "not resolved: {name}");
+        }
+        // The private `_objc_*` pool spellings are aliases, not bare C names;
+        // they are accepted by the loader as extra Mach-O spellings as well.
+        assert_eq!(
+            symbol("_objc_autoreleasePoolPush"),
+            symbol("objc_autoreleasePoolPush")
+        );
+        assert_eq!(
+            symbol("_objc_autoreleasePoolPop"),
+            symbol("objc_autoreleasePoolPop")
+        );
+        // Published Mach-O spellings: the exports macro adds one leading `_`,
+        // so the `_objc_*` aliases above publish the double-underscore names.
+        let mut published = exports::Recording::default();
+        provide(&mut published);
+        for name in ["__objc_autoreleasePoolPush", "__objc_autoreleasePoolPop"] {
+            assert!(published.symbols().contains(&name), "not published: {name}");
+        }
+    }
 
     #[test]
     fn only_a_class_itself_is_known() {
