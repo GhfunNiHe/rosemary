@@ -28,6 +28,7 @@ mod cell;
 pub mod cgcontext;
 pub mod cgevent;
 pub mod cgfont;
+pub mod cggradient;
 pub mod cgpaint;
 pub mod cgpath;
 pub mod cgpdf;
@@ -484,7 +485,7 @@ mod drawing {
                 "CGDataConsumerCreateWithCFData" => crate::graphics::CGDataConsumerCreateWithCFData,
                 "CGRectMakeWithDictionaryRepresentation" => crate::geometry::CGRectMakeWithDictionaryRepresentation,
             }
-            groups { crate::cgpdf }
+            groups { crate::cggradient, crate::cgpdf }
         }
     }
 
