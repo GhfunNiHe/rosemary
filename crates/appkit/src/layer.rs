@@ -36,6 +36,9 @@ pub struct Layer {
     /// `-needsDisplayOnBoundsChange`.
     needs_display_on_bounds_change: u8,
     autoresizing_mask: u32,
+    /// Monotonic counter incremented on every bounds change to abandon
+    /// superseded outer geometry updates after reentrant resizes.
+    geometry_gen: u64,
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Layer>();
@@ -200,33 +203,59 @@ pub(crate) fn set_bounds_of(layer: Id, bounds: NSRect) {
 /// program that sizes what it draws by `-[CALayer frame]`.
 pub(crate) fn set_geometry_of(layer: Id, bounds: NSRect, frame: NSRect) {
     if is_layer(layer) {
-        store_bounds(layer, bounds);
-        crate::coreanimation::set_position_for_frame(layer, frame);
+        struct Guard(Id);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                objc::arc::release(self.0);
+            }
+        }
+        let _held = Guard(objc::arc::retain(layer));
+        let owner = layer_of(layer).view;
+        let generation = store_bounds(layer, bounds);
+        let current = layer_of(layer);
+        if current.geometry_gen == generation && current.view == owner && current.bounds == bounds {
+            crate::coreanimation::set_position_for_frame(layer, frame);
+        }
     }
 }
 
 /// Set `-bounds`, and ask for display when the layer was told to on a change.
-fn store_bounds(receiver: Id, bounds: NSRect) {
-    let layer = layer_of(receiver);
-    let old = std::mem::replace(&mut layer.bounds, bounds);
-    let changed = old != bounds;
+fn store_bounds(receiver: Id, bounds: NSRect) -> u64 {
+    struct Guard(Id);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            objc::arc::release(self.0);
+        }
+    }
+    let _held = Guard(objc::arc::retain(receiver));
+    let (old, changed, generation) = {
+        let layer = layer_of(receiver);
+        layer.geometry_gen = layer.geometry_gen.wrapping_add(1);
+        let old = std::mem::replace(&mut layer.bounds, bounds);
+        (old, old != bounds, layer.geometry_gen)
+    };
     if changed {
         invalidate_layout(receiver);
     }
     if old.size != bounds.size {
-        // SAFETY: `-resizeSublayersWithOldSize:` is `void (id, SEL, CGSize)`.
-        unsafe {
+        // SAFETY: `-resizeSublayersWithOldSize:` is `void (id, SEL, CGSize)`,
+        // and `receiver` is retained across the guest dispatch with no borrow held.
+        darwin::call_as_darwin!(unsafe {
             objc::msg_send!(
                 receiver,
                 objc::sel::get("resizeSublayersWithOldSize:"),
                 old.size => NSSize; ()
             );
+        });
+    }
+    if changed {
+        let current = layer_of(receiver);
+        if current.geometry_gen == generation && current.needs_display_on_bounds_change != 0 {
+            // SAFETY: a retained layer of this crate's.
+            unsafe { set_needs_display(receiver, objc::sel::get("setNeedsDisplay")) };
         }
     }
-    if changed && layer.needs_display_on_bounds_change != 0 {
-        // SAFETY: a layer of this crate's.
-        unsafe { set_needs_display(receiver, objc::sel::get("setNeedsDisplay")) };
-    }
+    generation
 }
 
 pub(crate) fn set_masks_to_bounds_of(layer: Id, masks: bool) {
@@ -815,14 +844,18 @@ pub(crate) fn install() {
         "setAllowsNextDrawableTimeout:" => set_allows_next_drawable_timeout, c"v20@0:8c16";
         "allowsNextDrawableTimeout" => allows_next_drawable_timeout, c"c16@0:8";
         // FIXME (ACCURACY): presentation never joins a Core Animation
-        // transaction; the flag only reads back.
+        // transaction. The flag only reads back.
         "presentsWithTransaction" => crate::props::get_bool, c"c16@0:8";
         "setPresentsWithTransaction:" => crate::props::set_bool, c"v20@0:8c16";
         // Every drawable is presented in the colour space it was drawn in.
         "setColorspace:" => ignore_object, c"v24@0:8^{CGColorSpace=}16";
-        // FIXME (ACCURACY): presentation is SDR only. SDL sets this on every
-        // swapchain, and to YES only for an HDR composition it asked for.
+        "colorspace" => return_nil, c"^{CGColorSpace=}16@0:8";
+        // FIXME (ACCURACY): presentation is SDR only. SDL and Unity set these
+        // on every swapchain (typically NO / nil for SDR).
         "setWantsExtendedDynamicRangeContent:" => ignore_flag, c"v20@0:8c16";
+        "wantsExtendedDynamicRangeContent" => return_no, c"c16@0:8";
+        "setEDRMetadata:" => ignore_object, c"v24@0:8@16";
+        "EDRMetadata" => return_nil, c"@16@0:8";
         // Every display here is shown standard range, so neither changes a
         // pixel; both read back.
         "preferredDynamicRange" => crate::props::get_object, c"@16@0:8";
@@ -837,6 +870,14 @@ unsafe extern "C" fn ignore_object(_receiver: Id, _sel: Sel, _value: Id) {}
 unsafe extern "C" fn ignore_flag(_receiver: Id, _sel: Sel, _value: u8) {}
 
 unsafe extern "C" fn ignore_integer(_receiver: Id, _sel: Sel, _value: u32) {}
+
+unsafe extern "C" fn return_no(_receiver: Id, _sel: Sel) -> u8 {
+    0
+}
+
+unsafe extern "C" fn return_nil(_receiver: Id, _sel: Sel) -> Id {
+    std::ptr::null_mut()
+}
 
 #[cfg(test)]
 mod tests {

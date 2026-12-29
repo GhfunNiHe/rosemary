@@ -56,6 +56,10 @@ pub struct View {
     /// `-setBoundsOrigin:`: where the view's own coordinates start, which is
     /// how a clip view scrolls its document. The bounds' size is the frame's.
     bounds_origin: NSPoint,
+    /// Generation stamped when this view commits a window transition so
+    /// post-commit reparenting inside the same window preserves `didMoveToWindow`
+    /// while moving to another window suppresses stale delivery.
+    window_move_gen: u64,
 }
 
 /// The bits of [`View::layer_backing`]: the view asked for a layer, and the
@@ -1565,39 +1569,52 @@ fn notify_metal_scene(view: Id) {
 /// bounds - which is what `-setPostsBoundsChangedNotifications:` asks for -
 /// would otherwise never hear that the view resized.
 fn note_geometry_change(receiver: Id, before: NSRect) {
-    let view = view_of(receiver);
-    if view.frame == before {
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
+    let (changed, size_changed) = {
+        let view = view_of(receiver);
+        (view.frame != before, view.frame.size != before.size)
+    };
+    if !changed {
         return;
     }
-    if view.frame.size != before.size {
+    if size_changed {
+        let new_size = view_of(receiver).frame.size;
+        let _baseline_guard = enter_resize_baseline(receiver, before.size, new_size);
         // Sent, as AppKit sends it: a split view lays its panes out here, and
         // a guest's override is how it lays out its own.
         // SAFETY: `void (id, SEL, NSSize)`, which every view answers.
-        unsafe {
+        darwin::call_as_darwin!(unsafe {
             let f: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
             f(
                 receiver,
                 objc::sel::get("resizeSubviewsWithOldSize:"),
                 before.size,
             );
-        }
+        });
     }
     // AppKit keeps a view's layer where the view is.
-    let layer = view_of(receiver).layer;
-    if !layer.is_null() {
-        crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
+    let layer = Retained::new(view_of(receiver).layer);
+    if let Some(layer) = layer {
+        crate::layer::set_geometry_of(layer.id(), bounds_of(receiver), view_of(receiver).frame);
     }
     crate::layout::solve();
-    let view = view_of(receiver);
-    let quiet = view.quiet;
-    if quiet & POSTS_FRAME == 0 {
+    let post_frame = view_of(receiver).quiet & POSTS_FRAME == 0;
+    if post_frame {
         foundation::notification::post(FRAME_DID_CHANGE, receiver, std::ptr::null_mut());
     }
-    if quiet & POSTS_BOUNDS == 0 && view.frame.size != before.size {
+    // Re-read view state after the frame notification: an observer may have
+    // mutated or detached `receiver`, which `_held` keeps alive through this fn.
+    let (post_bounds, current_size) = {
+        let view = view_of(receiver);
+        (view.quiet & POSTS_BOUNDS == 0, view.frame.size)
+    };
+    if size_changed && post_bounds && current_size != before.size {
         foundation::notification::post(BOUNDS_DID_CHANGE, receiver, std::ptr::null_mut());
     }
     // Moving or resizing the focused editor also moves the host IME UI.
-    // SAFETY: `receiver` is the live view whose geometry changed.
+    // SAFETY: `receiver` is retained alive by `_held`.
     unsafe { crate::window::refresh_text_input_area_for(receiver) };
     notify_metal_scene(receiver);
 }
@@ -1616,26 +1633,243 @@ fn note_geometry_change(receiver: Id, before: NSRect) {
 /// Each subview is *sent* `-resizeWithOldSuperviewSize:` rather than having its
 /// frame written here, because that is the method AppKit documents as the one a
 /// view overrides to lay itself out - so a guest's override has to be what runs.
-pub(crate) fn resize_subviews(receiver: Id, old: NSSize) {
-    let view = view_of(receiver);
-    if view.does_not_autoresize_subviews != 0 || view.subviews.is_null() {
+struct ResizeState {
+    baseline_depth: usize,
+    loop_active: bool,
+    dirty: bool,
+    cap_exhausted: bool,
+    default_old: NSSize,
+    child_baselines: HashMap<usize, NSSize>,
+}
+
+fn resize_states() -> &'static Mutex<HashMap<usize, ResizeState>> {
+    static STATES: std::sync::OnceLock<Mutex<HashMap<usize, ResizeState>>> =
+        std::sync::OnceLock::new();
+    STATES.get_or_init(Default::default)
+}
+
+fn forget_resize_state(view: Id) {
+    if view.is_null() {
         return;
     }
-    let list = view.subviews;
-    // SAFETY: an array this module made and only ever fills with views.
-    let Some(array) = (unsafe { corefoundation::collections::array(list as *const c_void) }) else {
+    let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(&(view as usize));
+    for state in map.values_mut() {
+        state.child_baselines.remove(&(view as usize));
+    }
+}
+
+fn note_child_attached_for_resize(parent: Id, child: Id) {
+    if !is_view(parent) || child.is_null() {
+        return;
+    }
+    let parent_size = view_of(parent).frame.size;
+    let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = map.get_mut(&(parent as usize)) {
+        state.child_baselines.insert(child as usize, parent_size);
+    }
+}
+
+fn note_child_detached_for_resize(parent: Id, child: Id) {
+    if parent.is_null() || child.is_null() {
+        return;
+    }
+    let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = map.get_mut(&(parent as usize)) {
+        state.child_baselines.remove(&(child as usize));
+    }
+}
+
+fn record_base_resize_consumed(superview: Id, child: Id, consumed_size: NSSize) {
+    let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = map.get_mut(&(superview as usize)) {
+        state.child_baselines.insert(child as usize, consumed_size);
+    }
+}
+
+struct ResizeBaselineGuard(Id);
+
+impl Drop for ResizeBaselineGuard {
+    fn drop(&mut self) {
+        let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+        let remove = if let Some(state) = map.get_mut(&(self.0 as usize)) {
+            state.baseline_depth = state.baseline_depth.saturating_sub(1);
+            // Preserve state across completed calls only when the pass cap was
+            // exhausted; otherwise nested resizes with autoresizing disabled
+            // would leak a stale `default_old` into the next enabled resize.
+            state.baseline_depth == 0 && !state.loop_active && !state.cap_exhausted
+        } else {
+            false
+        };
+        if remove {
+            map.remove(&(self.0 as usize));
+        }
+    }
+}
+
+fn enter_resize_baseline(receiver: Id, old: NSSize, new: NSSize) -> ResizeBaselineGuard {
+    let autoresize_disabled = view_of(receiver).does_not_autoresize_subviews != 0;
+    let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+    let state = map.entry(receiver as usize).or_insert_with(|| ResizeState {
+        baseline_depth: 0,
+        loop_active: false,
+        dirty: false,
+        cap_exhausted: false,
+        default_old: old,
+        child_baselines: HashMap::new(),
+    });
+    if state.baseline_depth > 0 || state.loop_active {
+        if autoresize_disabled {
+            // Swallow a disabled nested resize by shifting baselines by the
+            // disabled delta so already-resized children skip it while
+            // unresized children still receive only their enabled delta.
+            let dw = new.width - old.width;
+            let dh = new.height - old.height;
+            state.default_old.width += dw;
+            state.default_old.height += dh;
+            for baseline in state.child_baselines.values_mut() {
+                baseline.width += dw;
+                baseline.height += dh;
+            }
+        } else {
+            state.dirty = true;
+        }
+    }
+    state.baseline_depth += 1;
+    ResizeBaselineGuard(receiver)
+}
+
+struct ResizeLoopGuard(Id);
+
+impl Drop for ResizeLoopGuard {
+    fn drop(&mut self) {
+        let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+        let remove = if let Some(state) = map.get_mut(&(self.0 as usize)) {
+            state.loop_active = false;
+            state.baseline_depth == 0 && !state.cap_exhausted
+        } else {
+            false
+        };
+        if remove {
+            map.remove(&(self.0 as usize));
+        }
+    }
+}
+
+pub(crate) fn resize_subviews(receiver: Id, old: NSSize) {
+    const MAX_RESIZE_PASSES: usize = 64;
+    let Some(_held_receiver) = Retained::new(receiver) else {
         return;
     };
-    let subviews: Vec<Id> = array.values.iter().map(|v| *v as Id).collect();
-    let sel = objc::sel::get("resizeWithOldSuperviewSize:");
-    for subview in subviews {
-        if !is_view(subview) {
-            continue;
+    {
+        let view = view_of(receiver);
+        if view.does_not_autoresize_subviews != 0 || view.subviews.is_null() {
+            return;
         }
-        // SAFETY: `-resizeWithOldSuperviewSize:` is `void (id, SEL, NSSize)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
-            f(subview, sel, old);
+    }
+    {
+        let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+        let state = map.entry(receiver as usize).or_insert_with(|| ResizeState {
+            baseline_depth: 0,
+            loop_active: false,
+            dirty: false,
+            cap_exhausted: false,
+            default_old: old,
+            child_baselines: HashMap::new(),
+        });
+        if state.loop_active {
+            state.dirty = true;
+            return;
+        }
+        // Honor an explicit `old` argument forwarded to `super` unless we are
+        // resuming a prior capped pass with carried-over per-child baselines.
+        if !state.cap_exhausted {
+            state.default_old = old;
+        }
+        state.loop_active = true;
+        state.dirty = false;
+        state.cap_exhausted = false;
+    }
+    let _loop_guard = ResizeLoopGuard(receiver);
+    let sel = objc::sel::get("resizeWithOldSuperviewSize:");
+    let mut converged = false;
+    for _ in 0..MAX_RESIZE_PASSES {
+        let (pass_size, subviews): (NSSize, Vec<Retained>) = {
+            let view = view_of(receiver);
+            if view.does_not_autoresize_subviews != 0 || view.subviews.is_null() {
+                converged = true;
+                break;
+            }
+            let list = view.subviews;
+            let list_items =
+                // SAFETY: an array this module made and only ever fills with views.
+                unsafe { corefoundation::collections::array(list as *const c_void) }
+                    .map(|array| {
+                        array
+                            .values
+                            .iter()
+                            .filter_map(|v| Retained::new(*v as Id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            (view.frame.size, list_items)
+        };
+        {
+            let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = map.get_mut(&(receiver as usize)) {
+                state.dirty = false;
+            }
+        }
+        for subview in subviews {
+            let subview_id = subview.id();
+            if !is_view(subview_id) || view_of(subview_id).superview != receiver {
+                continue;
+            }
+            let current_size = view_of(receiver).frame.size;
+            let effective_old = {
+                let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(state) = map.get_mut(&(receiver as usize)) else {
+                    break;
+                };
+                let prev = state
+                    .child_baselines
+                    .get(&(subview_id as usize))
+                    .copied()
+                    .unwrap_or(state.default_old);
+                if prev == current_size {
+                    continue;
+                }
+                // Record the fallback baseline before dispatching so a child
+                // override that detaches/reattaches or calls `super` after
+                // resizing the parent overrides it with its newer baseline.
+                state
+                    .child_baselines
+                    .insert(subview_id as usize, current_size);
+                prev
+            };
+            // SAFETY: `-resizeWithOldSuperviewSize:` is `void (id, SEL, NSSize)`.
+            darwin::call_as_darwin!(unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, NSSize) =
+                    std::mem::transmute(objc::msg::entry());
+                f(subview_id, sel, effective_old);
+            });
+        }
+        let still_dirty = {
+            let map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&(receiver as usize)).is_some_and(|s| s.dirty)
+        };
+        if !still_dirty && view_of(receiver).frame.size == pass_size {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        // Preserve pending child baselines only when the pass cap was exhausted
+        // so a follow-up resize continues from exact per-child baselines.
+        let mut map = resize_states().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = map.get_mut(&(receiver as usize)) {
+            state.cap_exhausted = true;
+            state.dirty = true;
         }
     }
 }
@@ -1655,6 +1889,7 @@ unsafe extern "C" fn resize_with_old_superview_size(receiver: Id, _sel: Sel, old
         return;
     }
     let new = view_of(superview).frame.size;
+    record_base_resize_consumed(superview, receiver, new);
     let before = view.frame;
     let frame = autoresized(view.autoresizing_mask, before, old, new);
     if frame == before {
@@ -1848,6 +2083,10 @@ unsafe extern "C" fn posts_bounds_changed(receiver: Id, _sel: Sel) -> u8 {
 /// knows its layer and nothing else, and the window it belongs in is up the
 /// view tree from here; see [`presentation_frame`].
 unsafe extern "C" fn set_layer(receiver: Id, _sel: Sel, layer: Id) {
+    let Some(_held_receiver) = Retained::new(receiver) else {
+        return;
+    };
+    let _held_layer = Retained::new(layer);
     let view = view_of(receiver);
     if view.layer == layer {
         return;
@@ -1863,11 +2102,13 @@ unsafe extern "C" fn set_layer(receiver: Id, _sel: Sel, layer: Id) {
         crate::layer::set_view(previous, std::ptr::null_mut());
         crate::layer::set_view(layer, receiver);
     }
-    if view.layer_backing & CLIPS_TO_BOUNDS != 0 && !layer.is_null() {
+    if view_of(receiver).layer_backing & CLIPS_TO_BOUNDS != 0 && !layer.is_null() {
         crate::layer::set_masks_to_bounds_of(layer, true);
     }
     // A hosted layer is kept where the view is, as a backing one is.
-    crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
+    if !layer.is_null() {
+        crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
+    }
     objc::arc::release(previous);
     notify_metal_scene(receiver);
 }
@@ -1879,6 +2120,9 @@ unsafe extern "C" fn set_layer(receiver: Id, _sel: Sel, layer: Id) {
 /// program set, keeps it. Giving the wish up takes away a layer AppKit made
 /// and leaves one a program set.
 unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
+    let Some(_held_receiver) = Retained::new(receiver) else {
+        return;
+    };
     let view = view_of(receiver);
     if wants == 0 {
         let made = view.layer_backing & BACKING_LAYER != 0;
@@ -1894,8 +2138,15 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
     }
     // SAFETY: `-makeBackingLayer` is `CALayer *(id, SEL)`, answered at +0.
     let layer = unsafe { objc::msg_send!(receiver, objc::sel::get("makeBackingLayer"); Id) };
-    if layer.is_null() {
+    let Some(_held_layer) = Retained::new(layer) else {
         return;
+    };
+    // Abort if `-makeBackingLayer` canceled `wantsLayer` or installed a layer.
+    {
+        let view = view_of(receiver);
+        if (view.layer_backing & WANTS_LAYER == 0) || !view.layer.is_null() {
+            return;
+        }
     }
     crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
     // A backing layer's delegate is its view, which is what routes the
@@ -1905,10 +2156,11 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
     }
     crate::layer::set_contents_gravity_for_placement(layer, contents_placement(receiver));
     send_object(receiver, "setLayer:", layer);
-    // `-setLayer:` may be overridden to refuse, or to wrap the layer in one of
-    // its own as Qt does; the flag describes the layer the view ended up with.
+    // `-setLayer:` may be overridden to refuse, wrap the layer, or cancel
+    // `wantsLayer` while installing an application-owned layer; only mark
+    // `BACKING_LAYER` when `WANTS_LAYER` is still set.
     let view = view_of(receiver);
-    if !view.layer.is_null() {
+    if (view.layer_backing & WANTS_LAYER != 0) && !view.layer.is_null() {
         view.layer_backing |= BACKING_LAYER;
     }
 }
@@ -2098,6 +2350,10 @@ pub unsafe fn set_window(view: Id, window: Id) {
     }
     let previous = unsafe { window_of(view) };
     view_of(view).window = window;
+    if previous != window {
+        let generation = next_window_move_gen();
+        stamp_subtree_window_gen(view, generation);
+    }
     if !previous.is_null() {
         invalidate_metal_scene_for_window(unsafe { crate::window::sdl_window(previous) });
     }
@@ -2113,6 +2369,8 @@ pub unsafe fn detach_window(view: Id, window: Id) {
     if is_view(view) && view_of(view).window == window {
         let sdl = unsafe { crate::window::sdl_window(window) };
         view_of(view).window = std::ptr::null_mut();
+        let generation = next_window_move_gen();
+        stamp_subtree_window_gen(view, generation);
         if !sdl.is_null() {
             invalidate_metal_scene_for_window(sdl);
         }
@@ -2126,18 +2384,34 @@ pub unsafe fn detach_window(view: Id, window: Id) {
 /// As [`set_window`].
 pub unsafe fn window_of(view: Id) -> Id {
     let mut current = view;
-    // Bounded rather than a bare loop: a subview list a guest built with a cycle
-    // in it would otherwise hang inside a method that looks like an accessor.
-    for _ in 0..64 {
+    // Fast stack-allocated visited check for shallow trees, spilling to a
+    // HashSet for deep hierarchies so arbitrary valid depths work while
+    // cycles still terminate cleanly.
+    let mut fast_seen = [0usize; 32];
+    let mut fast_len = 0usize;
+    let mut slow_seen: Option<std::collections::HashSet<usize>> = None;
+    while !current.is_null() {
+        let addr = current as usize;
+        if let Some(ref mut set) = slow_seen {
+            if !set.insert(addr) {
+                return std::ptr::null_mut();
+            }
+        } else if fast_seen[..fast_len].contains(&addr) {
+            return std::ptr::null_mut();
+        } else if fast_len < fast_seen.len() {
+            fast_seen[fast_len] = addr;
+            fast_len += 1;
+        } else {
+            let mut set: std::collections::HashSet<usize> = fast_seen.into_iter().collect();
+            set.insert(addr);
+            slow_seen = Some(set);
+        }
         if !is_view(current) {
             return std::ptr::null_mut();
         }
         let v = view_of(current);
         if !v.window.is_null() {
             return v.window;
-        }
-        if v.superview.is_null() {
-            return std::ptr::null_mut();
         }
         current = v.superview;
     }
@@ -2752,24 +3026,88 @@ unsafe extern "C" fn hit_test_method(receiver: Id, _sel: Sel, point: NSPoint) ->
 ///
 /// `view` must be null or an object this runtime allocated.
 pub unsafe fn update_tracking_areas(view: Id) {
+    let Some(_held) = Retained::new(view) else {
+        return;
+    };
     if !is_view(view) {
         return;
     }
-    let sel = objc::sel::get("updateTrackingAreas");
-    // SAFETY: a live object this runtime allocated.
-    if let Some(method) = unsafe { objc::object::class_of(view) }.and_then(|c| c.method(sel)) {
-        // SAFETY: `-updateTrackingAreas` is `void (id, SEL)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(method.implementation());
-            f(view, sel);
+    // Snapshot and retain the entire pre-order subtree before invoking any
+    // `-updateTrackingAreas` override so descendants added under any child
+    // during an override (already updated by `add_subview`) are never updated
+    // a second time.
+    thread_local! {
+        static TRACKING_DELIVERED: std::cell::RefCell<Option<std::collections::HashSet<(usize, u64)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    struct TrackingDeliveryGuard(bool);
+    impl Drop for TrackingDeliveryGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                TRACKING_DELIVERED.with(|slot| *slot.borrow_mut() = None);
+            }
         }
     }
-    // SAFETY: the subview list is an array of this runtime's, holding views.
-    let children =
-        unsafe { corefoundation::collections::array(view_of(view).subviews as *const c_void) };
-    for child in children.map(|a| a.values.clone()).unwrap_or_default() {
-        // SAFETY: an object this runtime allocated.
-        unsafe { update_tracking_areas(child as Id) };
+    let owns_delivery_set = TRACKING_DELIVERED.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(std::collections::HashSet::new());
+            true
+        } else {
+            false
+        }
+    });
+    let _delivery_guard = TrackingDeliveryGuard(owns_delivery_set);
+
+    fn collect_tree(
+        node: Id,
+        out: &mut Vec<Retained>,
+        seen: &mut std::collections::HashSet<usize>,
+    ) {
+        if !is_view(node) || !seen.insert(node as usize) {
+            return;
+        }
+        let Some(held) = Retained::new(node) else {
+            return;
+        };
+        let id = held.id();
+        out.push(held);
+        let children: Vec<Id> =
+            // SAFETY: the subview list is an array of this runtime's, holding views.
+            unsafe { corefoundation::collections::array(view_of(id).subviews as *const c_void) }
+                .map(|a| a.values.iter().map(|v| *v as Id).collect())
+                .unwrap_or_default();
+        for child in children {
+            collect_tree(child, out, seen);
+        }
+    }
+    let mut nodes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    collect_tree(view, &mut nodes, &mut seen);
+    let sel = objc::sel::get("updateTrackingAreas");
+    for node in nodes {
+        let node_id = node.id();
+        if node_id != view && !is_same_or_ancestor(view, node_id) {
+            continue;
+        }
+        let move_gen = view_of(node_id).window_move_gen;
+        let first_delivery = TRACKING_DELIVERED.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .is_none_or(|delivered| delivered.insert((node_id as usize, move_gen)))
+        });
+        if !first_delivery {
+            continue;
+        }
+        // SAFETY: `node` is retained alive by `nodes`.
+        if let Some(method) = unsafe { objc::object::class_of(node_id) }.and_then(|c| c.method(sel))
+        {
+            // SAFETY: `-updateTrackingAreas` is `void (id, SEL)`.
+            darwin::call_as_darwin!(unsafe {
+                let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(method.implementation());
+                f(node_id, sel);
+            });
+        }
     }
 }
 
@@ -2901,31 +3239,45 @@ unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
 /// `-setFrameSize:`: a view that tracks its size overrides only the latter,
 /// as Avalonia's does, and must still hear of a resize made through this.
 unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, frame: NSRect) {
+    // Keep `receiver` alive across both `-setFrameOrigin:` and `-setFrameSize:`
+    // so an observer releasing its last external reference on origin change
+    // cannot free `receiver` before `-setFrameSize:` runs.
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
     let before = view_of(receiver).frame;
     if before == frame {
         note_geometry_change(receiver, before);
         return;
     }
     // SAFETY: `void (id, SEL, NSPoint)` and `void (id, SEL, NSSize)`.
-    unsafe {
-        if before.origin != frame.origin {
+    if before.origin != frame.origin {
+        darwin::call_as_darwin!(unsafe {
             let f: unsafe extern "C" fn(Id, Sel, NSPoint) = std::mem::transmute(objc::msg::entry());
             f(receiver, objc::sel::get("setFrameOrigin:"), frame.origin);
-        }
-        if before.size != frame.size {
+        });
+    }
+    if before.size != frame.size {
+        darwin::call_as_darwin!(unsafe {
             let f: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
             f(receiver, objc::sel::get("setFrameSize:"), frame.size);
-        }
+        });
     }
 }
 
 unsafe extern "C" fn set_frame_size(receiver: Id, _sel: Sel, size: NSSize) {
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
     let before = view_of(receiver).frame;
     view_of(receiver).frame.size = size;
     note_geometry_change(receiver, before);
 }
 
 unsafe extern "C" fn set_frame_origin(receiver: Id, _sel: Sel, origin: NSPoint) {
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
     let before = view_of(receiver).frame;
     view_of(receiver).frame.origin = origin;
     note_geometry_change(receiver, before);
@@ -2949,6 +3301,10 @@ unsafe extern "C" fn bounds(receiver: Id, _sel: Sel) -> NSRect {
 /// FIXME (ACCURACY): a bounds size other than the frame's would scale the
 /// view's coordinates; here it resizes the frame instead.
 unsafe extern "C" fn set_bounds(receiver: Id, sel: Sel, bounds: NSRect) {
+    // Keep `receiver` alive across `note_geometry_change` and `set_bounds_origin`.
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
     let before = view_of(receiver).frame;
     view_of(receiver).frame.size = bounds.size;
     note_geometry_change(receiver, before);
@@ -2959,12 +3315,17 @@ unsafe extern "C" fn set_bounds(receiver: Id, sel: Sel, bounds: NSRect) {
 /// `-setBoundsOrigin:`: the subviews move the other way, and the whole view
 /// is to be drawn again.
 pub(crate) unsafe extern "C" fn set_bounds_origin(receiver: Id, _sel: Sel, origin: NSPoint) {
-    let view = view_of(receiver);
-    if view.bounds_origin == origin {
+    let Some(_held) = Retained::new(receiver) else {
         return;
-    }
-    view.bounds_origin = origin;
-    let layer = view.layer;
+    };
+    let layer = {
+        let view = view_of(receiver);
+        if view.bounds_origin == origin {
+            return;
+        }
+        view.bounds_origin = origin;
+        view.layer
+    };
     if !layer.is_null() {
         crate::layer::set_bounds_of(layer, bounds_of(receiver));
     }
@@ -3177,47 +3538,205 @@ unsafe extern "C" fn convert_size_from_view(
     .size
 }
 
-/// `(view, next key view)`, unretained as Apple's are. Kept for the keyboard
-/// loop a program wires and reads back; nothing here tabs through it yet.
-fn key_views() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
-    static KEY_VIEWS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-    &KEY_VIEWS
-}
+/// A zeroing weak reference to the next key view in the receiver's loop.
+///
+/// The raw heap pointer stays at a fixed address across `KEY_VIEWS`
+/// reallocations and moves, so the ObjC weak table can zero it on target
+/// deallocation without aliasing a live `Box` or leaving a dangling pointer.
+struct WeakSlot(*mut Id);
 
-unsafe extern "C" fn set_next_key_view(receiver: Id, _sel: Sel, next: Id) {
-    let mut views = key_views().lock().unwrap_or_else(|e| e.into_inner());
-    views.retain(|(view, _)| *view != receiver as usize);
-    if !next.is_null() {
-        views.push((receiver as usize, next as usize));
+// SAFETY: The slot address is heap-allocated and only accessed through
+// `objc::arc` weak operations, which
+// synchronize under the ObjC weak-table lock.
+unsafe impl Send for WeakSlot {}
+
+impl WeakSlot {
+    /// Register `next` as this slot's weak target.
+    ///
+    /// Runs before `KEY_VIEWS` is locked so lock ordering stays `KEY_VIEWS -> WEAK`.
+    fn new(next: Id) -> Self {
+        let raw = Box::into_raw(Box::new(std::ptr::null_mut()));
+        objc::arc::store_weak(raw, next);
+        Self(raw)
+    }
+
+    /// The target, retained (+1), or nil if it has deallocated.
+    fn load(&self) -> Id {
+        objc::arc::load_weak_retained(self.0)
     }
 }
 
+impl Drop for WeakSlot {
+    fn drop(&mut self) {
+        objc::arc::destroy_weak(self.0);
+        // SAFETY: `self.0` was allocated by `Box::into_raw` in `WeakSlot::new`
+        // and has now been unregistered from the ObjC weak table.
+        unsafe { drop(Box::from_raw(self.0)) };
+    }
+}
+
+/// Each view owns a zeroing weak link to its next key view.
+fn key_views() -> &'static std::sync::Mutex<Vec<(usize, WeakSlot)>> {
+    static KEY_VIEWS: std::sync::Mutex<Vec<(usize, WeakSlot)>> = std::sync::Mutex::new(Vec::new());
+    &KEY_VIEWS
+}
+
+fn forget_key_view(receiver: Id) {
+    let old = {
+        let mut views = key_views().lock().unwrap_or_else(|e| e.into_inner());
+        views
+            .iter()
+            .position(|(view, _)| *view == receiver as usize)
+            .map(|at| views.remove(at).1)
+    };
+    // Unregister from the weak table outside `KEY_VIEWS`.
+    drop(old);
+}
+
+unsafe extern "C" fn set_next_key_view(receiver: Id, _sel: Sel, next: Id) {
+    let held_next = Retained::new(next);
+    let slot = held_next.as_ref().map(|held| WeakSlot::new(held.id()));
+    let old = {
+        let mut views = key_views().lock().unwrap_or_else(|e| e.into_inner());
+        let old = views
+            .iter()
+            .position(|(view, _)| *view == receiver as usize)
+            .map(|at| views.remove(at).1);
+        if let Some(slot) = slot {
+            views.push((receiver as usize, slot));
+        }
+        old
+    };
+    // Unregister the replaced weak slot outside `KEY_VIEWS`.
+    drop(old);
+}
+
 unsafe extern "C" fn next_key_view(receiver: Id, _sel: Sel) -> Id {
-    let views = key_views().lock().unwrap_or_else(|e| e.into_inner());
-    views
-        .iter()
-        .find(|(view, _)| *view == receiver as usize)
-        .map_or(std::ptr::null_mut(), |(_, next)| *next as Id)
+    let next = {
+        let views = key_views().lock().unwrap_or_else(|e| e.into_inner());
+        views
+            .iter()
+            .find(|(view, _)| *view == receiver as usize)
+            .map_or(std::ptr::null_mut(), |(_, slot)| slot.load())
+    };
+    if next.is_null() {
+        return std::ptr::null_mut();
+    }
+    objc::arc::autorelease(next)
+}
+
+/// Holds one live reference to a view across guest `-nextKeyView` /
+/// `-canBecomeKeyView` calls, refusing dying objects instead of resurrecting them.
+struct Retained(Id);
+
+impl Retained {
+    fn new(object: Id) -> Option<Self> {
+        if object.is_null() {
+            return None;
+        }
+        // SAFETY: `object` is a live or deallocating object from this crate.
+        unsafe { objc::arc::retain_if_alive(object) }.map(Self)
+    }
+
+    fn id(&self) -> Id {
+        self.0
+    }
+
+    fn into_raw(self) -> Id {
+        let id = self.0;
+        std::mem::forget(self);
+        id
+    }
+
+    /// Follow a key-view link under a fresh pool, retaining the result before the
+    /// pool drains any autoreleased return.
+    fn next_retained(
+        next: unsafe extern "C" fn(Id, Sel) -> Id,
+        object: Id,
+        sel: Sel,
+    ) -> Option<Self> {
+        let pool = objc::arc::pool_push();
+        // SAFETY: Both steps are `id (id, SEL)` and `object` is live.
+        let raw = darwin::call_as_darwin!(unsafe { next(object, sel) });
+        let held = Retained::new(raw);
+        objc::arc::pool_pop(pool);
+        held
+    }
+}
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        objc::arc::release(self.0);
+    }
+}
+
+/// The first view after `receiver` in the key view loop that can become key,
+/// returned with a +1 reference owned by the caller, or `None` when the loop
+/// returns to `receiver` or ends first.
+pub(crate) fn next_valid_key_view_retained(receiver: Id) -> Option<Id> {
+    valid_key_view_retained(receiver, "nextKeyView")
+}
+
+/// Follow either direction, retaining the result across guest callbacks.
+fn valid_key_view_retained(receiver: Id, step: &str) -> Option<Id> {
+    // SAFETY: Both steps return `id` and `-canBecomeKeyView` returns `BOOL`.
+    let (next, can_become_key): (
+        unsafe extern "C" fn(Id, Sel) -> Id,
+        unsafe extern "C" fn(Id, Sel) -> u8,
+    ) = unsafe {
+        (
+            std::mem::transmute(objc::msg::entry()),
+            std::mem::transmute(objc::msg::entry()),
+        )
+    };
+    let (next_sel, can_become_key_sel) = (objc::sel::get(step), objc::sel::get("canBecomeKeyView"));
+    let _receiver = Retained::new(receiver)?;
+    // Keep visited views retained for the walk so a released intermediate
+    // cannot be freed and reused at the same address mid-traversal.
+    let mut visited: Vec<Retained> = Vec::new();
+    let mut candidate = Retained::next_retained(next, receiver, next_sel);
+    while let Some(current) = candidate {
+        if current.id() == receiver || visited.iter().any(|seen| seen.id() == current.id()) {
+            return None;
+        }
+        // SAFETY: `current` is retained for the duration of `-canBecomeKeyView`.
+        if darwin::call_as_darwin!(unsafe { can_become_key(current.id(), can_become_key_sel) }) != 0
+        {
+            return Some(current.into_raw());
+        }
+        // Keep `current` alive while following its link.
+        candidate = Retained::next_retained(next, current.id(), next_sel);
+        visited.push(current);
+    }
+    None
 }
 
 /// The first view after `receiver` in the key view loop that can become key,
 /// or nil when the loop returns to `receiver` or ends first.
 unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
-    valid_key_view(receiver, "nextKeyView")
+    next_valid_key_view_retained(receiver).map_or(std::ptr::null_mut(), objc::arc::autorelease)
 }
 
-/// The same the other way.
 unsafe extern "C" fn previous_valid_key_view(receiver: Id, _sel: Sel) -> Id {
-    valid_key_view(receiver, "previousKeyView")
+    valid_key_view_retained(receiver, "previousKeyView")
+        .map_or(std::ptr::null_mut(), objc::arc::autorelease)
 }
 
 /// The view whose `-nextKeyView` is `receiver`.
 unsafe extern "C" fn previous_key_view(receiver: Id, _sel: Sel) -> Id {
-    let views = key_views().lock().unwrap_or_else(|e| e.into_inner());
-    views
-        .iter()
-        .find(|(_, next)| *next == receiver as usize)
-        .map_or(std::ptr::null_mut(), |(view, _)| *view as Id)
+    // A source cannot finish deallocating until it leaves the table.
+    let previous = {
+        let views = key_views().lock().unwrap_or_else(|e| e.into_inner());
+        views.iter().find_map(|(view, next)| {
+            if objc::arc::weak_address(next.0) != receiver {
+                return None;
+            }
+            Retained::new(*view as Id)
+        })
+    };
+    previous.map_or(std::ptr::null_mut(), |view| {
+        objc::arc::autorelease(view.into_raw())
+    })
 }
 
 /// `-backingAlignedRect:options:`: `rect` with each edge the options name on a
@@ -3239,33 +3758,6 @@ unsafe extern "C" fn backing_aligned_rect(
 /// `-showDefinitionForAttributedString:atPoint:`. There is no dictionary to
 /// look the words up in, which on a Mac shows nothing for a word it lacks.
 unsafe extern "C" fn show_definition(_receiver: Id, _sel: Sel, _string: Id, _at: NSPoint) {}
-
-fn valid_key_view(receiver: Id, step: &str) -> Id {
-    // SAFETY: `-nextKeyView` is `id (id, SEL)`, `-canBecomeKeyView` is `BOOL (id, SEL)`.
-    let (next, can_become_key): (
-        unsafe extern "C" fn(Id, Sel) -> Id,
-        unsafe extern "C" fn(Id, Sel) -> u8,
-    ) = unsafe {
-        (
-            std::mem::transmute(objc::msg::entry()),
-            std::mem::transmute(objc::msg::entry()),
-        )
-    };
-    let (next_sel, can_become_key_sel) = (objc::sel::get(step), objc::sel::get("canBecomeKeyView"));
-    // A loop that never comes back to `receiver` still ends: stop at a view
-    // already visited.
-    let mut visited = Vec::new();
-    // SAFETY: each candidate is a live view the loop links to.
-    let mut candidate = unsafe { next(receiver, next_sel) };
-    while !candidate.is_null() && candidate != receiver && !visited.contains(&candidate) {
-        if unsafe { can_become_key(candidate, can_become_key_sel) } != 0 {
-            return candidate;
-        }
-        visited.push(candidate);
-        candidate = unsafe { next(candidate, next_sel) };
-    }
-    std::ptr::null_mut()
-}
 
 /// `-tag`: a plain view has none, which Apple spells -1. `NSControl`
 /// overrides it with a stored one.
@@ -3335,24 +3827,42 @@ unsafe extern "C" fn set_next_responder(receiver: Id, _sel: Sel, responder: Id) 
 
 /// `-setSubviews:`: the current subviews removed and these added, in order.
 unsafe extern "C" fn set_subviews(receiver: Id, _sel: Sel, views: Id) {
-    // SAFETY: a copy of the current list, so removing does not disturb the
-    // walk, and the new list, each an `NSArray` of views or nil.
-    unsafe {
-        let current =
-            corefoundation::collections::array(subviews(receiver, objc::sel::get("subviews")) as _)
-                .map(|a| a.values.clone())
-                .unwrap_or_default();
-        let wanted = corefoundation::collections::array(views as _)
-            .map(|a| a.values.clone())
-            .unwrap_or_default();
-        for view in current {
-            if !wanted.contains(&view) {
-                remove_from_superview(view as Id, objc::sel::get("removeFromSuperview"));
-            }
+    let Some(_held_receiver) = Retained::new(receiver) else {
+        return;
+    };
+    // SAFETY: snapshot and retain both lists upfront so callbacks during an
+    // earlier removal or addition cannot free a later child mid-operation.
+    let current: Vec<Retained> = unsafe {
+        corefoundation::collections::array(subviews(receiver, objc::sel::get("subviews")) as _)
+            .map(|a| {
+                a.values
+                    .iter()
+                    .filter_map(|&v| Retained::new(v as Id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let wanted: Vec<Retained> = unsafe {
+        corefoundation::collections::array(views as _)
+            .map(|a| {
+                a.values
+                    .iter()
+                    .filter_map(|&v| Retained::new(v as Id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let wanted_ids: Vec<Id> = wanted.iter().map(Retained::id).collect();
+    for view in current {
+        let id = view.id();
+        if !wanted_ids.contains(&id) && is_view(id) && view_of(id).superview == receiver {
+            // SAFETY: `view` is retained and still a subview of `receiver`.
+            unsafe { remove_from_superview(id, objc::sel::get("removeFromSuperview")) };
         }
-        for view in wanted {
-            add_subview(receiver, objc::sel::get("addSubview:"), view as Id);
-        }
+    }
+    for view in wanted {
+        // SAFETY: `view` is retained alive by `wanted`.
+        unsafe { add_subview(receiver, objc::sel::get("addSubview:"), view.id()) };
     }
 }
 
@@ -3363,14 +3873,32 @@ unsafe extern "C" fn sort_subviews(
     compare: unsafe extern "C" fn(Id, Id, *mut c_void) -> isize,
     context: *mut c_void,
 ) {
-    let mut views = subviews_of(receiver);
-    // SAFETY: the caller's comparator, given two subviews and its own context.
-    views.sort_by(|a, b| unsafe { compare(*a, *b, context) }.cmp(&0));
-    // SAFETY: this view's own list, of which `views` is a permutation.
+    let Some(_held_receiver) = Retained::new(receiver) else {
+        return;
+    };
+    let original: Vec<Retained> = subviews_of(receiver)
+        .into_iter()
+        .filter_map(Retained::new)
+        .collect();
+    if original.len() < 2 {
+        return;
+    }
+    let mut sorted: Vec<Id> = original.iter().map(Retained::id).collect();
+    // SAFETY: `original` retains every child across comparator invocations.
+    sorted.sort_by(|a, b| darwin::call_as_darwin!(unsafe { compare(*a, *b, context) }).cmp(&0));
+    // Revalidate that the live subview sequence is unchanged in order; if the
+    // comparator mutated or reordered the hierarchy, do not overwrite it.
     let list =
         unsafe { corefoundation::collections::array(view_of(receiver).subviews as *const c_void) };
-    if let Some(list) = list {
-        for (slot, view) in list.values.iter_mut().zip(views) {
+    if let Some(list) = list
+        && list.values.len() == original.len()
+        && list
+            .values
+            .iter()
+            .zip(&original)
+            .all(|(&live, orig)| live as Id == orig.id())
+    {
+        for (slot, view) in list.values.iter_mut().zip(sorted) {
             *slot = view as _;
         }
     }
@@ -3389,50 +3917,344 @@ unsafe extern "C" fn subviews(receiver: Id, _sel: Sel) -> Id {
     view.subviews
 }
 
-/// Send `selector`, taking one object, to `view` and every view under it.
-fn tell_tree(view: Id, selector: &str, argument: Id) {
-    if !is_view(view) {
-        return;
-    }
-    let sel = objc::sel::get(selector);
-    // SAFETY: `void (id, SEL, id)`, which the hierarchy hooks are.
-    unsafe {
-        objc::msg_send!(view, sel, argument => Id; ());
-    }
-    for child in subviews_of(view) {
-        tell_tree(child, selector, argument);
+static WINDOW_MOVE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_window_move_gen() -> u64 {
+    WINDOW_MOVE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+fn stamp_subtree_window_gen(root: Id, generation: u64) {
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(node) = stack.pop() {
+        if !is_view(node) || !seen.insert(node as usize) {
+            continue;
+        }
+        view_of(node).window_move_gen = generation;
+        for child in subviews_of(node) {
+            stack.push(child);
+        }
     }
 }
 
-/// [`tell_tree`] for a hook that takes nothing.
-fn tell_tree_bare(view: Id, selector: &str) {
-    if !is_view(view) {
+/// Whether `ancestor` is `node` or appears anywhere in `node`'s superview
+/// chain. Walks until nil using visited identities so arbitrary depths work
+/// without failing open.
+fn is_same_or_ancestor(ancestor: Id, mut node: Id) -> bool {
+    if ancestor.is_null() || node.is_null() {
+        return false;
+    }
+    let mut visited = std::collections::HashSet::new();
+    while !node.is_null() {
+        if node == ancestor {
+            return true;
+        }
+        if !visited.insert(node as usize) || !is_view(node) {
+            return false;
+        }
+        node = view_of(node).superview;
+    }
+    false
+}
+
+/// Whether attaching `subview` under `receiver` would create (or encounter) a
+/// cycle in the superview chain; fails closed on any repeated identity.
+fn would_create_cycle(subview: Id, mut receiver: Id) -> bool {
+    if subview.is_null() || receiver.is_null() {
+        return false;
+    }
+    let mut visited = std::collections::HashSet::new();
+    while !receiver.is_null() {
+        if receiver == subview || !visited.insert(receiver as usize) {
+            return true;
+        }
+        if !is_view(receiver) {
+            return false;
+        }
+        receiver = view_of(receiver).superview;
+    }
+    false
+}
+
+/// Context identifying an in-flight window transition so will-move delivery
+/// stops immediately if a callback reparents `root` or changes either window.
+#[derive(Clone, Copy)]
+struct WillMoveOrigin {
+    expected_old_window: Id,
+    expected_superview: Option<Id>,
+    destination_host: Option<(Id, Id)>,
+}
+
+impl WillMoveOrigin {
+    fn still_valid(&self, root: Id) -> bool {
+        if !is_view(root) {
+            return false;
+        }
+        if let Some(expected_parent) = self.expected_superview
+            && view_of(root).superview != expected_parent
+        {
+            return false;
+        }
+        // SAFETY: `root` is a live view of this crate's.
+        if unsafe { window_of(root) } != self.expected_old_window {
+            return false;
+        }
+        if let Some((host, expected_new_window)) = self.destination_host
+            && (!is_view(host)
+                || would_create_cycle(root, host)
+                // SAFETY: `host` is a live view of this crate's.
+                || unsafe { window_of(host) } != expected_new_window)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Send `selector`, taking one object, to `view` and every view under it that
+/// remains attached under `root` while `origin` stays valid, recording every
+/// notified live view in `notified` / `notified_ids`.
+fn tell_tree_collecting(
+    root: Id,
+    view: Id,
+    selector: &str,
+    argument: Id,
+    origin: Option<WillMoveOrigin>,
+    notified: &mut Vec<Retained>,
+    notified_ids: &mut std::collections::HashSet<usize>,
+) {
+    let Some(held_view) = Retained::new(view) else {
+        return;
+    };
+    if !is_view(view)
+        || (view != root && !is_same_or_ancestor(root, view))
+        || origin.is_some_and(|o| !o.still_valid(root))
+    {
         return;
     }
-    let sel = objc::sel::get(selector);
-    // SAFETY: `void (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
-        f(view, sel);
+    let _held_arg = Retained::new(argument);
+    if !notified_ids.insert(view as usize) {
+        return;
     }
-    for child in subviews_of(view) {
-        tell_tree_bare(child, selector);
+    notified.push(held_view);
+    // Snapshot and retain existing children before invoking the parent hook.
+    let children: Vec<Retained> = subviews_of(view)
+        .into_iter()
+        .filter_map(Retained::new)
+        .collect();
+    let sel = objc::sel::get(selector);
+    // SAFETY: `void (id, SEL, id)`, which the hierarchy hooks are.
+    darwin::call_as_darwin!(unsafe {
+        objc::msg_send!(view, sel, argument => Id; ());
+    });
+    for child in children {
+        if origin.is_some_and(|o| !o.still_valid(root)) {
+            return;
+        }
+        let child_id = child.id();
+        if is_view(child_id)
+            && view_of(child_id).superview == view
+            && is_same_or_ancestor(root, child_id)
+        {
+            tell_tree_collecting(
+                root,
+                child_id,
+                selector,
+                argument,
+                origin,
+                notified,
+                notified_ids,
+            );
+        }
+    }
+    // During `-viewWillMoveToWindow:`, `root` has not yet committed to
+    // `argument`. A detached child added (or reattached after being skipped)
+    // inside a will-move hook did not receive `viewWillMoveToWindow:argument`
+    // yet; sweep unnotified attached children until fixpoint.
+    if selector == "viewWillMoveToWindow:" {
+        // SAFETY: `root` and `view` are live views of this crate's.
+        while is_same_or_ancestor(root, view)
+            && origin.is_none_or(|o| o.still_valid(root))
+            && unsafe { window_of(view) } != argument
+        {
+            let added: Vec<Retained> = subviews_of(view)
+                .into_iter()
+                .filter(|child| !notified_ids.contains(&(*child as usize)))
+                .filter_map(Retained::new)
+                .collect();
+            if added.is_empty() {
+                break;
+            }
+            for child in added {
+                if origin.is_some_and(|o| !o.still_valid(root)) {
+                    return;
+                }
+                let child_id = child.id();
+                if is_view(child_id)
+                    && view_of(child_id).superview == view
+                    && is_same_or_ancestor(root, child_id)
+                {
+                    tell_tree_collecting(
+                        root,
+                        child_id,
+                        selector,
+                        argument,
+                        origin,
+                        notified,
+                        notified_ids,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Notify any current descendants of `root` not yet present in `notified_ids`
+/// with `viewWillMoveToWindow:new_window` (catching children attached during
+/// `-viewWillMoveToWindow:` under an earlier sibling or during
+/// `-viewWillMoveToSuperview:` right before the superview link commits).
+fn catch_up_will_move_to_window(
+    root: Id,
+    new_window: Id,
+    origin: Option<WillMoveOrigin>,
+    notified: &mut Vec<Retained>,
+    notified_ids: &mut std::collections::HashSet<usize>,
+) {
+    // SAFETY: `root` is a live view of this crate's.
+    while origin.is_none_or(|o| o.still_valid(root)) && unsafe { window_of(root) } != new_window {
+        let mut pending = Vec::new();
+        let mut stack = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(node) = stack.pop() {
+            if !is_view(node) || !seen.insert(node as usize) {
+                continue;
+            }
+            for child in subviews_of(node) {
+                if !notified_ids.contains(&(child as usize)) {
+                    if let Some(held) = Retained::new(child) {
+                        pending.push((node, held));
+                    }
+                } else {
+                    stack.push(child);
+                }
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+        for (parent, child) in pending {
+            if origin.is_some_and(|o| !o.still_valid(root)) {
+                return;
+            }
+            let child_id = child.id();
+            if is_view(child_id)
+                && view_of(child_id).superview == parent
+                && is_same_or_ancestor(root, child_id)
+            {
+                tell_tree_collecting(
+                    root,
+                    child_id,
+                    "viewWillMoveToWindow:",
+                    new_window,
+                    origin,
+                    notified,
+                    notified_ids,
+                );
+            }
+        }
+    }
+}
+
+/// Deliver `viewDidMoveToWindow` only to the views committed under `move_gen`
+/// whose effective window still matches `new` (preserving delivery if a
+/// post-commit hook reparented them within the same window, while suppressing
+/// stale notifications if a hook moved them to another window).
+fn did_move_to_window_notified(root: Id, old: Id, new: Id, move_gen: u64, committed: &[Retained]) {
+    if old != new {
+        crate::layout::note_tree_changed();
+        let sel = objc::sel::get("viewDidMoveToWindow");
+        for node in committed {
+            let id = node.id();
+            if is_view(id)
+                && view_of(id).window_move_gen == move_gen
+                // SAFETY: `id` is retained in `committed`.
+                && unsafe { window_of(id) } == new
+            {
+                // SAFETY: `id` is retained in `committed` and still in `new`.
+                darwin::call_as_darwin!(unsafe {
+                    let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
+                    f(id, sel);
+                });
+            }
+        }
+    }
+    notify_metal_view_tree(root);
+}
+
+/// [`tell_tree`] for a hook that takes nothing. Snapshots the entire retained
+/// pre-order subtree and each node's window-transition generation before
+/// invoking the first callback so descendants added or reattached during a
+/// hook are never notified twice.
+fn tell_tree_bare(view: Id, selector: &str, expected_window: Id) {
+    fn collect_tree(
+        node: Id,
+        out: &mut Vec<(Retained, u64)>,
+        seen: &mut std::collections::HashSet<usize>,
+    ) {
+        if !is_view(node) || !seen.insert(node as usize) {
+            return;
+        }
+        let Some(held) = Retained::new(node) else {
+            return;
+        };
+        let id = held.id();
+        let generation = view_of(id).window_move_gen;
+        out.push((held, generation));
+        for child in subviews_of(id) {
+            collect_tree(child, out, seen);
+        }
+    }
+    let mut nodes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    collect_tree(view, &mut nodes, &mut seen);
+    let sel = objc::sel::get(selector);
+    for (node, expected_gen) in nodes {
+        let id = node.id();
+        if !is_view(id)
+            || view_of(id).window_move_gen != expected_gen
+            // SAFETY: `id` is a live retained view of this crate's.
+            || unsafe { window_of(id) } != expected_window
+        {
+            continue;
+        }
+        // SAFETY: `void (id, SEL)` on a retained live view.
+        darwin::call_as_darwin!(unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
+            f(id, sel);
+        });
     }
 }
 
 fn tell(view: Id, selector: &str, argument: Id) {
+    let Some(_held_view) = Retained::new(view) else {
+        return;
+    };
+    let _held_arg = Retained::new(argument);
     // SAFETY: `void (id, SEL, id)`.
-    unsafe {
+    darwin::call_as_darwin!(unsafe {
         objc::msg_send!(view, objc::sel::get(selector), argument => Id; ());
-    }
+    });
 }
 
 fn tell_bare(view: Id, selector: &str) {
+    let Some(_held_view) = Retained::new(view) else {
+        return;
+    };
     // SAFETY: `void (id, SEL)`.
-    unsafe {
+    darwin::call_as_darwin!(unsafe {
         let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
         f(view, objc::sel::get(selector));
-    }
+    });
 }
 
 /// Tell `view`, and what below it is not hidden itself, that they are now
@@ -3442,10 +4264,22 @@ fn tell_hidden(view: Id, hidden: bool) {
         true => "viewDidHide",
         false => "viewDidUnhide",
     };
+    let Some(_held_view) = Retained::new(view) else {
+        return;
+    };
+    // A hook can detach a sibling or change its visibility.
+    let children: Vec<_> = subviews_of(view)
+        .into_iter()
+        .filter(|child| !is_hidden_itself(*child))
+        .filter_map(Retained::new)
+        .collect();
     tell_bare(view, hook);
-    for child in subviews_of(view) {
-        if !is_hidden_itself(child) {
-            tell_hidden(child, hidden);
+    for child in children {
+        if view_of(child.id()).superview == view
+            && !is_hidden_itself(child.id())
+            && is_hidden_or_has_hidden_ancestor(view) == hidden
+        {
+            tell_hidden(child.id(), hidden);
         }
     }
 }
@@ -3464,7 +4298,34 @@ fn tell_moved_hidden(view: Id, was_hidden: bool) {
 /// `view` and its subtree are leaving `old` for `new`: the will-move hooks.
 pub(crate) fn will_move_to_window(view: Id, old: Id, new: Id) {
     if old != new {
-        tell_tree(view, "viewWillMoveToWindow:", new);
+        let Some(_held_view) = Retained::new(view) else {
+            return;
+        };
+        if !is_view(view) {
+            return;
+        }
+        let _held_old = Retained::new(old);
+        let _held_new = Retained::new(new);
+        let orig_superview = view_of(view).superview;
+        let origin = WillMoveOrigin {
+            expected_old_window: old,
+            expected_superview: Some(orig_superview),
+            destination_host: None,
+        };
+        let mut notified = Vec::new();
+        let mut notified_ids = std::collections::HashSet::new();
+        tell_tree_collecting(
+            view,
+            view,
+            "viewWillMoveToWindow:",
+            new,
+            Some(origin),
+            &mut notified,
+            &mut notified_ids,
+        );
+        // Catch any descendants attached beneath an already-visited sibling
+        // during a will-move hook before returning.
+        catch_up_will_move_to_window(view, new, Some(origin), &mut notified, &mut notified_ids);
     }
 }
 
@@ -3472,7 +4333,7 @@ pub(crate) fn will_move_to_window(view: Id, old: Id, new: Id) {
 pub(crate) fn did_move_to_window(view: Id, old: Id, new: Id) {
     if old != new {
         crate::layout::note_tree_changed();
-        tell_tree_bare(view, "viewDidMoveToWindow");
+        tell_tree_bare(view, "viewDidMoveToWindow", new);
     }
     // Reparenting also changes the presentation frame when the window is unchanged.
     // Retire Metal views from the old SDL window after the hierarchy is updated.
@@ -3525,25 +4386,80 @@ unsafe extern "C" fn hook_with_object(_receiver: Id, _sel: Sel, _argument: Id) {
 unsafe extern "C" fn hook(_receiver: Id, _sel: Sel) {}
 
 unsafe extern "C" fn add_subview(receiver: Id, sel: Sel, subview: Id) {
-    if !is_view(subview) {
+    let Some(_held_receiver) = Retained::new(receiver) else {
+        return;
+    };
+    let Some(_held_subview) = Retained::new(subview) else {
+        return;
+    };
+    if !is_view(subview) || would_create_cycle(subview, receiver) {
         return;
     }
-    // A view has one superview: moving it takes it out of the old list, or the
-    // old parent keeps a reference and, when it goes, frees what it no longer owns.
-    // Held across the move because the old list may own the only reference.
-    objc::arc::retain(subview);
+    let orig_superview = view_of(subview).superview;
     // SAFETY: both are views of this crate's.
     let (old_window, new_window) = unsafe { (window_of(subview), window_of(receiver)) };
-    will_move_to_window(subview, old_window, new_window);
+    let _held_old_window = Retained::new(old_window);
+    let _held_new_window = if new_window.is_null() {
+        None
+    } else {
+        let Some(held) = Retained::new(new_window) else {
+            return;
+        };
+        Some(held)
+    };
+    let origin = WillMoveOrigin {
+        expected_old_window: old_window,
+        expected_superview: Some(orig_superview),
+        destination_host: Some((receiver, new_window)),
+    };
+    let mut notified = Vec::new();
+    let mut notified_ids = std::collections::HashSet::new();
+    if old_window != new_window {
+        tell_tree_collecting(
+            subview,
+            subview,
+            "viewWillMoveToWindow:",
+            new_window,
+            Some(origin),
+            &mut notified,
+            &mut notified_ids,
+        );
+    }
+    if !origin.still_valid(subview) {
+        return;
+    }
     tell(subview, "viewWillMoveToSuperview:", receiver);
-    let was_hidden = is_hidden_or_has_hidden_ancestor(view_of(subview).superview);
+    // Abort if a pre-attachment hook reparented `subview`, changed either
+    // effective window, or created a cycle.
+    if !origin.still_valid(subview) {
+        return;
+    }
+    if old_window != new_window {
+        catch_up_will_move_to_window(
+            subview,
+            new_window,
+            Some(origin),
+            &mut notified,
+            &mut notified_ids,
+        );
+        if !origin.still_valid(subview) {
+            return;
+        }
+    }
+    let same_superview = orig_superview == receiver;
+    let was_hidden = is_hidden_or_has_hidden_ancestor(orig_superview);
     if !view_of(subview).superview.is_null() {
-        detach_from_superview(subview);
+        detach_from_superview_preserving_resize(subview, same_superview);
     }
     view_of(subview).superview = receiver;
     // A window's content view that becomes a subview is in its new parent's
     // window, and a link left here would win over the superview chain.
     view_of(subview).window = std::ptr::null_mut();
+    // Preserve pending resize baselines when reordering an existing child
+    // inside the same superview (e.g. `setSubviews:` during resize).
+    if !same_superview {
+        note_child_attached_for_resize(receiver, subview);
+    }
     // SAFETY: `-subviews` is `id (id, SEL)` and answers a mutable array.
     let list = unsafe { subviews(receiver, sel) };
     if let Some(array) = unsafe { corefoundation::collections::array(list as *const c_void) } {
@@ -3551,14 +4467,34 @@ unsafe extern "C" fn add_subview(receiver: Id, sel: Sel, subview: Id) {
             .values
             .push(array.policy.retain(subview as *const c_void));
     }
+    let move_gen = if old_window != new_window {
+        let generation = next_window_move_gen();
+        stamp_subtree_window_gen(subview, generation);
+        generation
+    } else {
+        0
+    };
+    let committed: Vec<Retained> = notified
+        .into_iter()
+        .filter(|node| is_view(node.id()) && is_same_or_ancestor(subview, node.id()))
+        .collect();
     tell_moved_hidden(subview, was_hidden);
-    tell_bare(subview, "viewDidMoveToSuperview");
-    tell(receiver, "didAddSubview:", subview);
-    did_move_to_window(subview, old_window, new_window);
-    objc::arc::release(subview);
-    // SAFETY: a view this crate made, now in a window.
-    unsafe { update_tracking_areas(subview) };
-    crate::backing::needs_display_in_tree(subview, 0);
+    if view_of(subview).superview == receiver {
+        tell_bare(subview, "viewDidMoveToSuperview");
+    }
+    if view_of(subview).superview == receiver {
+        tell(receiver, "didAddSubview:", subview);
+    }
+    did_move_to_window_notified(subview, old_window, new_window, move_gen, &committed);
+    // Keep `_held_subview` alive through tracking and display updates, and
+    // skip them if a hierarchy callback above already detached `subview`.
+    if view_of(subview).superview == receiver {
+        // SAFETY: a view retained by `_held_subview` and still under `receiver`.
+        unsafe { update_tracking_areas(subview) };
+        if view_of(subview).superview == receiver {
+            crate::backing::needs_display_in_tree(subview, 0);
+        }
+    }
     crate::layout::solve();
     notify_metal_scene(receiver);
 }
@@ -3576,6 +4512,13 @@ unsafe extern "C" fn add_subview_positioned(
     place: isize,
     other: Id,
 ) {
+    let Some(_held_receiver) = Retained::new(receiver) else {
+        return;
+    };
+    let Some(_held_subview) = Retained::new(subview) else {
+        return;
+    };
+    let _held_other = Retained::new(other);
     // SAFETY: as `-addSubview:`.
     unsafe { add_subview(receiver, sel, subview) };
     if !is_view(subview) || view_of(subview).superview != receiver {
@@ -3641,32 +4584,102 @@ pub(crate) fn convert_rect(rect: NSRect, from: Id, to: Id) -> NSRect {
 
 /// `-removeFromSuperview`, with the hooks a view is told of around it.
 unsafe extern "C" fn remove_from_superview(receiver: Id, _sel: Sel) {
+    let Some(_held_receiver) = Retained::new(receiver) else {
+        return;
+    };
     let parent = view_of(receiver).superview;
     if !is_view(parent) {
         view_of(receiver).superview = std::ptr::null_mut();
         return;
     }
-    // Held: the superview's list may own the only reference.
-    objc::arc::retain(receiver);
+    let Some(_held_parent) = Retained::new(parent) else {
+        view_of(receiver).superview = std::ptr::null_mut();
+        return;
+    };
     // SAFETY: a view of this crate's.
     let old_window = unsafe { window_of(receiver) };
+    let _held_old_window = Retained::new(old_window);
     tell(parent, "willRemoveSubview:", receiver);
-    will_move_to_window(receiver, old_window, std::ptr::null_mut());
+    if view_of(receiver).superview != parent || unsafe { window_of(receiver) } != old_window {
+        return;
+    }
+    let origin = WillMoveOrigin {
+        expected_old_window: old_window,
+        expected_superview: Some(parent),
+        destination_host: None,
+    };
+    let mut notified = Vec::new();
+    let mut notified_ids = std::collections::HashSet::new();
+    if !old_window.is_null() {
+        tell_tree_collecting(
+            receiver,
+            receiver,
+            "viewWillMoveToWindow:",
+            std::ptr::null_mut(),
+            Some(origin),
+            &mut notified,
+            &mut notified_ids,
+        );
+    }
+    if !origin.still_valid(receiver) {
+        return;
+    }
     tell(receiver, "viewWillMoveToSuperview:", std::ptr::null_mut());
+    if !origin.still_valid(receiver) {
+        return;
+    }
+    if !old_window.is_null() {
+        catch_up_will_move_to_window(
+            receiver,
+            std::ptr::null_mut(),
+            Some(origin),
+            &mut notified,
+            &mut notified_ids,
+        );
+        if !origin.still_valid(receiver) {
+            return;
+        }
+    }
+    let was_hidden = is_hidden_or_has_hidden_ancestor(parent);
     detach_from_superview(receiver);
-    tell_moved_hidden(receiver, is_hidden_or_has_hidden_ancestor(parent));
-    tell_bare(receiver, "viewDidMoveToSuperview");
-    did_move_to_window(receiver, old_window, std::ptr::null_mut());
-    objc::arc::release(receiver);
+    let move_gen = if !old_window.is_null() {
+        let generation = next_window_move_gen();
+        stamp_subtree_window_gen(receiver, generation);
+        generation
+    } else {
+        0
+    };
+    let committed: Vec<Retained> = notified
+        .into_iter()
+        .filter(|node| is_view(node.id()) && is_same_or_ancestor(receiver, node.id()))
+        .collect();
+    tell_moved_hidden(receiver, was_hidden);
+    if view_of(receiver).superview.is_null() {
+        tell_bare(receiver, "viewDidMoveToSuperview");
+    }
+    did_move_to_window_notified(
+        receiver,
+        old_window,
+        std::ptr::null_mut(),
+        move_gen,
+        &committed,
+    );
 }
 
 /// Take `receiver` out of its superview's list, telling no one.
 fn detach_from_superview(receiver: Id) {
+    detach_from_superview_preserving_resize(receiver, false);
+}
+
+fn detach_from_superview_preserving_resize(receiver: Id, preserve_resize: bool) {
     let view = view_of(receiver);
     // Notify after detachment but before potentially releasing the last
     // reference, using the old parent's window as the notification identity.
     let parent = view.superview;
     view.superview = std::ptr::null_mut();
+    if !preserve_resize {
+        note_child_detached_for_resize(parent, receiver);
+    }
     if !is_view(parent) {
         return;
     }
@@ -3710,9 +4723,12 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
         }
     }
     objc::arc::release(subviews);
+    forget_resize_state(receiver);
+    forget_key_view(receiver);
     crate::layout::forget(receiver);
     crate::backing::forget(receiver);
     crate::drag::forget(receiver);
+    crate::text::forget(receiver);
     let tracking_areas = std::mem::replace(&mut view.tracking_areas, std::ptr::null_mut());
     objc::arc::release(tracking_areas);
     let layer = std::mem::replace(&mut view.layer, std::ptr::null_mut());
@@ -3749,13 +4765,32 @@ unsafe extern "C" fn add_tracking_area(receiver: Id, _sel: Sel, area: Id) {
 }
 
 unsafe extern "C" fn remove_tracking_area(receiver: Id, _sel: Sel, area: Id) {
+    let Some(_held_receiver) = Retained::new(receiver) else {
+        return;
+    };
     let list = view_of(receiver).tracking_areas;
     if list.is_null() {
         return;
     }
-    // SAFETY: an array this module made.
-    if let Some(array) = unsafe { corefoundation::collections::array(list as *const c_void) } {
-        array.values.retain(|v| *v != area as *const c_void);
+    let (removed, policy) = {
+        // SAFETY: an array this module made.
+        let Some(array) = (unsafe { corefoundation::collections::array(list as *const c_void) })
+        else {
+            return;
+        };
+        let mut removed = Vec::new();
+        array.values.retain(|&v| {
+            if v == area as *const c_void {
+                removed.push(v);
+                false
+            } else {
+                true
+            }
+        });
+        (removed, array.policy)
+    };
+    for entry in removed {
+        policy.release(entry);
     }
 }
 
@@ -3816,13 +4851,15 @@ unsafe extern "C" fn animator(receiver: Id, _sel: Sel) -> Id {
     receiver
 }
 
-unsafe extern "C" fn tracking_areas(receiver: Id, sel: Sel) -> Id {
+unsafe extern "C" fn tracking_areas(receiver: Id, _sel: Sel) -> Id {
     let view = view_of(receiver);
     if view.tracking_areas.is_null() {
-        // SAFETY: `-addTrackingArea:` is `void (id, SEL, id)`, and adding nil
-        // is what makes the empty list without adding anything to it.
-        unsafe { add_tracking_area(receiver, sel, std::ptr::null_mut()) };
-        unsafe { remove_tracking_area(receiver, sel, std::ptr::null_mut()) };
+        let array = corefoundation::collections::new_array(
+            &[],
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            true,
+        );
+        view.tracking_areas = array as Id;
     }
     view.tracking_areas
 }
@@ -6981,21 +8018,260 @@ mod tests {
         let last = view(rect(0.0, 0.0, 10.0, 10.0));
         let set = objc::sel::get("setNextKeyView:");
         let valid = objc::sel::get("nextValidKeyView");
+        let previous = objc::sel::get("previousValidKeyView");
         // SAFETY: views of this crate's.
+        let pool = objc::arc::pool_push();
         unsafe {
             set_next_key_view(first, set, skipped);
             set_next_key_view(skipped, set, last);
             assert_eq!(next_valid_key_view(first, valid), last);
+            assert_eq!(objc::msg_send!(last, previous; Id), first);
             // A loop back to `first` has no other view that can become key.
             set_next_key_view(skipped, set, first);
             assert!(next_valid_key_view(first, valid).is_null());
+            assert!(objc::msg_send!(first, previous; Id).is_null());
+            assert!(objc::msg_send!(last, previous; Id).is_null());
             set_next_key_view(first, set, std::ptr::null_mut());
             set_next_key_view(skipped, set, std::ptr::null_mut());
             set_next_key_view(last, set, std::ptr::null_mut());
         }
+        objc::arc::pool_pop(pool);
         objc::arc::release(first);
         objc::arc::release(skipped);
         objc::arc::release(last);
+    }
+
+    #[test]
+    fn next_key_view_zeroes_when_target_deallocates_and_retains_across_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::bootstrap();
+        static DROPPED_IN_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+        static SURVIVED_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn release_self_and_accept(receiver: Id, _sel: Sel) -> u8 {
+            if DROPPED_IN_CALLBACK.swap(0, Ordering::AcqRel) == receiver as usize {
+                // Drop the caller's reference while `nextValidKeyView` is walking.
+                objc::arc::release(receiver);
+            }
+            // Still alive because `next_valid_key_view_retained` holds a +1 ref.
+            SURVIVED_CALLBACK.store(receiver as usize, Ordering::Release);
+            1
+        }
+
+        let base = objc::class::lookup(c"NSView").expect("NSView");
+        let class =
+            objc::class::allocate_pair(Some(base), c"KeyViewSelfReleaser", 0).expect("a subclass");
+        class.add_method(
+            objc::sel::get("canBecomeKeyView"),
+            release_self_and_accept as objc::class::Imp,
+            c"c16@0:8",
+        );
+        objc::class::register_pair(class);
+
+        let first = view(rect(0.0, 0.0, 10.0, 10.0));
+        let transient = view(rect(0.0, 0.0, 10.0, 10.0));
+        let set = objc::sel::get("setNextKeyView:");
+        let get = objc::sel::get("nextKeyView");
+        let pool = objc::arc::pool_push();
+        // SAFETY: views created above.
+        unsafe {
+            set_next_key_view(first, set, transient);
+            objc::arc::release(transient);
+            assert!(
+                next_key_view(first, get).is_null(),
+                "deallocated target must zero the weak key-view link"
+            );
+
+            let self_releaser = objc::object::create_instance(class, 0);
+            set_next_key_view(first, set, self_releaser);
+            DROPPED_IN_CALLBACK.store(self_releaser as usize, Ordering::Release);
+            SURVIVED_CALLBACK.store(0, Ordering::Release);
+
+            let retained = next_valid_key_view_retained(first)
+                .expect("callback-released candidate must stay alive and be returned retained");
+            assert_eq!(retained, self_releaser);
+            assert_eq!(
+                SURVIVED_CALLBACK.load(Ordering::Acquire),
+                self_releaser as usize
+            );
+            objc::arc::release(retained);
+        }
+        objc::arc::pool_pop(pool);
+        objc::arc::release(first);
+    }
+
+    #[test]
+    fn note_geometry_change_keeps_view_alive_when_frame_observer_releases_it() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::bootstrap();
+        static TARGET_VIEW: AtomicUsize = AtomicUsize::new(0);
+        static RELEASED_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static EVENTS: Mutex<Vec<(&'static str, usize, (f64, f64))>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn on_frame_changed(_receiver: Id, _sel: Sel, note: Id) {
+            let sender = unsafe { objc::msg_send!(note, objc::sel::get("object"); Id) };
+            let origin = bounds_of(sender).origin;
+            EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push((
+                "frame",
+                sender as usize,
+                (origin.x, origin.y),
+            ));
+            if TARGET_VIEW.swap(0, Ordering::AcqRel) == sender as usize {
+                RELEASED_COUNT.fetch_add(1, Ordering::AcqRel);
+                // Drop the caller's sole external reference inside FRAME_DID_CHANGE.
+                objc::arc::release(sender);
+            }
+        }
+
+        unsafe extern "C" fn on_bounds_changed(_receiver: Id, _sel: Sel, note: Id) {
+            let sender = unsafe { objc::msg_send!(note, objc::sel::get("object"); Id) };
+            let origin = bounds_of(sender).origin;
+            EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push((
+                "bounds",
+                sender as usize,
+                (origin.x, origin.y),
+            ));
+            if TARGET_VIEW.swap(0, Ordering::AcqRel) == sender as usize {
+                RELEASED_COUNT.fetch_add(1, Ordering::AcqRel);
+                // Drop the caller's sole external reference inside the first BOUNDS_DID_CHANGE.
+                objc::arc::release(sender);
+            }
+        }
+
+        let base = objc::class::lookup(c"NSObject").expect("NSObject");
+        let obs_class = objc::class::allocate_pair(Some(base), c"GeometryReleaseObserver", 0)
+            .expect("GeometryReleaseObserver");
+        obs_class.add_method(
+            objc::sel::get("onFrame:"),
+            on_frame_changed as objc::class::Imp,
+            c"v24@0:8@16",
+        );
+        obs_class.add_method(
+            objc::sel::get("onBounds:"),
+            on_bounds_changed as objc::class::Imp,
+            c"v24@0:8@16",
+        );
+        objc::class::register_pair(obs_class);
+
+        let observer = objc::object::create_instance(obs_class, 0);
+        let center = unsafe {
+            objc::msg_send!(
+                objc::class::lookup(c"NSNotificationCenter").expect("NSNotificationCenter")
+                    as *const objc::class::Class as Id,
+                objc::sel::get("defaultCenter"); Id
+            )
+        };
+        let frame_name = foundation::string::from_str(FRAME_DID_CHANGE);
+        let bounds_name = foundation::string::from_str(BOUNDS_DID_CHANGE);
+
+        // Phase 1: compound `-setFrame:` changing both origin and size.
+        let target = view(rect(0.0, 0.0, 10.0, 10.0));
+        let target_weak = Box::into_raw(Box::new(std::ptr::null_mut::<c_void>()));
+        objc::arc::init_weak(target_weak, target);
+        TARGET_VIEW.store(target as usize, Ordering::Release);
+        RELEASED_COUNT.store(0, Ordering::Release);
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        unsafe {
+            objc::msg_send!(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                observer => Id,
+                objc::sel::get("onFrame:") => Sel,
+                frame_name => Id,
+                target => Id; ()
+            );
+            objc::msg_send!(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                observer => Id,
+                objc::sel::get("onBounds:") => Sel,
+                bounds_name => Id,
+                target => Id; ()
+            );
+            // `onFrame:` drops the caller's sole reference during `-setFrameOrigin:`,
+            // before `-setFrameSize:` and `BOUNDS_DID_CHANGE` run.
+            objc::msg_send!(
+                target,
+                objc::sel::get("setFrame:"),
+                rect(5.0, 5.0, 40.0, 40.0) => NSRect; ()
+            );
+            objc::msg_send!(center, objc::sel::get("removeObserver:"), observer => Id; ());
+        }
+        assert_eq!(RELEASED_COUNT.load(Ordering::Acquire), 1);
+        assert_eq!(
+            *EVENTS.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![
+                ("frame", target as usize, (0.0, 0.0)),
+                ("frame", target as usize, (0.0, 0.0)),
+                ("bounds", target as usize, (0.0, 0.0)),
+            ]
+        );
+        assert!(
+            objc::arc::weak_address(target_weak).is_null(),
+            "setFrame: frees the view once the compound setter finishes"
+        );
+
+        // Phase 2: compound `-setBounds:` changing both size and origin.
+        let bounds_target = view(rect(0.0, 0.0, 10.0, 10.0));
+        let bounds_weak = Box::into_raw(Box::new(std::ptr::null_mut::<c_void>()));
+        objc::arc::init_weak(bounds_weak, bounds_target);
+        TARGET_VIEW.store(bounds_target as usize, Ordering::Release);
+        RELEASED_COUNT.store(0, Ordering::Release);
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        unsafe {
+            objc::msg_send!(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                observer => Id,
+                objc::sel::get("onFrame:") => Sel,
+                frame_name => Id,
+                bounds_target => Id; ()
+            );
+            objc::msg_send!(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                observer => Id,
+                objc::sel::get("onBounds:") => Sel,
+                bounds_name => Id,
+                bounds_target => Id; ()
+            );
+            // `onFrame:` drops the caller's sole reference during size update,
+            // before `BOUNDS_DID_CHANGE` for size and `set_bounds_origin` run.
+            objc::msg_send!(
+                bounds_target,
+                objc::sel::get("setBounds:"),
+                rect(3.0, 4.0, 25.0, 25.0) => NSRect; ()
+            );
+            objc::msg_send!(center, objc::sel::get("removeObserver:"), observer => Id; ());
+        }
+        assert_eq!(RELEASED_COUNT.load(Ordering::Acquire), 1);
+        assert_eq!(
+            *EVENTS.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![
+                ("frame", bounds_target as usize, (0.0, 0.0)),
+                ("bounds", bounds_target as usize, (0.0, 0.0)),
+                ("bounds", bounds_target as usize, (3.0, 4.0)),
+            ]
+        );
+        assert!(
+            objc::arc::weak_address(bounds_weak).is_null(),
+            "setBounds: frees the view once the compound setter finishes"
+        );
+        // SAFETY: weak slots created in this test, destroyed after final read.
+        unsafe {
+            objc::arc::destroy_weak(target_weak);
+            objc::arc::destroy_weak(bounds_weak);
+            drop(Box::from_raw(target_weak));
+            drop(Box::from_raw(bounds_weak));
+        }
+        objc::arc::release(frame_name);
+        objc::arc::release(bounds_name);
+        objc::arc::release(observer);
     }
 
     #[test]

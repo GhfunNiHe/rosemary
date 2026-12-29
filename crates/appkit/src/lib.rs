@@ -1019,6 +1019,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ),
     // Accessibility attribute names, whose values are Apple's strings. Nothing
     // here reads accessibility overrides, but a program sets them by name.
+    (
+        "_NSAccessibilityLayoutAreaRole",
+        accessibility::LAYOUT_AREA_ROLE,
+    ),
     ("_NSAccessibilityHelpAttribute", "AXHelp"),
     ("_NSAccessibilityTitleAttribute", "AXTitle"),
     ("_NSAccessibilityDescriptionAttribute", "AXDescription"),
