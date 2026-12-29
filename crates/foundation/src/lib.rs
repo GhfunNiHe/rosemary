@@ -357,6 +357,7 @@ pub const CLASSES: &[&str] = &[
     "NSBlockOperation",
     "NSOperationQueue",
     "NSURL",
+    "NSURLCredential",
     "NSJSONSerialization",
     "NSProcessInfo",
     "NSDateFormatter",
@@ -397,6 +398,16 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.extend(corefoundation::base::named_string_globals(
         NOTIFICATION_NAMES,
     ));
+    out.extend(corefoundation::base::named_string_globals(&[
+        "NSURLAuthenticationMethodDefault",
+        "NSURLAuthenticationMethodHTTPBasic",
+        "NSURLAuthenticationMethodHTTPDigest",
+        "NSURLAuthenticationMethodHTMLForm",
+        "NSURLAuthenticationMethodNTLM",
+        "NSURLAuthenticationMethodNegotiate",
+        "NSURLAuthenticationMethodClientCertificate",
+        "NSURLAuthenticationMethodServerTrust",
+    ]));
     // `const int64_t`, read as a number.
     out.push((
         "_NSURLSessionTransferSizeUnknown".to_string(),
@@ -602,22 +613,6 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     // Archiving, errors and proxies.
     ("_NSDebugDescriptionErrorKey", "NSDebugDescription"),
     ("_NSKeyedArchiveRootObjectKey", "root"),
-    (
-        "_kCFProxyTypeAutoConfigurationJavaScript",
-        "kCFProxyTypeAutoConfigurationJavaScript",
-    ),
-    (
-        "_kCFProxyAutoConfigurationURLKey",
-        "kCFProxyAutoConfigurationURLKey",
-    ),
-    (
-        "_kCFProxyAutoConfigurationJavaScriptKey",
-        "kCFProxyAutoConfigurationJavaScriptKey",
-    ),
-    (
-        "_kCFProxyTypeAutoConfigurationURL",
-        "kCFProxyTypeAutoConfigurationURL",
-    ),
 ];
 
 pub const NOTIFICATION_NAMES: &[&str] = &[
@@ -640,6 +635,13 @@ mod tests {
     use super::*;
     use objc::object::Id;
     use objc::sel::Sel;
+
+    #[cfg(windows)]
+    #[test]
+    fn file_read_errors_use_posix_codes_on_windows() {
+        let denied = libc::os::error::from_errno(libc::EACCES);
+        assert_eq!(file_read_code(&denied), 257);
+    }
 
     /// Send a message whose prototype the caller states.
     ///
@@ -693,6 +695,38 @@ mod tests {
             let object = unsafe { *(*address as *const Id) };
             assert!(!object.is_null(), "{symbol} must hold an NSString");
             assert_eq!(unsafe { string::bytes(object) }, value.as_bytes());
+        }
+    }
+
+    /// The file-handle, ubiquity and URL error keys are read as `NSString *`
+    /// variables, so a missing cell leaves the GOT slot zero and faults.
+    #[test]
+    fn new_foundation_data_globals_hold_their_string_values() {
+        bootstrap();
+        let symbols = data_symbols();
+        for value in [
+            "NSFileHandleDataAvailableNotification",
+            "NSFileHandleReadCompletionNotification",
+            "NSUbiquityIdentityDidChangeNotification",
+            "NSURLErrorFailingURLPeerTrustErrorKey",
+        ] {
+            let symbol = format!("_{value}");
+            let (_, address) = symbols
+                .iter()
+                .find(|(name, _)| name == &symbol)
+                .unwrap_or_else(|| panic!("missing Foundation data symbol {symbol}"));
+            // SAFETY: `string_globals` registers each value as a pointer-sized
+            // cell and the test just looked up its actual returned address.
+            let object = unsafe { *(*address as *const Id) };
+            assert!(!object.is_null(), "{symbol} must hold an NSString");
+            assert_eq!(unsafe { string::bytes(object) }, value.as_bytes());
+        }
+        for name in ["NSPersonNameComponents", "NSPersonNameComponentsFormatter"] {
+            let symbol = format!("_OBJC_CLASS_$_{name}");
+            assert!(
+                symbols.iter().any(|(n, addr)| n == &symbol && *addr != 0),
+                "{symbol} is exported"
+            );
         }
     }
 

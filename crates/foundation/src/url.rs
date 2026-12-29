@@ -407,7 +407,7 @@ unsafe extern "C" fn url_by_appending_path_component(receiver: Id, _sel: Sel, na
         return std::ptr::null_mut();
     };
     let joined = format!("{}/{name}", base.trim_end_matches('/'));
-    let directory = std::path::Path::new(&joined).is_dir();
+    let directory = prefix::ns::existing_host_path(&joined).is_dir();
     autoreleased_file_url(&joined, directory)
 }
 
@@ -475,17 +475,7 @@ unsafe extern "C" fn path_extension(receiver: Id, _sel: Sel) -> Id {
     let Some(url) = (unsafe { corefoundation::url::as_url(receiver as _) }) else {
         return std::ptr::null_mut();
     };
-    let path = url.path();
-    let component = path
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-    let extension = component
-        .rsplit_once('.')
-        .filter(|(stem, _)| !stem.is_empty())
-        .map_or("", |(_, ext)| ext);
-    autoreleased(extension)
+    autoreleased(url.path_extension().as_deref().unwrap_or_default())
 }
 
 unsafe extern "C" fn path_components(receiver: Id, _sel: Sel) -> Id {
@@ -523,16 +513,6 @@ unsafe extern "C" fn url_by_deleting_path_extension(receiver: Id, _sel: Sel) -> 
     unsafe { corefoundation::api::CFAutorelease(url) as Id }
 }
 
-fn reachability_error_code(error: &std::io::Error) -> i64 {
-    match error.errno() {
-        Some(libc::ENOENT) => 260,
-        Some(libc::EACCES | libc::EPERM) => 257,
-        Some(libc::ENAMETOOLONG | libc::EINVAL) => 258,
-        _ if error.kind() == std::io::ErrorKind::InvalidInput => 258,
-        _ => 256,
-    }
-}
-
 /// Reachability concerns the directory entry, including a dangling symlink.
 /// On success Foundation leaves the caller's error word untouched.
 unsafe extern "C" fn check_resource_is_reachable(receiver: Id, _sel: Sel, error: *mut Id) -> u8 {
@@ -554,7 +534,7 @@ unsafe extern "C" fn check_resource_is_reachable(receiver: Id, _sel: Sel, error:
     if error.is_null() {
         return 0;
     }
-    let code = reachability_error_code(&cause);
+    let code = crate::file_read_code(&cause);
     let description = format!("The resource at {path} could not be reached: {cause}");
     let path_value = crate::string::from_str(&path);
     let description_value = crate::string::from_str(&description);
@@ -615,8 +595,8 @@ unsafe extern "C" fn CFURLResourceIsReachable(url: Id, error: *mut Id) -> u8 {
 
 exports::exports! {
     functions {
-        "CFURLResourceIsReachable" => CFURLResourceIsReachable,
-        "CFURLCheckResourceIsReachable" => CFURLResourceIsReachable,
+        "CFURLResourceIsReachable" | "CFURLCheckResourceIsReachable" => CFURLResourceIsReachable,
+        "CFURLCreateFileReferenceURL" => CFURLCreateFileReferenceURL,
     }
 }
 
@@ -679,9 +659,9 @@ unsafe extern "C" fn resource_values_for_keys(
         return std::ptr::null_mut();
     };
     // SAFETY: null or an array.
-    let Some(keys) =
-        (unsafe { corefoundation::collections::array(keys as corefoundation::base::CFTypeRef) })
-    else {
+    let Some(keys) = (unsafe {
+        corefoundation::collections::array_view(keys as corefoundation::base::CFTypeRef)
+    }) else {
         return std::ptr::null_mut();
     };
 
@@ -689,7 +669,7 @@ unsafe extern "C" fn resource_values_for_keys(
         corefoundation::base::CFTypeRef,
         corefoundation::base::CFTypeRef,
     )> = Vec::new();
-    for key in keys.values.clone() {
+    for &key in keys.values {
         // SAFETY: an element of a live array, which a caller of this method
         // fills with `NSString`s.
         let name =
@@ -974,32 +954,53 @@ unsafe extern "C" fn is_file_reference_url(receiver: Id, _sel: Sel) -> u8 {
     u8::from(is_reference)
 }
 
-/// `-fileReferenceURL`: `file:///.file/id=<device>.<inode>`, which keeps naming
-/// the file across renames. nil when the file does not exist or the URL is not
-/// a file URL, as Apple answers.
+/// `-fileReferenceURL`: nil when the file does not exist or the URL is not a file URL.
 unsafe extern "C" fn file_reference_url(receiver: Id, _sel: Sel) -> Id {
+    objc::arc::autorelease(unsafe {
+        CFURLCreateFileReferenceURL(std::ptr::null_mut(), receiver, std::ptr::null_mut())
+    })
+}
+
+#[allow(non_snake_case)]
+unsafe extern "C" fn CFURLCreateFileReferenceURL(_allocator: Id, url: Id, error: *mut Id) -> Id {
+    let result = unsafe { create_file_reference(url) };
+    match result {
+        Ok(reference) => reference,
+        Err((code, description)) => {
+            if let Some(error) = unsafe { error.as_mut() } {
+                *error = crate::error::create("NSCocoaErrorDomain", code, &description, &[]);
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+unsafe fn create_file_reference(receiver: Id) -> Result<Id, (i64, String)> {
     use libc::os::fs::MetadataExt;
-    // SAFETY: the receiver is an `NSURL`.
-    let Some(url) =
-        (unsafe { corefoundation::url::as_url(receiver as corefoundation::base::CFTypeRef) })
-    else {
-        return std::ptr::null_mut();
+
+    const READ_UNSUPPORTED_SCHEME: i64 = 262;
+    let url = unsafe { corefoundation::url::as_url(receiver as _) };
+    let Some(url) = url.filter(|url| url.is_file_url()) else {
+        return Err((
+            READ_UNSUPPORTED_SCHEME,
+            "The URL could not be converted because it is not a file URL.".to_string(),
+        ));
     };
     if url.reference_target.is_some() {
-        return objc::arc::autorelease(objc::arc::retain(receiver));
+        return Ok(objc::arc::retain(receiver));
     }
-    let Some(path) = url.file_path() else {
-        return std::ptr::null_mut();
-    };
-    let Ok(meta) = libc::os::fs::metadata(prefix::ns::existing_host_path(&path)) else {
-        return std::ptr::null_mut();
-    };
+    let path = url.path();
+    let meta = libc::os::fs::metadata(prefix::ns::existing_host_path(&path)).map_err(|cause| {
+        (
+            crate::file_read_code(&cause),
+            format!("The resource at {path} could not be referenced: {cause}"),
+        )
+    })?;
     let target = corefoundation::url::new_file_url(&path, meta.is_dir());
-    // SAFETY: a URL this call just made.
     let target_text = unsafe { text_of(target as Id) }.unwrap_or_default();
     objc::arc::release(target as Id);
     let id = format!("{}.{}", meta.dev(), meta.ino());
-    objc::arc::autorelease(corefoundation::url::new_file_reference(&id, &target_text) as Id)
+    Ok(corefoundation::url::new_file_reference(&id, &target_text) as Id)
 }
 
 /// `-URLByResolvingSymlinksInPath`: symlinks are resolved when the path exists;
@@ -1185,6 +1186,129 @@ unsafe extern "C" fn bookmark_data_with_contents_of_url(
     }
 }
 
+//
+// NSURLCredential
+//
+
+/// The state of one `NSURLCredential`.
+struct Credential {
+    user: String,
+    password: Option<String>,
+    /// `NSURLCredentialPersistence`.
+    persistence: usize,
+}
+
+fn credential_class() -> &'static objc::class::Class {
+    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let ptr = *CLASS.get_or_init(|| {
+        objc::class::ptr(crate::boxed::register::<Credential>(
+            c"NSURLCredential",
+            None,
+        )) as usize
+    });
+    // SAFETY: a class this function registered.
+    unsafe { objc::class::from_ptr(ptr as *const objc::class::Class).expect("a class") }
+}
+
+/// # Safety
+///
+/// `receiver` must be null or an `NSURLCredential` this runtime allocated.
+unsafe fn credential_of<'a>(receiver: Id) -> Option<&'a mut Credential> {
+    unsafe { crate::boxed::contents::<Credential>(receiver, credential_class()) }
+}
+
+/// The text of a string argument, or the empty string for nil.
+///
+/// # Safety
+///
+/// `text` must be an `NSString` or nil.
+unsafe fn credential_text(text: Id) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&unsafe { crate::string::bytes(text) }).into_owned()
+}
+
+unsafe extern "C" fn credential_with_user(
+    _class: Id,
+    _sel: Sel,
+    user: Id,
+    password: Id,
+    persistence: usize,
+) -> Id {
+    // SAFETY: the arguments are strings or nil.
+    let state = Credential {
+        user: unsafe { credential_text(user) },
+        password: (!password.is_null()).then(|| unsafe { credential_text(password) }),
+        persistence,
+    };
+    objc::arc::autorelease(crate::boxed::make(credential_class(), state))
+}
+
+unsafe extern "C" fn credential_init_with_user(
+    receiver: Id,
+    _sel: Sel,
+    user: Id,
+    password: Id,
+    persistence: usize,
+) -> Id {
+    // SAFETY: the arguments are strings or nil.
+    let state = Credential {
+        user: unsafe { credential_text(user) },
+        password: (!password.is_null()).then(|| unsafe { credential_text(password) }),
+        persistence,
+    };
+    // SAFETY: a newly allocated instance of this class.
+    unsafe { crate::boxed::fill(receiver, state) };
+    receiver
+}
+
+unsafe extern "C" fn credential_user(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an `NSURLCredential`.
+    let Some(credential) = (unsafe { credential_of(receiver) }) else {
+        return std::ptr::null_mut();
+    };
+    objc::arc::autorelease(crate::string::from_str(&credential.user.clone()))
+}
+
+unsafe extern "C" fn credential_password(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an `NSURLCredential`.
+    let Some(Some(password)) = (unsafe { credential_of(receiver) }).map(|c| c.password.clone())
+    else {
+        return std::ptr::null_mut();
+    };
+    objc::arc::autorelease(crate::string::from_str(&password))
+}
+
+unsafe extern "C" fn credential_has_password(receiver: Id, _sel: Sel) -> u8 {
+    // SAFETY: an `NSURLCredential`.
+    u8::from(
+        (unsafe { credential_of(receiver) })
+            .is_some_and(|credential| credential.password.is_some()),
+    )
+}
+
+unsafe extern "C" fn credential_persistence(receiver: Id, _sel: Sel) -> usize {
+    // SAFETY: an `NSURLCredential`.
+    (unsafe { credential_of(receiver) }).map_or(0, |credential| credential.persistence)
+}
+
+fn install_credential() {
+    let class = credential_class();
+    class_methods!(class, {
+        "credentialWithUser:password:persistence:" => credential_with_user,
+            c"@40@0:8@16@24Q32"
+    });
+    methods!(class, {
+        "initWithUser:password:persistence:" => credential_init_with_user,
+            c"@40@0:8@16@24Q32";
+        "user" => credential_user, c"@16@0:8";
+        "password" => credential_password, c"@16@0:8";
+        "hasPassword" => credential_has_password, c"c16@0:8";
+        "persistence" => credential_persistence, c"Q16@0:8"
+    });
+}
+
 pub(crate) fn install() {
     let class = corefoundation::url::class();
     // On `NSURL` rather than on the concrete class, so `+URLWithString:` reaches
@@ -1261,6 +1385,7 @@ pub(crate) fn install() {
         "getResourceValue:forKey:error:" => get_resource_value, c"B40@0:8^@16@24^@32";
         "setResourceValue:forKey:error:" => set_resource_value, c"B40@0:8@16@24^@32";
     });
+    install_credential();
 }
 
 unsafe extern "C" fn url_copy(receiver: Id, _sel: Sel) -> Id {
@@ -1274,21 +1399,87 @@ unsafe extern "C" fn url_copy_with_zone(receiver: Id, sel: Sel, _zone: *const ()
 #[cfg(test)]
 mod tests {
     #[test]
-    fn reachability_maps_host_failures_to_cocoa_read_errors() {
-        for (errno, expected) in [
-            (libc::ENOENT, 260),
-            (libc::EACCES, 257),
-            (libc::EPERM, 257),
-            (libc::ENAMETOOLONG, 258),
-            (libc::EINVAL, 258),
-            (libc::ENOTDIR, 256),
-            (libc::EIO, 256),
-        ] {
+    fn file_reference_creation_shares_the_foundation_path_and_owns_failure_errors() {
+        use objc::object::Id;
+
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let directory =
+            std::env::temp_dir().join(format!("rosemary-cf-file-ref-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("original.txt");
+        std::fs::write(&file, b"contents").unwrap();
+        let guest = prefix::ns::to_guest(&file).unwrap();
+        let url = corefoundation::url::new_file_url(guest.to_str().unwrap(), false) as Id;
+        let marker = crate::error::create("TestDomain", 5, "unchanged", &[]);
+        let mut error = marker;
+        unsafe {
+            let reference =
+                super::CFURLCreateFileReferenceURL(std::ptr::null_mut(), url, &mut error);
+            assert!(!reference.is_null());
+            assert_eq!(error, marker);
             assert_eq!(
-                super::reachability_error_code(&libc::os::error::from_errno(errno)),
-                expected
+                super::is_file_reference_url(reference, objc::sel::get("isFileReferenceURL")),
+                1
             );
+            let contents = corefoundation::url::as_url(reference as _).unwrap();
+            assert_eq!(contents.file_path().as_deref(), guest.to_str());
+            let same =
+                super::CFURLCreateFileReferenceURL(std::ptr::null_mut(), reference, &mut error);
+            assert_eq!(same, reference);
+            objc::arc::release(same);
+            let objc_reference = super::file_reference_url(url, objc::sel::get("fileReferenceURL"));
+            assert_eq!(
+                corefoundation::url::as_url(objc_reference as _)
+                    .unwrap()
+                    .text,
+                contents.text
+            );
+            objc::arc::release(reference);
+            objc::arc::release(url);
+            objc::arc::release(marker);
         }
+        let missing = prefix::ns::to_guest(&directory.join("missing")).unwrap();
+        let missing_url = corefoundation::url::new_file_url(missing.to_str().unwrap(), false) as Id;
+        let non_file = corefoundation::url::new("https://example.test/") as Id;
+        for (url, expected) in [(missing_url, 260), (non_file, 262)] {
+            let mut error = std::ptr::null_mut();
+            unsafe {
+                assert!(
+                    super::CFURLCreateFileReferenceURL(std::ptr::null_mut(), url, &mut error)
+                        .is_null()
+                );
+                assert!(!error.is_null());
+                let send: unsafe extern "C" fn(Id, objc::sel::Sel) -> i64 =
+                    std::mem::transmute(objc::msg::entry());
+                assert_eq!(send(error, objc::sel::get("code")), expected);
+                assert_eq!(corefoundation::api::CFGetRetainCount(error as _), 1);
+                objc::arc::release(error);
+                objc::arc::release(url);
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn path_extensions_share_corefoundation_validation_and_use_an_empty_string_for_none() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        for (text, expected) in [
+            ("file:///tmp/report%2Edocx", "docx"),
+            ("file:///tmp/.hidden", ""),
+            ("file:///tmp/report.txt%2Fextra", ""),
+        ] {
+            let url = corefoundation::url::new(text);
+            unsafe {
+                let extension = super::path_extension(url as _, objc::sel::get("pathExtension"));
+                assert!(!extension.is_null());
+                assert_eq!(crate::string::bytes(extension), expected.as_bytes());
+                corefoundation::api::CFRelease(url);
+            }
+        }
+        objc::arc::pool_pop(pool);
     }
 
     #[test]
@@ -1313,5 +1504,57 @@ mod tests {
         assert_eq!(standardized_file_path("/../../a"), "/a");
         assert_eq!(standardized_file_path("a/../../b"), "../b");
         assert_eq!(standardized_file_path("/"), "/");
+    }
+
+    #[test]
+    fn a_credential_keeps_its_user_password_and_persistence() {
+        use objc::object::Id;
+
+        crate::bootstrap();
+        let class = objc::class::ptr(super::credential_class()) as Id;
+        // SAFETY: direct calls with the signatures installed above.
+        unsafe {
+            let credential = super::credential_with_user(
+                class,
+                objc::sel::get("credentialWithUser:password:persistence:"),
+                crate::string::from_str("alice"),
+                crate::string::from_str("secret"),
+                2,
+            );
+            assert_eq!(
+                crate::string::bytes(super::credential_user(credential, objc::sel::get("user"))),
+                b"alice"
+            );
+            assert_eq!(
+                crate::string::bytes(super::credential_password(
+                    credential,
+                    objc::sel::get("password")
+                )),
+                b"secret"
+            );
+            assert_eq!(
+                super::credential_has_password(credential, objc::sel::get("hasPassword")),
+                1
+            );
+            assert_eq!(
+                super::credential_persistence(credential, objc::sel::get("persistence")),
+                2
+            );
+
+            let alloc = objc::object::create_instance(super::credential_class(), 0);
+            let empty = super::credential_init_with_user(
+                alloc,
+                objc::sel::get("initWithUser:password:persistence:"),
+                crate::string::from_str("bob"),
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(
+                super::credential_has_password(empty, objc::sel::get("hasPassword")),
+                0
+            );
+            assert!(super::credential_password(empty, objc::sel::get("password")).is_null());
+            objc::arc::release(empty);
+        }
     }
 }
