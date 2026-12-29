@@ -605,6 +605,10 @@ pub unsafe extern "C" fn proc_pidfdinfo(
     buffer: *mut c_void,
     size: c_int,
 ) -> c_int {
+    if size < 0 {
+        crate::errno::set(libc::EINVAL);
+        return 0;
+    }
     let pid = if pid == 0 {
         crate::process::host_self()
     } else {
@@ -1477,5 +1481,65 @@ mod tests {
         assert_eq!((rc, rate, flags), (0, -1, WAKEMON_DISABLE));
         let rc = unsafe { proc_get_wakemon_params(me, std::ptr::null_mut(), &mut flags) };
         assert_eq!(rc, crate::errno::from_host(libc::EFAULT));
+    }
+
+    #[test]
+    fn fdinfo_rejects_a_negative_size_even_for_a_size_query() {
+        crate::errno::set(0);
+        // SAFETY: a null buffer asks only for the size.
+        let bytes = unsafe { proc_pidfdinfo(0, -1, PROC_PIDFDVNODEINFO, std::ptr::null_mut(), -1) };
+        assert_eq!(bytes, 0);
+        assert_eq!(crate::errno::get(), libc::EINVAL);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn fdinfo_reports_a_vnode_backed_descriptor() {
+        use libc::os::fd::AsRawFd;
+        let file = std::fs::File::open("/dev/null").expect("/dev/null");
+        let fd = file.as_raw_fd();
+        // SAFETY: a plain-data record this test sized.
+        let mut record: VnodeFdInfo = unsafe { std::mem::zeroed() };
+        let bytes = unsafe {
+            proc_pidfdinfo(
+                0,
+                fd,
+                PROC_PIDFDVNODEPATHINFO,
+                (&raw mut record).cast(),
+                size_of::<VnodeFdInfo>() as c_int,
+            )
+        };
+        assert_eq!(bytes, size_of::<VnodeFdInfo>() as c_int);
+        assert_eq!(record.pfi.fi_type, FDTYPE_VNODE as i32);
+        assert_eq!(record.pvip.vi_type, 4, "a character device");
+        let path = &record.pvip.vip_path;
+        let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+        assert_eq!(&path[..end], b"/dev/null");
+
+        // The size-only form hands back the size without writing.
+        // SAFETY: a null buffer asks only for the size.
+        let wanted = unsafe { proc_pidfdinfo(0, fd, PROC_PIDFDVNODEINFO, std::ptr::null_mut(), 0) };
+        assert_eq!(
+            wanted,
+            std::mem::offset_of!(VnodeFdInfo, pvip.vip_path) as c_int
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn fdinfo_refuses_another_process_an_unknown_fd_and_an_unknown_flavour() {
+        use libc::os::fd::AsRawFd;
+        // SAFETY: a plain-data record.
+        let mut record: VnodeFdInfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<VnodeFdInfo>() as c_int;
+        let mut ask = |pid, fd, flavor| unsafe {
+            proc_pidfdinfo(pid, fd, flavor, (&raw mut record).cast(), size)
+        };
+        assert_eq!(ask(1, 0, PROC_PIDFDVNODEINFO), 0, "another process");
+        assert_eq!(ask(0, 1 << 20, PROC_PIDFDVNODEINFO), 0, "not open");
+        assert_eq!(crate::errno::get(), libc::EBADF);
+        let file = std::fs::File::open("/dev/null").expect("/dev/null");
+        assert_eq!(ask(0, file.as_raw_fd(), 999), 0, "unknown flavour");
+        assert_eq!(crate::errno::get(), libc::ENOTSUP);
     }
 }

@@ -640,8 +640,11 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: u32) -> c
 /// As [`open`].
 pub unsafe extern "C" fn creat(path: *const c_char, mode: libc::mode_t) -> c_int {
     use crate::fcntl::oflag::{O_CREAT, O_TRUNC, O_WRONLY};
+    // `mode_t` is `u16` on macOS and `u32` on Linux.
+    #[allow(clippy::useless_conversion)]
+    let mode = mode.into();
     // SAFETY: the caller's obligations, unchanged.
-    unsafe { open(path, O_WRONLY | O_CREAT | O_TRUNC, mode.into()) }
+    unsafe { open(path, O_WRONLY | O_CREAT | O_TRUNC, mode) }
 }
 
 /// `O_DP_GETRAWENCRYPTED` and `O_DP_GETRAWUNENCRYPTED`, which ask for a

@@ -91,6 +91,12 @@ fn thread_bits(thread: libc::pthread_t) -> u64 {
     unsafe { core::mem::transmute_copy(&thread) }
 }
 
+/// Darwin's `MAXTHREADNAMESIZE`: the longest thread name, plus its NUL.
+///
+/// A longer name is cut to its first 63 bytes, the length Darwin itself keeps;
+/// the registry and the process-server record both store that effective name.
+const MAX_THREAD_NAME_SIZE: usize = 64;
+
 mod thread_ids {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,6 +113,10 @@ mod thread_ids {
         #[cfg(not(target_os = "macos"))]
         id: u32,
         qos: AtomicU64,
+        /// The full Darwin name, NUL-padded. The host's `comm` only keeps the
+        /// first fifteen bytes, so this is what a full read-back returns.
+        #[cfg(not(target_os = "macos"))]
+        name: Mutex<Option<[u8; super::MAX_THREAD_NAME_SIZE]>>,
         wait: Mutex<Wait>,
     }
 
@@ -205,6 +215,37 @@ mod thread_ids {
             .map(|entry| entry.qos.load(Ordering::Acquire))
     }
 
+    /// Save `bytes` as this thread's full Darwin name, cut to fit the buffer.
+    #[cfg(not(target_os = "macos"))]
+    pub fn set_name(bytes: &[u8]) {
+        let mut stored = [0u8; super::MAX_THREAD_NAME_SIZE];
+        let n = bytes.len().min(stored.len() - 1);
+        stored[..n].copy_from_slice(&bytes[..n]);
+        if let Some(me) = current() {
+            *me.name.lock().unwrap_or_else(|e| e.into_inner()) = Some(stored);
+        }
+    }
+
+    /// The full name saved for the host thread `host`, if one was set.
+    #[cfg(not(target_os = "macos"))]
+    pub fn name(host: u64) -> Option<[u8; super::MAX_THREAD_NAME_SIZE]> {
+        threads()
+            .get(&host)
+            .and_then(|entry| *entry.name.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The full name saved for the Darwin thread id `id`, if any.
+    ///
+    /// The lookup and the name read share one lock so an exiting thread cannot
+    /// hand its reused `pthread_t` to a different id between the two.
+    #[cfg(not(target_os = "macos"))]
+    pub fn name_by_id(id: u32) -> Option<[u8; super::MAX_THREAD_NAME_SIZE]> {
+        threads()
+            .values()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| *entry.name.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     #[cfg(not(target_os = "macos"))]
     pub fn get(thread: u64) -> Option<u32> {
         threads().get(&thread).map(|entry| entry.id)
@@ -225,7 +266,7 @@ mod thread_ids {
             let mut theirs = 0u64;
             // SAFETY: a registered thread and a live out-parameter.
             let rc = unsafe { super::threadid_np(host, (&raw mut theirs) as usize as u64) };
-            rc == 0 && theirs == u64::from(tid)
+            rc == 0 && (theirs as u32) == tid
         })
     }
 
@@ -269,6 +310,7 @@ mod thread_ids {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn distinct_handles_are_retired_without_losing_live_neighbors() {
         let handles: Vec<_> = (1..=2048).map(Registration::new).collect();
         for entry in &handles {
@@ -779,6 +821,21 @@ unsafe fn stack_of(thread: u64) -> Option<(u64, usize)> {
     (rc == 0).then_some((low as usize as u64, size))
 }
 
+/// Validate a thread name as UTF-8 and cut it to `MAX_THREAD_NAME_SIZE - 1`
+/// bytes on a character boundary.
+fn effective_thread_name(bytes: &[u8]) -> Option<&str> {
+    let name = core::str::from_utf8(bytes).ok()?;
+    let limit = MAX_THREAD_NAME_SIZE - 1;
+    if name.len() <= limit {
+        return Some(name);
+    }
+    let mut end = limit;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(&name[..end])
+}
+
 /// `int pthread_setname_np(const char *)` - **one** argument on Darwin, where Linux
 /// takes the thread as well.
 ///
@@ -793,27 +850,44 @@ pub unsafe extern "C" fn setname_np(name: u64) -> i32 {
     }
     // SAFETY: the caller's NUL-terminated name.
     let full = unsafe { core::ffi::CStr::from_ptr(name as usize as *const libc::c_char) };
-    crate::process::name_thread(&full.to_string_lossy());
+    let bytes = full.to_bytes();
+    // FIXME (ACCURACY): reject non-UTF-8 thread names with EINVAL because
+    // thread info and the process server store UTF-8 names.
+    let Some(effective) = effective_thread_name(bytes) else {
+        return err::EINVAL;
+    };
     #[cfg(target_os = "macos")]
     {
         // SAFETY: the caller's guarantee; Darwin names the calling thread.
-        err::from_host(unsafe { libc::pthread_setname_np(name as usize as *const libc::c_char) })
+        let rc = err::from_host(unsafe {
+            libc::pthread_setname_np(name as usize as *const libc::c_char)
+        });
+        if rc != 0 {
+            return rc;
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        // Linux caps a thread name at sixteen bytes including the NUL and fails the
-        // whole call with `ERANGE` for a longer one, where Darwin truncates. Truncated
-        // here so a guest with a descriptive name gets a name rather than an error.
-        // SAFETY: the caller states `name` is NUL-terminated.
-        let mut buf = [0u8; 16];
-        let bytes = full.to_bytes();
-        let n = bytes.len().min(buf.len() - 1);
-        buf[..n].copy_from_slice(&bytes[..n]);
+        // Linux caps a thread name at sixteen bytes including the NUL and fails
+        // the whole call with `ERANGE` for a longer one, where Darwin truncates.
+        // `TASK_COMM_LEN`: the kernel's `comm`, NUL included.
+        const HOST_COMM_LEN: usize = 16;
+        let effective_bytes = effective.as_bytes();
+        let mut buf = [0u8; HOST_COMM_LEN];
+        let n = effective_bytes.len().min(buf.len() - 1);
+        buf[..n].copy_from_slice(&effective_bytes[..n]);
         // SAFETY: `buf` is NUL-terminated by construction and outlives the call.
-        err::from_host(unsafe {
+        let rc = err::from_host(unsafe {
             libc::pthread_setname_np(libc::pthread_self(), buf.as_ptr() as *const libc::c_char)
-        })
+        });
+        if rc != 0 {
+            return rc;
+        }
+        // Only record the full name once the kernel accepted it.
+        thread_ids::set_name(effective_bytes);
     }
+    crate::process::name_thread(effective);
+    0
 }
 
 /// `int pthread_getname_np(pthread_t, char *, size_t)`.
@@ -821,13 +895,74 @@ pub unsafe extern "C" fn getname_np(thread: u64, name: u64, len: u64) -> i32 {
     if name == 0 || len == 0 {
         return err::EINVAL;
     }
-    err::from_host(unsafe {
-        libc::pthread_getname_np(
-            thread_of(thread),
-            name as usize as *mut libc::c_char,
-            len as usize,
-        )
-    })
+    if thread == 0 {
+        return err::ESRCH;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        err::from_host(unsafe {
+            libc::pthread_getname_np(
+                thread_of(thread),
+                name as usize as *mut libc::c_char,
+                len as usize,
+            )
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // A name the guest set is kept whole in this thread's registry; the host
+        // only holds its truncated `comm` prefix, so prefer the saved name.
+        let host = thread_bits(thread_of(thread));
+        if let Some(saved) = thread_ids::name(host) {
+            let n = saved
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(saved.len())
+                .min(len as usize - 1);
+            // SAFETY: caller provides `len` writable bytes at `name`.
+            unsafe {
+                let dst = name as usize as *mut u8;
+                core::ptr::copy_nonoverlapping(saved.as_ptr(), dst, n);
+                dst.add(n).write(0);
+            }
+            return 0;
+        }
+        // No saved name: read the host's, sized for `MAXTHREADNAMESIZE` so the
+        // read is not cut to sixteen bytes.
+        let mut buf = [0u8; MAX_THREAD_NAME_SIZE];
+        let rc = unsafe {
+            libc::pthread_getname_np(
+                thread_of(thread),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if rc != 0 {
+            return err::from_host(rc);
+        }
+        let n = buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(buf.len())
+            .min(len as usize - 1);
+        // SAFETY: caller provides `len` writable bytes at `name`.
+        unsafe {
+            let dst = name as usize as *mut u8;
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
+            dst.add(n).write(0);
+        }
+        0
+    }
+}
+
+/// The full Darwin name saved for the host thread id `tid`, if this process set
+/// one. The host keeps only the truncated `comm` prefix, so a thread-name query
+/// reads the whole name from here.
+#[cfg(not(target_os = "macos"))]
+pub fn thread_name(tid: u32) -> Option<String> {
+    let raw = thread_ids::name_by_id(tid)?;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    String::from_utf8(raw[..end].to_vec()).ok()
 }
 
 /// `void pthread_jit_write_protect_np(int enabled)`
@@ -921,8 +1056,13 @@ pub unsafe extern "C" fn threadid_np(thread: u64, out: u64) -> i32 {
 /// The vendored `libc++abi`
 /// keys `__cxa_guard_acquire`'s recursion check on it, which is why a program
 /// with a static initializer in a C++ image needs this on Linux at all - so
-/// [`id`] is the answer, unique while the thread runs.
+/// [`id`] is the answer, unique while the thread runs. Mach ports and the tokens
+/// standing in for them on other hosts are both `u32`, so the same type serves
+/// [`from_mach_thread_np`] as its inverse.
 ///
+/// # Safety
+///
+/// `thread` is a `pthread_t` this process issued, or zero for the calling thread.
 pub unsafe extern "C" fn mach_thread_np(thread: u64) -> u32 {
     #[cfg(target_os = "macos")]
     {
@@ -944,14 +1084,31 @@ pub unsafe extern "C" fn mach_thread_np(thread: u64) -> u32 {
     }
 }
 
-/// `pthread_t pthread_from_mach_thread_np(mach_port_t)`, null for a port that
-/// is not a thread of this process.
-pub extern "C" fn from_mach_thread_np(port: u32) -> u64 {
+/// `pthread_t pthread_from_mach_thread_np(mach_port_t)`, Darwin's inverse.
+///
+/// The Mach exception-server handoffs `mbuinstrument` uses carry a thread port
+/// rather than a `pthread_t`; converting it back is the first thing the
+/// instrumenting thread does. The port names this crate hands out are the ones
+/// [`mach_thread_np`] returns, so the lookup goes through the same thread-name
+/// space that [`__pthread_kill`] uses. A borrowed builtin name has no extra
+/// reference to release here, exactly as on Darwin.
+///
+/// Zero - the null `pthread_t` - for a port that does not name a live thread in
+/// this task, which is what Darwin returns for a name it does not recognise.
+///
+/// # Safety
+///
+/// `port` is a borrowed Mach thread name this process previously obtained.
+pub unsafe extern "C" fn from_mach_thread_np(port: u32) -> u64 {
     register_current();
+    #[cfg(not(target_os = "macos"))]
+    if port == id() {
+        return handle::current();
+    }
     let Some((pid, tid)) = crate::mach::space::thread_of(port) else {
         return 0;
     };
-    if pid != crate::process::host_self() {
+    if pid != crate::process::host_self() || !starnix::process::has_thread(tid) {
         return 0;
     }
     thread_ids::find(tid as u32).map_or(0, handle::for_host)
@@ -2245,6 +2402,92 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn mach_thread_np_round_trips_through_from_mach_thread_np() {
+        use std::sync::atomic::AtomicBool;
+
+        static GO: AtomicBool = AtomicBool::new(false);
+        extern "C" fn wait(_: u64) -> u64 {
+            while !GO.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            0
+        }
+
+        GO.store(false, Ordering::Release);
+        let mut worker = 0u64;
+        unsafe {
+            assert_eq!(
+                create(&mut worker as *mut _ as u64, 0, wait as *const () as u64, 0,),
+                0
+            );
+
+            let own_port = mach_thread_np(0);
+            assert_ne!(own_port, 0);
+            let own = handle::pthread_self();
+            assert_eq!(
+                handle::pthread_equal(from_mach_thread_np(own_port), own),
+                1,
+                "the calling thread's port must name its own pthread_t"
+            );
+
+            let worker_port = mach_thread_np(worker);
+            assert_ne!(worker_port, 0);
+            assert_eq!(
+                handle::pthread_equal(from_mach_thread_np(worker_port), worker),
+                1,
+                "a created thread's port must name the pthread_t create issued"
+            );
+
+            GO.store(true, Ordering::Release);
+            assert_eq!(join(worker, 0), 0);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn from_mach_thread_np_rejects_a_live_unregistered_thread() {
+        let (send_tid, receive_tid) = std::sync::mpsc::sync_channel(0);
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            send_tid.send(id()).unwrap();
+            wait.recv().unwrap();
+        });
+        let tid = receive_tid.recv().unwrap();
+        let live = starnix::process::has_thread(tid as i32);
+        let registered = thread_ids::find(tid);
+        // SAFETY: a live kernel thread id, also used as its borrowed port name.
+        let thread = unsafe { from_mach_thread_np(tid) };
+        release.send(()).unwrap();
+        worker.join().unwrap();
+
+        assert!(live);
+        assert_eq!(registered, None);
+        assert_eq!(thread, 0);
+    }
+
+    #[test]
+    fn from_mach_thread_np_is_exported() {
+        let ours = from_mach_thread_np as *const () as usize as u64;
+        assert_eq!(
+            crate::symbol("pthread_from_mach_thread_np"),
+            Some(ours),
+            "the guest import must bind to this implementation"
+        );
+    }
+
+    #[test]
+    fn from_mach_thread_np_rejects_an_unknown_port() {
+        // A port name the space has never handed out names no thread.
+        let bogus = crate::mach::space::MACH_PORT_NULL.wrapping_sub(1);
+        assert_eq!(unsafe { from_mach_thread_np(bogus) }, 0);
+        assert_eq!(
+            unsafe { from_mach_thread_np(crate::mach::space::MACH_PORT_NULL) },
+            0
+        );
+    }
+
     fn this_thread() -> u64 {
         // SAFETY: `pthread_self` is infallible; the handle is pointer-sized.
         unsafe { core::mem::transmute_copy(&libc::pthread_self()) }
@@ -2295,6 +2538,101 @@ mod tests {
             0,
             "the new thread ran with no Darwin thread pointer at all"
         );
+    }
+
+    #[test]
+    fn getname_np_rejects_null_thread_with_esrch() {
+        let mut buf = [0u8; 32];
+        // SAFETY: writable buffer of length 32; null thread must fail with ESRCH.
+        let rc = unsafe { getname_np(0, buf.as_mut_ptr() as u64, buf.len() as u64) };
+        assert_eq!(rc, err::ESRCH);
+    }
+
+    /// The host's `comm` holds fifteen bytes, so a longer name has to survive in
+    /// the registry for `pthread_getname_np` to read it back whole.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_long_thread_name_round_trips_through_setname_and_getname() {
+        const LONG: &str = "com.example.rosemary.worker.thread";
+        assert!(LONG.len() > 20);
+        let c_name = std::ffi::CString::new(LONG).unwrap();
+        // SAFETY: a NUL-terminated name, as `setname_np` requires.
+        assert_eq!(unsafe { setname_np(c_name.as_ptr() as u64) }, 0);
+        // The full name is kept for thread-name queries, not just the host comm.
+        assert_eq!(thread_name(id()).as_deref(), Some(LONG));
+        let guest = handle::current();
+        let mut buf = [0u8; MAX_THREAD_NAME_SIZE];
+        // SAFETY: a writable buffer the stated length.
+        let rc = unsafe { getname_np(guest, buf.as_mut_ptr() as u64, buf.len() as u64) };
+        assert_eq!(rc, 0);
+        let got = &buf[..buf.iter().position(|&b| b == 0).unwrap()];
+        assert_eq!(got, LONG.as_bytes());
+    }
+
+    /// A name past the 63-byte limit is stored truncated to that effective name,
+    /// matching what Darwin keeps and what the process server is told.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn setname_np_truncates_to_the_darwin_limit() {
+        let long = "n".repeat(MAX_THREAD_NAME_SIZE + 20);
+        let c_name = std::ffi::CString::new(long.as_str()).unwrap();
+        // SAFETY: a NUL-terminated name, as `setname_np` requires.
+        assert_eq!(unsafe { setname_np(c_name.as_ptr() as u64) }, 0);
+        let got = thread_name(id()).expect("a name was set");
+        let limit = MAX_THREAD_NAME_SIZE - 1;
+        assert_eq!(got.len(), limit);
+        assert_eq!(got.as_bytes(), &long.as_bytes()[..limit]);
+    }
+
+    /// Cutting a multi-byte UTF-8 character across the 63-byte limit must not
+    /// leave a trailing incomplete byte that expands into U+FFFD past the limit
+    /// or diverges between `pthread_getname_np` and `thread_name`.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn setname_np_truncates_utf8_boundary_consistently() {
+        let prefix = "a".repeat(MAX_THREAD_NAME_SIZE - 2);
+        let input = format!("{prefix}\u{00e9}");
+        assert_eq!(input.len(), MAX_THREAD_NAME_SIZE);
+        let c_name = std::ffi::CString::new(input.as_str()).unwrap();
+        // SAFETY: a NUL-terminated name, as `setname_np` requires.
+        assert_eq!(unsafe { setname_np(c_name.as_ptr() as u64) }, 0);
+
+        let guest = handle::current();
+        let mut buf = [0u8; MAX_THREAD_NAME_SIZE];
+        // SAFETY: a writable buffer the stated length.
+        let rc = unsafe { getname_np(guest, buf.as_mut_ptr() as u64, buf.len() as u64) };
+        assert_eq!(rc, 0);
+        let from_getname = &buf[..buf.iter().position(|&b| b == 0).unwrap()];
+        let from_thread_name = thread_name(id()).expect("a name was set");
+
+        assert!(from_getname.len() < MAX_THREAD_NAME_SIZE);
+        assert!(from_thread_name.len() < MAX_THREAD_NAME_SIZE);
+        assert_eq!(from_getname, prefix.as_bytes());
+        assert_eq!(from_thread_name.as_bytes(), from_getname);
+    }
+
+    /// Non-UTF-8 names (both interior invalid bytes and short trailing
+    /// incomplete sequences) fail with `EINVAL` and leave the prior name intact.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn setname_np_rejects_invalid_utf8_without_changing_name() {
+        let initial = c"keep-this-name";
+        // SAFETY: `initial` is a NUL-terminated C string.
+        assert_eq!(unsafe { setname_np(initial.as_ptr() as u64) }, 0);
+
+        for invalid in [b"A\xFFB\0".as_slice(), b"A\xC3\0".as_slice()] {
+            // SAFETY: each slice is NUL-terminated.
+            assert_eq!(unsafe { setname_np(invalid.as_ptr() as u64) }, err::EINVAL);
+
+            let guest = handle::current();
+            let mut buf = [0u8; MAX_THREAD_NAME_SIZE];
+            // SAFETY: a writable buffer the stated length.
+            let rc = unsafe { getname_np(guest, buf.as_mut_ptr() as u64, buf.len() as u64) };
+            assert_eq!(rc, 0);
+            let from_getname = &buf[..buf.iter().position(|&b| b == 0).unwrap()];
+            assert_eq!(from_getname, initial.to_bytes());
+            assert_eq!(thread_name(id()).as_deref(), Some("keep-this-name"));
+        }
     }
 
     #[test]

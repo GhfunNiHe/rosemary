@@ -403,7 +403,14 @@ impl Receiver {
     /// The bytes of the next message, which stays queued.
     pub fn peek(&self) -> std::io::Result<Option<Vec<u8>>> {
         let _taking = self.taking.lock().unwrap_or_else(|e| e.into_inner());
-        peek_from(self.fd)
+        loop {
+            match peek_from(self.fd)? {
+                Peek::Message(bytes) => return Ok(Some(bytes)),
+                #[cfg(target_os = "linux")]
+                Peek::Discarded => continue,
+                Peek::Empty | Peek::Short => return Ok(None),
+            }
+        }
     }
 
     /// Take the next message, or `None` if none arrived within `timeout_ms`.
@@ -432,11 +439,16 @@ impl Receiver {
                 return Ok(None);
             }
             let _taking = self.taking.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(takes) = takes
-                && let Some(bytes) = peek_from(self.fd)?
-                && !takes(&bytes)
-            {
-                return Ok(Some(Arrival::Left(bytes)));
+            if let Some(takes) = takes {
+                match peek_from(self.fd)? {
+                    Peek::Empty => continue,
+                    #[cfg(target_os = "linux")]
+                    Peek::Discarded => continue,
+                    Peek::Message(bytes) if !takes(&bytes) => {
+                        return Ok(Some(Arrival::Left(bytes)));
+                    }
+                    Peek::Message(_) | Peek::Short => {}
+                }
             }
             if let Some(message) = receive_from(self.fd)? {
                 return Ok(Some(Arrival::Message(message)));
@@ -928,11 +940,21 @@ fn receive_from(fd: c_int) -> std::io::Result<Option<Datagram>> {
     Ok(Some(Datagram { bytes, fds, sender }))
 }
 
+/// Outcome of peeking the head datagram without taking an accepted message.
+enum Peek {
+    Message(Vec<u8>),
+    Empty,
+    /// Too short to be a message, or EOF on a socket shut for reading;
+    /// `receive_from` tells the two apart.
+    Short,
+    /// A datagram refused by [`admit`] was discarded from the queue; the next
+    /// datagram (if any) must be peeked before taking it.
+    #[cfg(target_os = "linux")]
+    Discarded,
+}
+
 /// The bytes of the datagram [`receive_from`] would take next from `fd`.
-///
-/// `None` when nothing is waiting, or when it would be refused by [`admit`],
-/// in which case it is taken off the queue.
-fn peek_from(fd: c_int) -> std::io::Result<Option<Vec<u8>>> {
+fn peek_from(fd: c_int) -> std::io::Result<Peek> {
     let mut bytes = vec![0u8; STATED_PID + MAX_MESSAGE];
     let mut iov = libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
@@ -964,7 +986,7 @@ fn peek_from(fd: c_int) -> std::io::Result<Option<Vec<u8>>> {
         let error = std::io::Error::last_os_error();
         match error.errno() {
             Some(libc::EINTR) => continue,
-            Some(libc::EAGAIN) => return Ok(None),
+            Some(libc::EAGAIN) => return Ok(Peek::Empty),
             _ => return Err(error),
         }
     };
@@ -973,7 +995,7 @@ fn peek_from(fd: c_int) -> std::io::Result<Option<Vec<u8>>> {
         // SAFETY: `msg` was just filled in by `recvmsg`.
         let Some((fds, _)) = (unsafe { admit(&msg) }) else {
             receive_from(fd)?;
-            return Ok(None);
+            return Ok(Peek::Discarded);
         };
         for fd in fds {
             // SAFETY: this peek's own copies; the queued message keeps its own.
@@ -981,13 +1003,15 @@ fn peek_from(fd: c_int) -> std::io::Result<Option<Vec<u8>>> {
         }
     }
     // Too short to be a message, or the end of a socket shut for reading;
-    // `receive_from` tells the two apart.
+    // `receive_from` tells the two apart. `STATED_PID` is zero on Linux and
+    // non-zero on hosts without peer-credential ancillary data.
+    #[allow(clippy::absurd_extreme_comparisons)]
     if received <= STATED_PID {
-        return Ok(None);
+        return Ok(Peek::Short);
     }
     bytes.truncate(received);
     bytes.drain(..STATED_PID);
-    Ok(Some(bytes))
+    Ok(Peek::Message(bytes))
 }
 
 /// Whether `fd` reads as at its end: nothing queued, and no waiting either.

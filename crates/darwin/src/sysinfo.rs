@@ -158,6 +158,7 @@ fn user_dir(name: i32) -> Option<Vec<u8>> {
 
 /// The user's cache directory as the guest knows it and the one that the host's
 /// frameworks use, both without symlinks; none where the host has none.
+#[cfg(target_os = "macos")]
 pub(crate) fn cache_directories() -> Option<(String, std::path::PathBuf)> {
     let text = |value: Vec<u8>| String::from_utf8(value).ok();
     let host = text(host_user_dir(CS_DARWIN_USER_CACHE_DIR)?)?;

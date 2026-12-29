@@ -77,11 +77,34 @@ pub unsafe extern "C" fn qsort_b(
     SORT_BLOCK.set(outer);
 }
 
+/// `void *bsearch_b(const void *key, const void *base, size_t nel, size_t width,
+/// int (^compar)(const void *, const void *))`
+///
+/// # Safety
+///
+/// As [`bsearch`], with `compar` a live block comparing two elements.
+pub unsafe extern "C" fn bsearch_b(
+    key: *const c_void,
+    base: *const c_void,
+    nel: usize,
+    width: usize,
+    compar: *const c_void,
+) -> *mut c_void {
+    // A comparator may search something of its own.
+    let outer = SORT_BLOCK.replace(compar as u64);
+    // SAFETY: the caller's array and key; the comparator reads the block set
+    // above.
+    let found = unsafe { bsearch(key, base, nel, width, Some(compare_with_block)) };
+    SORT_BLOCK.set(outer);
+    found
+}
+
 exports::exports! {
     functions in crate::library::SYSTEM_C {
         "qsort" => qsort,
         "qsort_b" => qsort_b,
         "bsearch" => bsearch,
+        "bsearch_b" => bsearch_b,
     }
 }
 
@@ -124,6 +147,46 @@ mod tests {
             )
         };
         assert_eq!(values, [7, 5, 2, 1]);
+    }
+
+    #[test]
+    fn bsearch_b_finds_by_the_blocks_order() {
+        let block = Literal {
+            isa: 0,
+            flags: 0,
+            reserved: 0,
+            invoke: descending,
+            descriptor: 0,
+        };
+        // Sorted in the block's own descending order.
+        let values = [7i32, 5, 2, 1];
+        let key = 5i32;
+        // SAFETY: four `i32`s sorted descending and a block comparing two.
+        let found = unsafe {
+            bsearch_b(
+                (&raw const key).cast(),
+                values.as_ptr().cast(),
+                values.len(),
+                size_of::<i32>(),
+                (&raw const block).cast(),
+            )
+        };
+        assert!(!found.is_null());
+        // SAFETY: a hit points into `values`.
+        assert_eq!(unsafe { *found.cast::<i32>() }, 5);
+
+        let missing = 3i32;
+        // SAFETY: as above.
+        let found = unsafe {
+            bsearch_b(
+                (&raw const missing).cast(),
+                values.as_ptr().cast(),
+                values.len(),
+                size_of::<i32>(),
+                (&raw const block).cast(),
+            )
+        };
+        assert!(found.is_null(), "3 is not in the array");
     }
 
     /// What the wrappers exist for: the comparator is entered with the Darwin
