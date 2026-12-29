@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 
 use corefoundation::base::{CFIndex, CFTypeRef};
+use corefoundation::collections::Number;
 use objc::class::Class;
 use objc::object::Id;
 
@@ -88,6 +89,30 @@ unsafe fn contents<'a, T>(object: CFTypeRef, class: &'static Class) -> Option<&'
     }
 }
 
+/// The settings of `object` copied out, if it is an instance of `class`.
+///
+/// The copy is what a reader works from, so no borrow of the object survives
+/// into the Objective-C work that follows. A formatter's settings are read
+/// while a guest `NSString` is asked for its bytes and while objects are made,
+/// and either can call back into the formatter: a `&mut` held across that is
+/// two live borrows of the same settings.
+///
+/// # Safety
+///
+/// `object` must be null or an object this runtime allocated.
+unsafe fn settings_of<T: Clone>(object: CFTypeRef, class: &'static Class) -> Option<T> {
+    if !unsafe { corefoundation::base::is_kind_of(object, class) } {
+        return None;
+    }
+    // SAFETY: an instance of `class`, whose `contents` this object owns; the
+    // read is copied out and the borrow ends with this expression.
+    unsafe {
+        let body = object as *const Body<T>;
+        let contents = (*body).contents;
+        (!contents.is_null()).then(|| (&*contents).clone())
+    }
+}
+
 //
 // Number formatting
 //
@@ -104,7 +129,19 @@ mod number_style {
     pub const CURRENCY_ACCOUNTING: i32 = 10;
 }
 
-#[derive(Default)]
+/// Only these explicit locales have the separators and symbols modeled here.
+unsafe fn supported_number_locale(locale: Id) -> bool {
+    if locale.is_null() {
+        return true;
+    }
+    let identifier: Id = unsafe { objc::msg_send!(locale, objc::sel::get("localeIdentifier"); Id) };
+    matches!(
+        unsafe { crate::string::bytes(identifier) }.as_slice(),
+        b"en_US" | b"en_US_POSIX"
+    )
+}
+
+#[derive(Clone, Default)]
 struct NumberFormat {
     style: i32,
     /// What [`cf::CFNumberFormatterSetProperty`] was told to use, which a caller
@@ -116,7 +153,7 @@ struct NumberFormat {
 
 /// `NSNumberFormatter`'s own properties, each `None` until set so the
 /// style's default shows through.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Settings {
     maximum_fraction_digits: Option<usize>,
     minimum_fraction_digits: Option<usize>,
@@ -184,11 +221,33 @@ impl NumberFormat {
     }
 
     fn grouping_separator(&self) -> &str {
-        self.settings.grouping_separator.as_deref().unwrap_or(",")
+        match self.settings.grouping_separator.as_deref() {
+            Some(separator) => separator,
+            // A locale whose decimal separator is the comma groups with the
+            // full stop; the other way round would make the two indistinct.
+            None if self.decimal_separator().starts_with(',') => ".",
+            None => ",",
+        }
     }
 
     fn grouping_size(&self) -> usize {
         self.settings.grouping_size.unwrap_or(3)
+    }
+
+    /// Whether this formatter writes - and reads back - the grouping separator:
+    /// the setting when a caller made one, otherwise the shape the style's own
+    /// output has, which is the default the setter leaves in place.
+    fn uses_grouping_separator(&self) -> bool {
+        use number_style as s;
+        self.settings.uses_grouping_separator.unwrap_or(matches!(
+            self.style,
+            s::DECIMAL
+                | s::PERCENT
+                | s::CURRENCY
+                | s::CURRENCY_ISO_CODE
+                | s::CURRENCY_PLURAL
+                | s::CURRENCY_ACCOUNTING
+        ))
     }
 
     fn maximum_fraction_digits(&self) -> usize {
@@ -227,11 +286,9 @@ impl NumberFormat {
         if value.is_nan() {
             return "NaN".to_string();
         }
-        let decimal = self.style == number_style::DECIMAL;
-        let settings = &self.settings;
         let maximum = self.maximum_fraction_digits();
         let minimum = self.minimum_fraction_digits().min(maximum);
-        let grouping = settings.uses_grouping_separator.unwrap_or(decimal);
+        let grouping = self.uses_grouping_separator();
         let size = self.grouping_size();
         let scale = i16::try_from(maximum).unwrap_or(i16::MAX - 1);
         let text = value.round(scale, Rounding::Bankers).to_string_with(".");
@@ -257,6 +314,256 @@ impl NumberFormat {
         }
         out
     }
+
+    /// Parse a numeric prefix using this formatter's style and separators.
+    ///
+    /// Returns the value and how many UTF-16 code units it consumed. Trailing
+    /// text that is not part of the number is left unconsumed, which is what
+    /// `CFNumberFormatterCreateNumberFromString` reports through `rangep`.
+    /// With `integers_only`, the parse stops before the decimal separator and
+    /// does not read a fractional part or exponent.
+    fn parse_number(&self, text: &str, integers_only: bool) -> Option<(Number, usize)> {
+        self.parse_as(text, ParseTarget::number(integers_only))
+    }
+
+    fn parse_as(&self, text: &str, target: ParseTarget) -> Option<(Number, usize)> {
+        let integers_only = matches!(target, ParseTarget::IntegerPrefix);
+        let chars: Vec<char> = text.chars().collect();
+        let mut offsets = Vec::with_capacity(chars.len() + 1);
+        let mut unit_count = 0usize;
+        offsets.push(0);
+        for ch in &chars {
+            unit_count += ch.len_utf16();
+            offsets.push(unit_count);
+        }
+        let starts_with = |at: usize, needle: &[char]| {
+            !needle.is_empty() && chars.get(at..).is_some_and(|rest| rest.starts_with(needle))
+        };
+        let decimal: Vec<char> = self.decimal_separator().chars().collect();
+        let grouping: Vec<char> = self.grouping_separator().chars().collect();
+        // A formatter that does not use the grouping separator does not accept
+        // one either: with the setting off, `1,234` is one followed by text the
+        // caller asked not to read, not twelve hundred and thirty-four.
+        let grouping_separate =
+            self.uses_grouping_separator() && !grouping.is_empty() && grouping != decimal;
+        let symbol: Vec<char> = match self.is_currency() {
+            true => self
+                .currency_symbol
+                .as_deref()
+                .unwrap_or("$")
+                .chars()
+                .collect(),
+            false => Vec::new(),
+        };
+
+        let mut i = 0;
+        while chars.get(i).is_some_and(|ch| ch.is_whitespace()) {
+            i += 1;
+        }
+        let mut negative = false;
+        let accounting = self.style == number_style::CURRENCY_ACCOUNTING;
+        let mut open_paren = false;
+        if accounting && chars.get(i) == Some(&'(') {
+            open_paren = true;
+            negative = true;
+            i += 1;
+        }
+        let mut sign_seen = false;
+        match chars.get(i) {
+            Some('-') => {
+                negative = !negative;
+                sign_seen = true;
+                i += 1;
+            }
+            Some('+') => {
+                sign_seen = true;
+                i += 1;
+            }
+            _ => {}
+        }
+        if starts_with(i, &symbol) {
+            i += symbol.len();
+        }
+        if !sign_seen {
+            match chars.get(i) {
+                Some('-') => {
+                    negative = !negative;
+                    i += 1;
+                }
+                Some('+') => {
+                    i += 1;
+                }
+                _ => {}
+            }
+        }
+        while chars.get(i).is_some_and(|ch| ch.is_whitespace()) {
+            i += 1;
+        }
+
+        let mut integer = String::new();
+        let mut integer_digits = false;
+        loop {
+            match chars.get(i) {
+                Some(ch) if ch.is_ascii_digit() => {
+                    integer.push(*ch);
+                    integer_digits = true;
+                    i += 1;
+                }
+                _ if grouping_separate && starts_with(i, &grouping) => {
+                    let after = i + grouping.len();
+                    let next_is_digit = chars.get(after).is_some_and(|ch| ch.is_ascii_digit());
+                    if integer_digits && next_is_digit {
+                        i = after;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        let mut fraction = String::new();
+        let mut fraction_digits = false;
+        if !integers_only && starts_with(i, &decimal) {
+            let after = i + decimal.len();
+            if chars.get(after).is_some_and(|ch| ch.is_ascii_digit()) {
+                fraction_digits = true;
+                i = after;
+                while let Some(ch) = chars.get(i).filter(|ch| ch.is_ascii_digit()) {
+                    fraction.push(*ch);
+                    i += 1;
+                }
+            }
+        }
+
+        let mut exponent = String::new();
+        if !integers_only && matches!(chars.get(i).copied(), Some('e' | 'E')) {
+            let mut j = i + 1;
+            let mut exp_sign = None;
+            if matches!(chars.get(j).copied(), Some('+' | '-')) {
+                exp_sign = Some(chars[j]);
+                j += 1;
+            }
+            let digit_start = j;
+            while chars.get(j).is_some_and(|ch| ch.is_ascii_digit()) {
+                j += 1;
+            }
+            if j > digit_start {
+                exponent.push('e');
+                if let Some(sign) = exp_sign {
+                    exponent.push(sign);
+                }
+                for ch in &chars[digit_start..j] {
+                    exponent.push(*ch);
+                }
+                i = j;
+            }
+        }
+
+        let is_percent = self.style == number_style::PERCENT;
+        if is_percent && chars.get(i) == Some(&'%') {
+            i += 1;
+        }
+        if open_paren {
+            if chars.get(i) != Some(&')') {
+                return None;
+            }
+            i += 1;
+        }
+        if !integer_digits && !fraction_digits {
+            return None;
+        }
+
+        if !matches!(target, ParseTarget::Number) {
+            let value = exact_integer(integer, &fraction, &exponent, negative, is_percent)?;
+            return Some((Number::Integer(value), offsets[i]));
+        }
+
+        let mut literal = String::new();
+        if negative {
+            literal.push('-');
+        }
+        match integer_digits {
+            true => literal.push_str(&integer),
+            false => literal.push('0'),
+        }
+        if fraction_digits {
+            literal.push('.');
+            literal.push_str(&fraction);
+        }
+        literal.push_str(&exponent);
+
+        let as_float: f64 = literal.parse().ok()?;
+        if !as_float.is_finite() {
+            return None;
+        }
+        let value = if is_percent {
+            Number::Float(as_float / 100.0)
+        } else if fraction_digits || !exponent.is_empty() {
+            Number::Float(as_float)
+        } else {
+            literal
+                .parse()
+                .map(Number::Integer)
+                .unwrap_or(Number::Float(as_float))
+        };
+        Some((value, offsets[i]))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ParseTarget {
+    Number,
+    IntegerPrefix,
+    ExactInteger,
+}
+
+impl ParseTarget {
+    fn number(integers_only: bool) -> Self {
+        if integers_only {
+            Self::IntegerPrefix
+        } else {
+            Self::Number
+        }
+    }
+}
+
+// Remove only actual trailing zeroes before checking the signed magnitude.
+fn exact_integer(
+    mut digits: String,
+    fraction: &str,
+    exponent: &str,
+    negative: bool,
+    percent: bool,
+) -> Option<i64> {
+    const PERCENT_PLACES: isize = 2;
+    digits.push_str(fraction);
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(0);
+    }
+    let power = match exponent.strip_prefix('e') {
+        Some(exp) => exp.parse::<isize>().ok()?,
+        None => 0,
+    };
+    let scale = power
+        .checked_sub(fraction.len() as isize)?
+        .checked_sub(if percent { PERCENT_PLACES } else { 0 })?;
+    let (whole, zeros) = if scale < 0 {
+        let cut = significant.len().checked_sub(scale.unsigned_abs())?;
+        let (whole, remainder) = significant.split_at(cut);
+        if !remainder.bytes().all(|byte| byte == b'0') {
+            return None;
+        }
+        (whole, 0)
+    } else {
+        (significant, u32::try_from(scale).ok()?)
+    };
+    let magnitude = whole
+        .parse::<i128>()
+        .ok()?
+        .checked_mul(10i128.checked_pow(zeros)?)?;
+    i64::try_from(if negative { -magnitude } else { magnitude }).ok()
 }
 
 /// `value` with `,` every three integer digits, to `fraction` decimal places -
@@ -412,7 +719,7 @@ impl DateFormat {
         let tm = civil(when);
         let (month_long, month_short) = MONTHS[(tm.tm_mon as usize).min(11)];
         let (day_long, _) = WEEKDAYS[(tm.tm_wday as usize).min(6)];
-        let year = tm.tm_year + 1900;
+        let year = i64::from(tm.tm_year) + 1900;
         let date = match self.date {
             date_style::SHORT => format!("{}/{}/{:02}", tm.tm_mon + 1, tm.tm_mday, year % 100),
             date_style::MEDIUM => format!("{month_short} {}, {year}", tm.tm_mday),
@@ -1470,11 +1777,7 @@ mod number_api {
     }
 
     unsafe extern "C" fn uses_grouping_separator(receiver: Id, _sel: Sel) -> u8 {
-        with_format!(receiver, 0, |f| u8::from(
-            f.settings
-                .uses_grouping_separator
-                .unwrap_or(f.style == number_style::DECIMAL)
-        ))
+        with_format!(receiver, 0, |f| u8::from(f.uses_grouping_separator()))
     }
 
     unsafe extern "C" fn set_grouping_size(receiver: Id, _sel: Sel, size: usize) {
@@ -1486,8 +1789,10 @@ mod number_api {
     }
 
     unsafe extern "C" fn set_decimal_separator(receiver: Id, _sel: Sel, text: Id) {
-        with_format!(receiver, (), |f| f.settings.decimal_separator =
-            text_of(text))
+        // Read the string first: asking a guest `NSString` for its bytes runs
+        // its own code, and the formatter must not be borrowed while it does.
+        let separator = text_of(text);
+        with_format!(receiver, (), |f| f.settings.decimal_separator = separator)
     }
 
     unsafe extern "C" fn decimal_separator(receiver: Id, _sel: Sel) -> Id {
@@ -1497,8 +1802,9 @@ mod number_api {
     }
 
     unsafe extern "C" fn set_grouping_separator(receiver: Id, _sel: Sel, text: Id) {
-        with_format!(receiver, (), |f| f.settings.grouping_separator =
-            text_of(text))
+        // As for the decimal separator: no borrow while the guest's string runs.
+        let separator = text_of(text);
+        with_format!(receiver, (), |f| f.settings.grouping_separator = separator)
     }
 
     unsafe extern "C" fn grouping_separator(receiver: Id, _sel: Sel) -> Id {
@@ -1515,7 +1821,9 @@ mod number_api {
     }
 
     unsafe extern "C" fn set_currency_symbol(receiver: Id, _sel: Sel, text: Id) {
-        with_format!(receiver, (), |f| f.currency_symbol = text_of(text))
+        // As for the decimal separator: no borrow while the guest's string runs.
+        let symbol = text_of(text);
+        with_format!(receiver, (), |f| f.currency_symbol = symbol)
     }
 
     unsafe extern "C" fn set_generates_decimal_numbers(receiver: Id, _sel: Sel, on: u8) {
@@ -1529,8 +1837,12 @@ mod number_api {
         ))
     }
 
-    /// Settings this tree keeps no model of: the locale is the process's own,
-    /// and a 10.0-style format string only ever restates the style.
+    unsafe extern "C" fn set_number_locale(_receiver: Id, _sel: Sel, locale: Id) {
+        if !unsafe { super::supported_number_locale(locale) } {
+            objc::fail!("NSNumberFormatter: unsupported locale");
+        }
+    }
+
     unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _value: Id) {}
 
     unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _value: u8) {}
@@ -1555,25 +1867,40 @@ mod number_api {
             return std::ptr::null_mut();
         };
         let parsed = with_format!(receiver, None, |f| {
-            let plain = text.trim().replace(f.grouping_separator(), "");
-            let value = crate::decimal::Decimal::parse(&plain, f.decimal_separator());
-            let whole = plain.replace(f.decimal_separator(), ".");
-            let exact = !value.is_nan()
-                && whole.trim_start_matches(['+', '-']).chars().all(|c| {
-                    c.is_ascii_digit() || c == '.' || c == 'e' || c == 'E' || c == '-' || c == '+'
-                });
-            exact.then_some((value, f.settings.generates_decimal_numbers))
+            let text = text.trim();
+            f.parse_number(text, false).and_then(|(number, consumed)| {
+                if consumed != text.encode_utf16().count() {
+                    return None;
+                }
+                let decimal = if f.settings.generates_decimal_numbers {
+                    let value = if f.digit_style() {
+                        let plain = if f.uses_grouping_separator() {
+                            text.replace(f.grouping_separator(), "")
+                        } else {
+                            text.to_owned()
+                        };
+                        crate::decimal::Decimal::parse(&plain, f.decimal_separator())
+                    } else {
+                        crate::decimal::Decimal::from_f64(number.as_f64())
+                    };
+                    if value.is_nan() {
+                        return None;
+                    }
+                    Some(value)
+                } else {
+                    None
+                };
+                Some((number, decimal))
+            })
         });
-        let Some((value, decimal)) = parsed else {
+        let Some((number, decimal)) = parsed else {
             return std::ptr::null_mut();
         };
         match decimal {
-            true => objc::arc::autorelease(crate::decimal::make(value)),
-            // SAFETY: a fresh number.
-            false => unsafe {
-                corefoundation::api::CFAutorelease(corefoundation::collections::new_number(
-                    corefoundation::collections::Number::Float(value.to_f64()),
-                )) as Id
+            Some(value) => objc::arc::autorelease(crate::decimal::make(value)),
+            None => unsafe {
+                corefoundation::api::CFAutorelease(corefoundation::collections::new_number(number))
+                    as Id
             },
         }
     }
@@ -1638,7 +1965,7 @@ mod number_api {
             "currencySymbol" => currency_symbol, c"@16@0:8";
             "setGeneratesDecimalNumbers:" => set_generates_decimal_numbers, c"v20@0:8c16";
             "generatesDecimalNumbers" => generates_decimal_numbers, c"c16@0:8";
-            "setLocale:" => ignored_object, c"v24@0:8@16";
+            "setLocale:" => set_number_locale, c"v24@0:8@16";
             "setFormat:" => ignored_object, c"v24@0:8@16";
             "setLocalizesFormat:" => ignored_flag, c"v20@0:8c16";
             "setHasThousandSeparators:" => set_uses_grouping_separator, c"v20@0:8c16";
@@ -1721,7 +2048,1023 @@ fn calendar_class() -> &'static Class {
     unsafe { objc::class::from_ptr(p as *const Class).expect("a calendar class") }
 }
 
-/// Register the three classes, so that a guest binding `_OBJC_CLASS_$_NSCalendar`
+/// `NSISO8601DateFormatter`: dates written and read in ISO 8601, according to
+/// `NSISO8601DateFormatOptions`.
+mod iso8601 {
+    use std::sync::OnceLock;
+
+    use corefoundation::base::CFTypeRef;
+    use objc::class::Class;
+    use objc::object::Id;
+    use objc::sel::Sel;
+
+    use crate::define::methods;
+
+    /// `NSISO8601DateFormatOptions`, Apple's bit values.
+    ///
+    /// Bit 3 is unused, which is why `DAY` starts at 1 << 4: the SDK's own
+    /// numbering, and a guest's literal `0x113` is `FullDate` because of it.
+    pub mod option {
+        pub const YEAR: usize = 1 << 0;
+        pub const MONTH: usize = 1 << 1;
+        pub const WEEK_OF_YEAR: usize = 1 << 2;
+        pub const DAY: usize = 1 << 4;
+        pub const TIME: usize = 1 << 5;
+        pub const TIME_ZONE: usize = 1 << 6;
+        pub const SPACE_BETWEEN_DATE_AND_TIME: usize = 1 << 7;
+        /// The `-` inside the date, `2023-11-14`; without it, `20231114`.
+        pub const DASH_SEPARATOR_IN_DATE: usize = 1 << 8;
+        pub const COLON_SEPARATOR_IN_TIME: usize = 1 << 9;
+        pub const COLON_SEPARATOR_IN_TIME_ZONE: usize = 1 << 10;
+        pub const FRACTIONAL_SECONDS: usize = 1 << 11;
+        pub const FULL_DATE: usize = YEAR | MONTH | DAY | DASH_SEPARATOR_IN_DATE;
+        pub const FULL_TIME: usize =
+            TIME | COLON_SEPARATOR_IN_TIME | TIME_ZONE | COLON_SEPARATOR_IN_TIME_ZONE;
+        pub const INTERNET_DATE_TIME: usize = FULL_DATE | FULL_TIME;
+    }
+
+    struct Formatter {
+        options: usize,
+        /// A retained `NSTimeZone`, or null for GMT.
+        timezone: CFTypeRef,
+    }
+
+    impl Drop for Formatter {
+        fn drop(&mut self) {
+            if !self.timezone.is_null() {
+                objc::arc::release(self.timezone as Id);
+            }
+        }
+    }
+
+    fn formatter_class() -> &'static Class {
+        static CLASS: OnceLock<usize> = OnceLock::new();
+        let ptr = *CLASS.get_or_init(|| {
+            objc::class::ptr(crate::boxed::register::<Formatter>(
+                c"NSISO8601DateFormatter",
+                None,
+            )) as usize
+        });
+        // SAFETY: a class this function registered.
+        unsafe { objc::class::from_ptr(ptr as *const Class).expect("a class") }
+    }
+
+    /// # Safety
+    ///
+    /// `receiver` must be null or an `NSISO8601DateFormatter`.
+    unsafe fn formatter_of<'a>(receiver: Id) -> Option<&'a mut Formatter> {
+        unsafe { crate::boxed::contents::<Formatter>(receiver, formatter_class()) }
+    }
+
+    /// Seconds east of UTC of `timezone` at `when`, null being GMT here (the
+    /// ISO formatter's default, unlike the date formatter's local zone).
+    ///
+    /// # Safety
+    ///
+    /// `timezone` must be null or an `NSTimeZone`.
+    unsafe fn offset_of(timezone: CFTypeRef, when: f64) -> i64 {
+        if timezone.is_null() {
+            return 0;
+        }
+        // SAFETY: the caller's time zone; the argument is in CoreFoundation's
+        // epoch.
+        unsafe { corefoundation::calendar::offset_seconds(timezone, when - 978_307_200.0) }
+            .unwrap_or(0)
+    }
+
+    /// ISO 8601 week date `(year, week, weekday)` of a day of `year`, with
+    /// `yday` zero-based and `wday` Sunday zero-based.
+    fn iso_week(year: i64, yday: i64, wday: i32) -> (i64, i64, i64) {
+        let weekday = match wday {
+            0 => 7,
+            other => other as i64,
+        };
+        let thursday = yday + (4 - weekday);
+        let days_in_year =
+            super::days_from_civil(year + 1, 1, 1) - super::days_from_civil(year, 1, 1);
+        if thursday < 0 {
+            let previous =
+                super::days_from_civil(year, 1, 1) - super::days_from_civil(year - 1, 1, 1);
+            (year - 1, (thursday + previous) / 7 + 1, weekday)
+        } else if thursday >= days_in_year {
+            (year + 1, 1, weekday)
+        } else {
+            (year, thursday / 7 + 1, weekday)
+        }
+    }
+
+    /// The days since 1970-01-01 of an ISO week date.
+    fn days_from_iso_week(year: i64, week: i64, weekday: i64) -> i64 {
+        let jan4 = super::days_from_civil(year, 1, 4);
+        let jan4_weekday = ((jan4 + 3).rem_euclid(7)) + 1;
+        jan4 - (jan4_weekday - 1) + (week - 1) * 7 + (weekday - 1)
+    }
+
+    fn render(options: usize, when: f64, offset: i64) -> String {
+        let whole = when.floor();
+        let seconds = whole as i64 + offset;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let time = seconds as libc::time_t;
+        // SAFETY: a live `time_t` and a live `tm` for the call to fill in.
+        unsafe { libc::gmtime_r(&time, &mut tm) };
+        let fraction = when - whole;
+        let year = i64::from(tm.tm_year) + 1900;
+        let mut out = String::new();
+
+        let has_week = options & option::WEEK_OF_YEAR != 0;
+        let (week_year, week, weekday) = if has_week {
+            iso_week(year, tm.tm_yday as i64, tm.tm_wday)
+        } else {
+            (year, 0, 0)
+        };
+        if options & option::YEAR != 0 {
+            out.push_str(&format!("{:04}", if has_week { week_year } else { year }));
+        }
+        // Only the dash flag puts a separator inside the date; the date-time
+        // separator is a 'T' unless the space flag asked for one.
+        let dash = options & option::DASH_SEPARATOR_IN_DATE != 0;
+        if has_week {
+            // The `-W` and the weekday's `-` are part of the week notation
+            // rather than the date separator, so they stay either way.
+            out.push_str(&format!("-W{week:02}"));
+            if options & option::DAY != 0 {
+                out.push_str(&format!("-{weekday}"));
+            }
+        } else {
+            let mut separated = options & option::YEAR != 0;
+            if options & option::MONTH != 0 {
+                if dash && separated {
+                    out.push('-');
+                }
+                out.push_str(&format!("{:02}", tm.tm_mon + 1));
+                separated = true;
+            }
+            if options & option::DAY != 0 {
+                if dash && separated {
+                    out.push('-');
+                }
+                out.push_str(&format!("{:02}", tm.tm_mday));
+            }
+        }
+
+        if options & option::TIME != 0 {
+            if options & option::SPACE_BETWEEN_DATE_AND_TIME != 0 {
+                out.push(' ');
+            } else {
+                out.push('T');
+            }
+            let colon = options & option::COLON_SEPARATOR_IN_TIME != 0;
+            out.push_str(&format!("{:02}", tm.tm_hour));
+            if colon {
+                out.push(':');
+            }
+            out.push_str(&format!("{:02}", tm.tm_min));
+            if colon {
+                out.push(':');
+            }
+            out.push_str(&format!("{:02}", tm.tm_sec));
+            if options & option::FRACTIONAL_SECONDS != 0 {
+                let millis = (fraction * 1000.0).floor() as i64;
+                out.push_str(&format!(".{millis:03}"));
+            }
+        }
+
+        if options & option::TIME_ZONE != 0 {
+            if offset == 0 {
+                out.push('Z');
+            } else {
+                let sign = if offset < 0 { '-' } else { '+' };
+                let hours = offset.abs() / 3600;
+                let minutes = offset.abs() % 3600 / 60;
+                out.push(sign);
+                out.push_str(&format!("{hours:02}"));
+                if options & option::COLON_SEPARATOR_IN_TIME_ZONE != 0 {
+                    out.push(':');
+                }
+                out.push_str(&format!("{minutes:02}"));
+            }
+        }
+        out
+    }
+
+    /// The LDML pattern equivalent to `options`, for the shared parser.
+    fn parse_pattern(options: usize) -> String {
+        let mut pattern = String::new();
+        if options & option::YEAR != 0 {
+            pattern.push_str("yyyy");
+        }
+        let dash = options & option::DASH_SEPARATOR_IN_DATE != 0;
+        let mut separated = options & option::YEAR != 0;
+        if options & option::MONTH != 0 {
+            if dash && separated {
+                pattern.push('-');
+            }
+            pattern.push_str("MM");
+            separated = true;
+        }
+        if options & option::DAY != 0 {
+            if dash && separated {
+                pattern.push('-');
+            }
+            pattern.push_str("dd");
+        }
+        if options & option::TIME != 0 {
+            if options & option::SPACE_BETWEEN_DATE_AND_TIME != 0 {
+                pattern.push_str("' '");
+            } else {
+                pattern.push_str("'T'");
+            }
+            if options & option::COLON_SEPARATOR_IN_TIME != 0 {
+                pattern.push_str("HH:mm:ss");
+            } else {
+                pattern.push_str("HHmmss");
+            }
+            if options & option::FRACTIONAL_SECONDS != 0 {
+                pattern.push_str(".SSS");
+            }
+        }
+        if options & option::TIME_ZONE != 0 {
+            // `ZZZZZ` reads either `Z` or `±HH[:]MM`.
+            pattern.push_str("ZZZZZ");
+        }
+        pattern
+    }
+
+    /// Read an ISO week date of `options`: `yyyy-Www[-e]`, as the renderer
+    /// writes it.
+    fn parse_week(options: usize, text: &str) -> Option<(i64, i64, i64)> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut at = 0;
+        let digits = |at: &mut usize, most: usize| -> Option<i64> {
+            let start = *at;
+            while *at < chars.len() && *at - start < most && chars[*at].is_ascii_digit() {
+                *at += 1;
+            }
+            (*at > start).then(|| chars[start..*at].iter().collect::<String>().parse().ok())?
+        };
+        if options & option::YEAR == 0 {
+            return None;
+        }
+        let year = digits(&mut at, 4)?;
+        if chars.get(at) != Some(&'-') || chars.get(at + 1) != Some(&'W') {
+            return None;
+        }
+        at += 2;
+        let week = digits(&mut at, 2)?;
+        let weekday = if options & option::DAY != 0 {
+            if chars.get(at) != Some(&'-') {
+                return None;
+            }
+            at += 1;
+            digits(&mut at, 1)?
+        } else {
+            1
+        };
+        if at != chars.len() || !(1..=7).contains(&weekday) || !(1..=53).contains(&week) {
+            return None;
+        }
+        Some((year, week, weekday))
+    }
+
+    unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a newly allocated instance of this class.
+        unsafe {
+            crate::boxed::fill(
+                receiver,
+                Formatter {
+                    options: option::INTERNET_DATE_TIME,
+                    timezone: std::ptr::null(),
+                },
+            )
+        };
+        receiver
+    }
+
+    unsafe extern "C" fn format_options(receiver: Id, _sel: Sel) -> usize {
+        // SAFETY: an `NSISO8601DateFormatter`.
+        (unsafe { formatter_of(receiver) }).map_or(option::INTERNET_DATE_TIME, |f| f.options)
+    }
+
+    unsafe extern "C" fn set_format_options(receiver: Id, _sel: Sel, options: usize) {
+        // SAFETY: an `NSISO8601DateFormatter`.
+        if let Some(formatter) = unsafe { formatter_of(receiver) } {
+            formatter.options = options;
+        }
+    }
+
+    unsafe extern "C" fn time_zone(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: an `NSISO8601DateFormatter`.
+        (unsafe { formatter_of(receiver) }).map_or(std::ptr::null_mut(), |f| f.timezone as Id)
+    }
+
+    unsafe extern "C" fn set_time_zone(receiver: Id, _sel: Sel, timezone: Id) {
+        // SAFETY: an `NSISO8601DateFormatter` and a time zone or nil.
+        if let Some(formatter) = unsafe { formatter_of(receiver) } {
+            let new = objc::arc::retain(timezone) as CFTypeRef;
+            let old = std::mem::replace(&mut formatter.timezone, new);
+            if !old.is_null() {
+                objc::arc::release(old as Id);
+            }
+        }
+    }
+
+    unsafe extern "C" fn string_from_date(receiver: Id, _sel: Sel, date: Id) -> Id {
+        // SAFETY: an `NSISO8601DateFormatter`.
+        let Some(formatter) = (unsafe { formatter_of(receiver) }) else {
+            return std::ptr::null_mut();
+        };
+        let Some(when) = crate::timer::interval_since_1970(date) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: the formatter's retained time zone, or null.
+        let offset = unsafe { offset_of(formatter.timezone, when) };
+        let text = render(formatter.options, when, offset);
+        objc::arc::autorelease(crate::string::from_str(&text))
+    }
+
+    unsafe extern "C" fn date_from_string(receiver: Id, _sel: Sel, string: Id) -> Id {
+        // SAFETY: an `NSISO8601DateFormatter`.
+        let Some(formatter) = (unsafe { formatter_of(receiver) }) else {
+            return std::ptr::null_mut();
+        };
+        if string.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: an `NSString`.
+        let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(string) }).into_owned();
+        let options = formatter.options;
+        let parsed = if options & option::WEEK_OF_YEAR != 0 {
+            let (year, week, weekday) = match parse_week(options, &text) {
+                Some(fields) => fields,
+                None => return std::ptr::null_mut(),
+            };
+            let days = days_from_iso_week(year, week, weekday);
+            let (year, month, day) = super::civil_from_days(days);
+            super::Parsed {
+                year: Some(year),
+                month: Some(month),
+                day: Some(day),
+                ..Default::default()
+            }
+        } else {
+            let pattern = parse_pattern(options);
+            match super::parse_pattern_prefix(&pattern, &text) {
+                Some((parsed, read)) if read == text.chars().count() => parsed,
+                _ => return std::ptr::null_mut(),
+            }
+        };
+        let formatted_offset = match formatter.timezone {
+            // SAFETY: the formatter's retained time zone, or null.
+            timezone if parsed.offset.is_none() && timezone.is_null() => Some(0),
+            _ => parsed.offset,
+        };
+        let parsed = super::Parsed {
+            offset: formatted_offset,
+            ..parsed
+        };
+        // SAFETY: the formatter's retained time zone, or null.
+        let Some(when) = (unsafe { super::compose(&parsed, formatter.timezone) }) else {
+            return std::ptr::null_mut();
+        };
+        crate::timer::date_since_1970(when)
+    }
+
+    pub(super) fn install() {
+        let class = formatter_class();
+        methods!(class, {
+            "init" => init, c"@16@0:8";
+            "formatOptions" => format_options, c"Q16@0:8";
+            "setFormatOptions:" => set_format_options, c"v24@0:8Q16";
+            "timeZone" => time_zone, c"@16@0:8";
+            "setTimeZone:" => set_time_zone, c"v24@0:8@16";
+            "stringFromDate:" => string_from_date, c"@24@0:8@16";
+            "dateFromString:" => date_from_string, c"@24@0:8@16"
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn formatter() -> Id {
+            crate::bootstrap();
+            let object = objc::object::create_instance(formatter_class(), 0);
+            // SAFETY: a newly allocated instance of this class.
+            unsafe { init(object, objc::sel::get("init")) }
+        }
+
+        fn text(value: Id) -> Vec<u8> {
+            // SAFETY: an `NSString` this test made.
+            unsafe { crate::string::bytes(value) }
+        }
+
+        #[test]
+        fn the_default_format_writes_an_internet_date_time() {
+            let formatter = formatter();
+            // SAFETY: direct calls with the signatures installed above.
+            unsafe {
+                let when = crate::timer::date_since_1970(1_700_000_000.0);
+                let written = string_from_date(formatter, objc::sel::get("stringFromDate:"), when);
+                assert_eq!(text(written), b"2023-11-14T22:13:20Z");
+                let parsed =
+                    date_from_string(formatter, objc::sel::get("dateFromString:"), written);
+                assert_eq!(
+                    crate::timer::interval_since_1970(parsed),
+                    Some(1_700_000_000.0)
+                );
+                assert!(
+                    date_from_string(
+                        formatter,
+                        objc::sel::get("dateFromString:"),
+                        crate::string::from_str("not a date")
+                    )
+                    .is_null()
+                );
+                objc::arc::release(formatter);
+            }
+        }
+
+        /// The SDK's own numbers, spelled out: a guest passes these as
+        /// literals, so the bits have to be the ones the SDK declares rather
+        /// than an internally consistent sequence.
+        #[test]
+        fn the_option_bits_are_the_sdk_numbers() {
+            assert_eq!(option::DAY, 1 << 4, "bit 3 is unused");
+            assert_eq!(option::TIME, 1 << 5);
+            assert_eq!(option::TIME_ZONE, 1 << 6);
+            assert_eq!(option::DASH_SEPARATOR_IN_DATE, 1 << 8);
+            assert_eq!(option::FRACTIONAL_SECONDS, 1 << 11);
+            assert_eq!(option::FULL_DATE, 0x113);
+            assert_eq!(option::FULL_TIME, 0x660);
+            assert_eq!(option::INTERNET_DATE_TIME, 0x773);
+        }
+
+        /// `0x113` is a date and no time; `0x773` adds the zone; `0xf73` adds
+        /// milliseconds. The old bit layout made `0x773` mean "full date with
+        /// time" and dropped the day from `0x113`.
+        #[test]
+        fn the_sdk_masks_write_and_read_what_they_say() {
+            let formatter = formatter();
+            // SAFETY: direct calls with the signatures installed above.
+            unsafe {
+                let sel = objc::sel::get("setFormatOptions:");
+                let when = crate::timer::date_since_1970(1_700_000_000.25);
+
+                set_format_options(formatter, sel, 0x113);
+                let written = string_from_date(formatter, objc::sel::get("stringFromDate:"), when);
+                assert_eq!(text(written), b"2023-11-14");
+                let parsed =
+                    date_from_string(formatter, objc::sel::get("dateFromString:"), written);
+                assert_eq!(
+                    crate::timer::interval_since_1970(parsed),
+                    Some(1_699_920_000.0)
+                );
+
+                set_format_options(formatter, sel, 0x773);
+                let written = string_from_date(formatter, objc::sel::get("stringFromDate:"), when);
+                assert_eq!(text(written), b"2023-11-14T22:13:20Z");
+
+                set_format_options(formatter, sel, 0xf73);
+                let written = string_from_date(formatter, objc::sel::get("stringFromDate:"), when);
+                assert_eq!(text(written), b"2023-11-14T22:13:20.250Z");
+                objc::arc::release(formatter);
+            }
+        }
+
+        #[test]
+        fn options_choose_separators_fraction_and_week_dates() {
+            let formatter = formatter();
+            // SAFETY: direct calls with the signatures installed above.
+            unsafe {
+                assert_eq!(
+                    format_options(formatter, objc::sel::get("formatOptions")),
+                    option::INTERNET_DATE_TIME
+                );
+                set_format_options(
+                    formatter,
+                    objc::sel::get("setFormatOptions:"),
+                    option::INTERNET_DATE_TIME
+                        | option::FRACTIONAL_SECONDS
+                        | option::COLON_SEPARATOR_IN_TIME_ZONE,
+                );
+                let when = crate::timer::date_since_1970(1_700_000_000.25);
+                let written = string_from_date(formatter, objc::sel::get("stringFromDate:"), when);
+                assert_eq!(text(written), b"2023-11-14T22:13:20.250Z");
+
+                set_format_options(
+                    formatter,
+                    objc::sel::get("setFormatOptions:"),
+                    option::YEAR | option::WEEK_OF_YEAR | option::DAY,
+                );
+                let written = string_from_date(formatter, objc::sel::get("stringFromDate:"), when);
+                assert_eq!(text(written), b"2023-W46-2");
+                let parsed =
+                    date_from_string(formatter, objc::sel::get("dateFromString:"), written);
+                assert_eq!(
+                    crate::timer::interval_since_1970(parsed),
+                    Some(1_699_920_000.0)
+                );
+                objc::arc::release(formatter);
+            }
+        }
+    }
+}
+
+/// `NSPersonNameComponents` and `NSPersonNameComponentsFormatter`.
+mod person_name {
+    use objc::class::Class;
+    use objc::object::Id;
+    use objc::sel::Sel;
+
+    use crate::define::{class_methods, methods};
+
+    /// `NSPersonNameComponentsFormatterStyle`, Apple's enum values.
+    const STYLE_DEFAULT: i64 = 0;
+    const STYLE_SHORT: i64 = 1;
+    const STYLE_MEDIUM: i64 = 2;
+    const STYLE_LONG: i64 = 3;
+    const STYLE_ABBREVIATED: i64 = 4;
+
+    /// `NSPersonNameComponentsFormatterOptions.phonetic`.
+    const OPTION_PHONETIC: u64 = 1;
+
+    #[derive(Clone, Default)]
+    struct Components {
+        name_prefix: String,
+        given_name: String,
+        middle_name: String,
+        family_name: String,
+        name_suffix: String,
+        nickname: String,
+        phonetic: Option<Box<Components>>,
+    }
+
+    #[derive(Default)]
+    struct Format {
+        style: i64,
+        options: u64,
+        uses_phonetic: bool,
+    }
+
+    fn components_class() -> &'static Class {
+        crate::boxed::register::<Components>(c"NSPersonNameComponents", None)
+    }
+
+    fn formatter_class() -> &'static Class {
+        let base = objc::class::lookup(c"NSFormatter").expect("declared by bootstrap");
+        crate::boxed::register::<Format>(c"NSPersonNameComponentsFormatter", Some(base))
+    }
+
+    /// # Safety
+    ///
+    /// `object` must be null or an object this runtime allocated.
+    unsafe fn components<'a>(object: Id) -> Option<&'a mut Components> {
+        unsafe { crate::boxed::contents::<Components>(object, components_class()) }
+    }
+
+    /// # Safety
+    ///
+    /// `object` must be null or an object this runtime allocated.
+    unsafe fn format<'a>(object: Id) -> Option<&'a mut Format> {
+        unsafe { crate::boxed::contents::<Format>(object, formatter_class()) }
+    }
+
+    unsafe extern "C" fn components_init(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: an instance of the class registered for `Components`.
+        unsafe { crate::boxed::fill(receiver, Components::default()) };
+        receiver
+    }
+
+    unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: Id) -> Id {
+        // SAFETY: a components object.
+        let copy = unsafe { components(receiver) }.cloned().unwrap_or_default();
+        crate::boxed::make(components_class(), copy)
+    }
+
+    fn text_of(value: Id) -> String {
+        if value.is_null() {
+            return String::new();
+        }
+        // SAFETY: an `NSString` by the setter's prototype.
+        String::from_utf8_lossy(&unsafe { crate::string::bytes(value) }).into_owned()
+    }
+
+    fn autoreleased(text: &str) -> Id {
+        objc::arc::autorelease(crate::string::from_str(text))
+    }
+
+    macro_rules! field {
+        ($get:ident, $set:ident, $field:ident) => {
+            unsafe extern "C" fn $get(receiver: Id, _sel: Sel) -> Id {
+                // SAFETY: a components object.
+                let text =
+                    unsafe { components(receiver) }.map_or(String::new(), |c| c.$field.clone());
+                autoreleased(&text)
+            }
+            unsafe extern "C" fn $set(receiver: Id, _sel: Sel, value: Id) {
+                // SAFETY: a components object and an `NSString` or nil.
+                if let Some(c) = unsafe { components(receiver) } {
+                    c.$field = text_of(value);
+                }
+            }
+        };
+    }
+    field!(name_prefix, set_name_prefix, name_prefix);
+    field!(given_name, set_given_name, given_name);
+    field!(middle_name, set_middle_name, middle_name);
+    field!(family_name, set_family_name, family_name);
+    field!(name_suffix, set_name_suffix, name_suffix);
+    field!(nickname, set_nickname, nickname);
+
+    unsafe extern "C" fn phonetic_representation(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a components object.
+        let Some(phonetic) =
+            unsafe { components(receiver) }.and_then(|c| c.phonetic.as_deref().cloned())
+        else {
+            return std::ptr::null_mut();
+        };
+        objc::arc::autorelease(crate::boxed::make(components_class(), phonetic))
+    }
+
+    unsafe extern "C" fn set_phonetic_representation(receiver: Id, _sel: Sel, value: Id) {
+        // Clone `value` before borrowing `receiver` mutably so self-assignment
+        // (`value == receiver`) never produces aliasing `&mut Components`.
+        let next = if value.is_null() {
+            Some(None)
+        } else {
+            // SAFETY: checked non-null; `components` verifies the class.
+            unsafe { components(value) }.map(|p| Some(Box::new(p.clone())))
+        };
+        let Some(next) = next else {
+            return;
+        };
+        // SAFETY: `components` verifies `receiver`'s class.
+        if let Some(c) = unsafe { components(receiver) } {
+            c.phonetic = next;
+        }
+    }
+
+    unsafe extern "C" fn formatter_init(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: an instance of the class registered for `Format`.
+        unsafe { crate::boxed::fill(receiver, Format::default()) };
+        receiver
+    }
+
+    unsafe extern "C" fn style(receiver: Id, _sel: Sel) -> i64 {
+        unsafe { format(receiver) }.map_or(STYLE_DEFAULT, |f| f.style)
+    }
+
+    unsafe extern "C" fn set_style(receiver: Id, _sel: Sel, value: i64) {
+        if let Some(f) = unsafe { format(receiver) } {
+            f.style = value;
+        }
+    }
+
+    unsafe extern "C" fn options(receiver: Id, _sel: Sel) -> u64 {
+        unsafe { format(receiver) }.map_or(0, |f| f.options)
+    }
+
+    unsafe extern "C" fn set_options(receiver: Id, _sel: Sel, value: u64) {
+        if let Some(f) = unsafe { format(receiver) } {
+            f.options = value;
+        }
+    }
+
+    unsafe extern "C" fn uses_phonetic(receiver: Id, _sel: Sel) -> u8 {
+        u8::from(unsafe { format(receiver) }.is_some_and(|f| f.uses_phonetic))
+    }
+
+    unsafe extern "C" fn set_uses_phonetic(receiver: Id, _sel: Sel, value: u8) {
+        if let Some(f) = unsafe { format(receiver) } {
+            f.uses_phonetic = value != 0;
+        }
+    }
+
+    fn initial(name: &str) -> String {
+        match name.chars().next() {
+            Some(c) => format!("{c}."),
+            None => String::new(),
+        }
+    }
+
+    fn join(parts: &[&str]) -> String {
+        parts
+            .iter()
+            .filter(|part| !part.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// FIXME (ACCURACY): name order and locale-dependent particle handling are
+    /// not modeled; the English order is used for every locale.
+    fn render(c: &Components, style: i64) -> String {
+        let (prefix, suffix, given, middle, family) = match style {
+            STYLE_SHORT => (
+                "",
+                "",
+                initial(&c.given_name),
+                String::new(),
+                c.family_name.clone(),
+            ),
+            STYLE_MEDIUM => (
+                "",
+                "",
+                c.given_name.clone(),
+                initial(&c.middle_name),
+                c.family_name.clone(),
+            ),
+            STYLE_LONG => (
+                c.name_prefix.as_str(),
+                c.name_suffix.as_str(),
+                c.given_name.clone(),
+                c.middle_name.clone(),
+                c.family_name.clone(),
+            ),
+            STYLE_ABBREVIATED => (
+                "",
+                "",
+                initial(&c.given_name),
+                String::new(),
+                initial(&c.family_name),
+            ),
+            _ => (
+                "",
+                "",
+                c.given_name.clone(),
+                String::new(),
+                c.family_name.clone(),
+            ),
+        };
+        join(&[prefix, &given, &middle, &family, suffix])
+    }
+
+    unsafe extern "C" fn string_from_components(receiver: Id, _sel: Sel, value: Id) -> Id {
+        // SAFETY: a formatter and a components object.
+        let (Some(f), Some(c)) = (unsafe { format(receiver) }, unsafe { components(value) }) else {
+            return std::ptr::null_mut();
+        };
+        let c = if (f.options & OPTION_PHONETIC != 0 || f.uses_phonetic) && c.phonetic.is_some() {
+            c.phonetic.as_deref().expect("checked above")
+        } else {
+            c
+        };
+        autoreleased(&render(c, f.style))
+    }
+
+    unsafe extern "C" fn annotated_string_from_components(receiver: Id, sel: Sel, value: Id) -> Id {
+        // SAFETY: the same prototype as `-stringFromPersonNameComponents:`.
+        unsafe { string_from_components(receiver, sel, value) }
+    }
+
+    unsafe extern "C" fn components_from_string(_receiver: Id, _sel: Sel, value: Id) -> Id {
+        if value.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: an `NSString`.
+        let words: Vec<String> = String::from_utf8_lossy(&unsafe { crate::string::bytes(value) })
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let mut c = Components::default();
+        match words.len() {
+            0 => return std::ptr::null_mut(),
+            1 => c.given_name = words[0].clone(),
+            _ => {
+                c.given_name = words[0].clone();
+                c.middle_name = words[1..words.len() - 1].join(" ");
+                c.family_name = words[words.len() - 1].clone();
+            }
+        }
+        objc::arc::autorelease(crate::boxed::make(components_class(), c))
+    }
+
+    unsafe extern "C" fn localized_string(
+        _class: Id,
+        _sel: Sel,
+        value: Id,
+        style: i64,
+        options: u64,
+    ) -> Id {
+        // SAFETY: a components object.
+        let Some(c) = (unsafe { components(value) }) else {
+            return std::ptr::null_mut();
+        };
+        let c = if options & OPTION_PHONETIC != 0 && c.phonetic.is_some() {
+            c.phonetic.as_deref().expect("checked above")
+        } else {
+            c
+        };
+        autoreleased(&render(c, style))
+    }
+
+    pub(super) fn install() {
+        let components = components_class();
+        methods!(components, {
+            "init" => components_init, c"@16@0:8";
+            "copyWithZone:" => copy_with_zone, c"@24@0:8@16";
+            "namePrefix" => name_prefix, c"@16@0:8";
+            "setNamePrefix:" => set_name_prefix, c"v24@0:8@16";
+            "givenName" => given_name, c"@16@0:8";
+            "setGivenName:" => set_given_name, c"v24@0:8@16";
+            "middleName" => middle_name, c"@16@0:8";
+            "setMiddleName:" => set_middle_name, c"v24@0:8@16";
+            "familyName" => family_name, c"@16@0:8";
+            "setFamilyName:" => set_family_name, c"v24@0:8@16";
+            "nameSuffix" => name_suffix, c"@16@0:8";
+            "setNameSuffix:" => set_name_suffix, c"v24@0:8@16";
+            "nickname" => nickname, c"@16@0:8";
+            "setNickname:" => set_nickname, c"v24@0:8@16";
+            "phoneticRepresentation" => phonetic_representation, c"@16@0:8";
+            "setPhoneticRepresentation:" => set_phonetic_representation, c"v24@0:8@16";
+        });
+        let formatter = formatter_class();
+        class_methods!(formatter, {
+            "localizedStringFromPersonNameComponents:style:options:" => localized_string, c"@40@0:8@16q24Q32";
+        });
+        methods!(formatter, {
+            "init" => formatter_init, c"@16@0:8";
+            "style" => style, c"q16@0:8";
+            "setStyle:" => set_style, c"v24@0:8q16";
+            "options" => options, c"Q16@0:8";
+            "setOptions:" => set_options, c"v24@0:8Q16";
+            "usesPhoneticRepresentation" => uses_phonetic, c"c16@0:8";
+            "setUsesPhoneticRepresentation:" => set_uses_phonetic, c"v20@0:8c16";
+            "stringFromPersonNameComponents:" => string_from_components, c"@24@0:8@16";
+            "annotatedStringFromPersonNameComponents:" => annotated_string_from_components, c"@24@0:8@16";
+            "personNameComponentsFromString:" => components_from_string, c"@24@0:8@16";
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn new_components() -> Id {
+            crate::bootstrap();
+            let object = objc::object::create_instance(components_class(), 0);
+            // SAFETY: an instance of the class registered for `Components`.
+            unsafe { components_init(object, objc::sel::get("init")) }
+        }
+
+        fn new_formatter() -> Id {
+            crate::bootstrap();
+            let object = objc::object::create_instance(formatter_class(), 0);
+            // SAFETY: an instance of the class registered for `Format`.
+            unsafe { formatter_init(object, objc::sel::get("init")) }
+        }
+
+        fn text(value: Id) -> String {
+            // SAFETY: an `NSString` this test made.
+            String::from_utf8_lossy(&unsafe { crate::string::bytes(value) }).into_owned()
+        }
+
+        #[test]
+        fn components_round_trip_their_fields() {
+            let c = new_components();
+            let prefix = crate::string::from_str("Dr.");
+            let given = crate::string::from_str("John");
+            let middle = crate::string::from_str("Michael");
+            let family = crate::string::from_str("Appleseed");
+            let suffix = crate::string::from_str("Jr.");
+            let nick = crate::string::from_str("Jack");
+            // SAFETY: a components object and `NSString`s.
+            unsafe {
+                set_name_prefix(c, objc::sel::get("setNamePrefix:"), prefix);
+                set_given_name(c, objc::sel::get("setGivenName:"), given);
+                set_middle_name(c, objc::sel::get("setMiddleName:"), middle);
+                set_family_name(c, objc::sel::get("setFamilyName:"), family);
+                set_name_suffix(c, objc::sel::get("setNameSuffix:"), suffix);
+                set_nickname(c, objc::sel::get("setNickname:"), nick);
+                assert_eq!(text(name_prefix(c, objc::sel::get("namePrefix"))), "Dr.");
+                assert_eq!(text(given_name(c, objc::sel::get("givenName"))), "John");
+                assert_eq!(
+                    text(middle_name(c, objc::sel::get("middleName"))),
+                    "Michael"
+                );
+                assert_eq!(
+                    text(family_name(c, objc::sel::get("familyName"))),
+                    "Appleseed"
+                );
+                assert_eq!(text(name_suffix(c, objc::sel::get("nameSuffix"))), "Jr.");
+                assert_eq!(text(nickname(c, objc::sel::get("nickname"))), "Jack");
+                let copy = copy_with_zone(c, objc::sel::get("copyWithZone:"), std::ptr::null_mut());
+                assert_eq!(text(given_name(copy, objc::sel::get("givenName"))), "John");
+                objc::arc::release(copy);
+            }
+            for s in [prefix, given, middle, family, suffix, nick] {
+                objc::arc::release(s);
+            }
+            objc::arc::release(c);
+        }
+
+        #[test]
+        fn formatter_renders_each_style_and_parses_a_name() {
+            let c = new_components();
+            let f = new_formatter();
+            let name = crate::string::from_str("John Michael Appleseed");
+            let prefix = crate::string::from_str("Dr.");
+            // SAFETY: a components object, a formatter, and `NSString`s.
+            unsafe {
+                let sel = objc::sel::get("personNameComponentsFromString:");
+                let parsed = components_from_string(std::ptr::null_mut(), sel, name);
+                let get = objc::sel::get("givenName");
+                assert_eq!(text(given_name(parsed, get)), "John");
+                assert_eq!(text(middle_name(parsed, get)), "Michael");
+                assert_eq!(text(family_name(parsed, get)), "Appleseed");
+
+                set_given_name(c, objc::sel::get("setGivenName:"), given_name(parsed, get));
+                set_middle_name(
+                    c,
+                    objc::sel::get("setMiddleName:"),
+                    middle_name(parsed, get),
+                );
+                set_family_name(
+                    c,
+                    objc::sel::get("setFamilyName:"),
+                    family_name(parsed, get),
+                );
+                set_name_prefix(c, objc::sel::get("setNamePrefix:"), prefix);
+
+                let render = objc::sel::get("stringFromPersonNameComponents:");
+                let set_style_sel = objc::sel::get("setStyle:");
+                for (style, expected) in [
+                    (STYLE_DEFAULT, "John Appleseed"),
+                    (STYLE_SHORT, "J. Appleseed"),
+                    (STYLE_MEDIUM, "John M. Appleseed"),
+                    (STYLE_LONG, "Dr. John Michael Appleseed"),
+                    (STYLE_ABBREVIATED, "J. A."),
+                ] {
+                    set_style(f, set_style_sel, style);
+                    assert_eq!(text(string_from_components(f, render, c)), expected);
+                }
+            }
+            objc::arc::release(prefix);
+            objc::arc::release(name);
+            objc::arc::release(f);
+            objc::arc::release(c);
+        }
+
+        #[test]
+        fn phonetic_option_selects_the_phonetic_representation() {
+            let c = new_components();
+            let phonetic = new_components();
+            let f = new_formatter();
+            let given = crate::string::from_str("John");
+            let family = crate::string::from_str("Appleseed");
+            let yomi = crate::string::from_str("Yamada");
+            // SAFETY: components objects, a formatter, and `NSString`s.
+            unsafe {
+                set_given_name(c, objc::sel::get("setGivenName:"), given);
+                set_family_name(c, objc::sel::get("setFamilyName:"), family);
+                set_family_name(phonetic, objc::sel::get("setFamilyName:"), yomi);
+                set_phonetic_representation(
+                    c,
+                    objc::sel::get("setPhoneticRepresentation:"),
+                    phonetic,
+                );
+                let render = objc::sel::get("stringFromPersonNameComponents:");
+                let get_options = objc::sel::get("options");
+                let set_options_sel = objc::sel::get("setOptions:");
+                assert_eq!(options(f, get_options), 0);
+                assert_eq!(text(string_from_components(f, render, c)), "John Appleseed");
+                set_options(f, set_options_sel, OPTION_PHONETIC);
+                assert_eq!(text(string_from_components(f, render, c)), "Yamada");
+                let string = localized_string(
+                    formatter_class() as *const Class as Id,
+                    objc::sel::get("localizedStringFromPersonNameComponents:style:options:"),
+                    c,
+                    STYLE_DEFAULT,
+                    OPTION_PHONETIC,
+                );
+                assert_eq!(text(string), "Yamada");
+                // Self-assignment must snapshot without aliasing UB, and nil clears.
+                set_phonetic_representation(c, objc::sel::get("setPhoneticRepresentation:"), c);
+                assert!(
+                    !phonetic_representation(c, objc::sel::get("phoneticRepresentation")).is_null()
+                );
+                assert_eq!(text(string_from_components(f, render, c)), "John Appleseed");
+                set_phonetic_representation(
+                    c,
+                    objc::sel::get("setPhoneticRepresentation:"),
+                    std::ptr::null_mut(),
+                );
+                assert!(
+                    phonetic_representation(c, objc::sel::get("phoneticRepresentation")).is_null()
+                );
+                assert_eq!(text(string_from_components(f, render, c)), "John Appleseed");
+            }
+            for s in [given, family, yomi] {
+                objc::arc::release(s);
+            }
+            objc::arc::release(f);
+            objc::arc::release(phonetic);
+            objc::arc::release(c);
+        }
+    }
+}
+
+/// Register the classes, so that a guest binding `_OBJC_CLASS_$_NSCalendar`
 /// gets the same class this module allocates from.
 pub fn install() {
     number_class();
@@ -1729,6 +3072,8 @@ pub fn install() {
     calendar_class();
     objc_api::install();
     number_api::install();
+    iso8601::install();
+    person_name::install();
 }
 
 /// The C entry points, and the property keys that go with them.
@@ -1738,34 +3083,41 @@ pub mod cf {
     use corefoundation::base::{CFIndex, CFTypeRef};
     use objc::object::Id;
 
-    use super::{Calendar, DateFormat, MONTHS, NumberFormat, WEEKDAYS};
+    use super::{Calendar, DateFormat, MONTHS, Number, NumberFormat, ParseTarget, WEEKDAYS};
 
     /// `CFNumberFormatterRef CFNumberFormatterCreate(CFAllocatorRef,
     /// CFLocaleRef, CFNumberFormatterStyle)`
     ///
-    /// The locale is not kept: there is one locale in this process - see
-    /// `crate::locale` - so a formatter made for it and a formatter made for the
-    /// current one are the same formatter.
-    unsafe extern "C" fn CFNumberFormatterCreate(
+    /// Explicit locales outside the modeled US formats are rejected.
+    pub(super) unsafe extern "C" fn CFNumberFormatterCreate(
         _allocator: CFTypeRef,
-        _locale: CFTypeRef,
-        style: i32,
+        locale: CFTypeRef,
+        style: corefoundation::base::CFIndex,
     ) -> CFTypeRef {
+        if !unsafe { super::supported_number_locale(locale as Id) } {
+            return std::ptr::null();
+        }
         super::make(
             super::number_class(),
             NumberFormat {
-                style,
+                style: i32::try_from(style).unwrap_or(style as i32),
                 ..Default::default()
             },
         )
     }
 
+    /// `CFTypeID CFNumberFormatterGetTypeID(void)`
+    pub(super) unsafe extern "C" fn CFNumberFormatterGetTypeID() -> corefoundation::base::CFTypeID {
+        corefoundation::base::type_id_of(super::number_class())
+    }
+
     /// `void CFNumberFormatterSetProperty(CFNumberFormatterRef, CFStringRef key,
     /// CFTypeRef value)`
     ///
-    /// Honours the currency symbol and the fraction digits. Any other key is
-    /// ignored rather than refused - a formatter setting this tree does not
-    /// model is a difference in the output, not a reason to stop the guest.
+    /// Honours the currency symbol, the separators, the grouping and the
+    /// fraction digits. Any other key is ignored rather than refused - a
+    /// formatter setting this tree does not model is a difference in the output,
+    /// not a reason to stop the guest.
     ///
     /// # Safety
     ///
@@ -1775,26 +3127,60 @@ pub mod cf {
         key: CFTypeRef,
         value: CFTypeRef,
     ) {
-        let Some(format) =
-            (unsafe { super::contents::<NumberFormat>(formatter, super::number_class()) })
-        else {
-            return;
-        };
+        /// What one property sets, read out of the guest's objects first.
+        enum Update {
+            CurrencySymbol(Option<String>),
+            DecimalSeparator(Option<String>),
+            GroupingSeparator(Option<String>),
+            UsesGroupingSeparator(bool),
+            GroupingSize(Option<usize>),
+            MaximumFractionDigits(Option<usize>),
+            MinimumFractionDigits(Option<usize>),
+        }
+
         // SAFETY: as above - an `NSString` or nil.
         let key = unsafe { crate::string::bytes(key as Id) };
+        // SAFETY: as above - an `NSString` or nil.
+        let text = || String::from_utf8(unsafe { crate::string::bytes(value as Id) }).ok();
         // SAFETY: as above - a `CFNumber` or nil for the digit keys.
         let digits = || {
             unsafe { corefoundation::collections::number(value) }
                 .and_then(|n| usize::try_from(n.as_i64()).ok())
         };
-        match std::str::from_utf8(&key) {
-            Ok(CURRENCY_SYMBOL) => {
-                let text = unsafe { crate::string::bytes(value as Id) };
-                format.currency_symbol = String::from_utf8(text).ok();
+        // Every one of these sends a message to a guest object, so the value is
+        // read before the formatter is borrowed: a callback that reaches this
+        // formatter must not find it borrowed by the call that is running.
+        let update = match std::str::from_utf8(&key) {
+            Ok(CURRENCY_SYMBOL) => Update::CurrencySymbol(text()),
+            Ok(DECIMAL_SEPARATOR) => Update::DecimalSeparator(text().filter(|s| !s.is_empty())),
+            Ok(GROUPING_SEPARATOR) => Update::GroupingSeparator(text().filter(|s| !s.is_empty())),
+            Ok(USE_GROUPING_SEPARATOR) => Update::UsesGroupingSeparator(
+                // SAFETY: as above - a `CFNumber` or nil.
+                unsafe { corefoundation::collections::number(value) }
+                    .is_some_and(|n| n.as_i64() != 0),
+            ),
+            Ok(GROUPING_SIZE) => Update::GroupingSize(digits()),
+            Ok(MAX_FRACTION_DIGITS) => Update::MaximumFractionDigits(digits()),
+            Ok(MIN_FRACTION_DIGITS) => Update::MinimumFractionDigits(digits()),
+            _ => return,
+        };
+        let Some(format) =
+            (unsafe { super::contents::<NumberFormat>(formatter, super::number_class()) })
+        else {
+            return;
+        };
+        match update {
+            Update::CurrencySymbol(symbol) => format.currency_symbol = symbol,
+            Update::DecimalSeparator(separator) => format.settings.decimal_separator = separator,
+            Update::GroupingSeparator(separator) => format.settings.grouping_separator = separator,
+            Update::UsesGroupingSeparator(on) => format.settings.uses_grouping_separator = Some(on),
+            Update::GroupingSize(size) => format.settings.grouping_size = size,
+            Update::MaximumFractionDigits(maximum) => {
+                format.settings.maximum_fraction_digits = maximum;
             }
-            Ok(MAX_FRACTION_DIGITS) => format.settings.maximum_fraction_digits = digits(),
-            Ok(MIN_FRACTION_DIGITS) => format.settings.minimum_fraction_digits = digits(),
-            _ => {}
+            Update::MinimumFractionDigits(minimum) => {
+                format.settings.minimum_fraction_digits = minimum;
+            }
         }
     }
 
@@ -1811,8 +3197,9 @@ pub mod cf {
         formatter: CFTypeRef,
         key: CFTypeRef,
     ) -> CFTypeRef {
+        // SAFETY: as above - a formatter this runtime made, or null.
         let Some(format) =
-            (unsafe { super::contents::<NumberFormat>(formatter, super::number_class()) })
+            (unsafe { super::settings_of::<NumberFormat>(formatter, super::number_class()) })
         else {
             return std::ptr::null();
         };
@@ -1838,6 +3225,15 @@ pub mod cf {
                 .map_or(std::ptr::null(), |symbol| {
                     crate::string::from_str(symbol) as CFTypeRef
                 }),
+            Ok(DECIMAL_SEPARATOR) => {
+                crate::string::from_str(format.decimal_separator()) as CFTypeRef
+            }
+            Ok(GROUPING_SEPARATOR) => {
+                crate::string::from_str(format.grouping_separator()) as CFTypeRef
+            }
+            Ok(USE_GROUPING_SEPARATOR) => {
+                corefoundation::collections::boolean(format.uses_grouping_separator())
+            }
             _ => std::ptr::null(),
         }
     }
@@ -1853,13 +3249,14 @@ pub mod cf {
         formatter: CFTypeRef,
         number: CFTypeRef,
     ) -> CFTypeRef {
-        let Some(format) =
-            (unsafe { super::contents::<NumberFormat>(formatter, super::number_class()) })
-        else {
-            return std::ptr::null();
-        };
         // SAFETY: as above - a `CFNumber` or nil.
         let Some(value) = (unsafe { corefoundation::collections::number(number) }) else {
+            return std::ptr::null();
+        };
+        // SAFETY: as above - a formatter this runtime made, or null.
+        let Some(format) =
+            (unsafe { super::settings_of::<NumberFormat>(formatter, super::number_class()) })
+        else {
             return std::ptr::null();
         };
         crate::string::from_str(&format.format_value(value.as_f64(), !value.is_float()))
@@ -1881,11 +3278,6 @@ pub mod cf {
         kind: corefoundation::base::CFIndex,
         value: *const std::ffi::c_void,
     ) -> CFTypeRef {
-        let Some(format) =
-            (unsafe { super::contents::<NumberFormat>(formatter, super::number_class()) })
-        else {
-            return std::ptr::null();
-        };
         let Some((width, is_float)) = corefoundation::collections::number_shape(kind) else {
             return std::ptr::null();
         };
@@ -1907,7 +3299,216 @@ pub mod cf {
                 ((raw << shift) >> shift) as f64
             }
         };
+        // SAFETY: as above - a formatter this runtime made, or null.
+        let Some(format) =
+            (unsafe { super::settings_of::<NumberFormat>(formatter, super::number_class()) })
+        else {
+            return std::ptr::null();
+        };
         crate::string::from_str(&format.format_value(number, !is_float)) as CFTypeRef
+    }
+
+    /// Zero the consumed length while keeping the starting location, which is
+    /// what a failed parse reports through `rangep`.
+    unsafe fn clear_range(rangep: *mut corefoundation::api::CFRange, location: CFIndex) {
+        if !rangep.is_null() {
+            // SAFETY: the caller supplies a live `CFRange` out-parameter.
+            unsafe {
+                (*rangep).location = location;
+                (*rangep).length = 0;
+            }
+        }
+    }
+
+    /// A string's UTF-16 code units, which is the unit `CFRange` counts.
+    unsafe fn string_units(string: CFTypeRef) -> Option<Vec<u16>> {
+        if string.is_null() {
+            return None;
+        }
+        // SAFETY: the caller passes a live string or null.
+        if let Some(text) = unsafe { corefoundation::string::as_string(string) } {
+            return Some(text.units());
+        }
+        // A guest `NSString` subclass, asked through its own interface.
+        let bytes = unsafe { crate::string::bytes(string as Id) };
+        Some(String::from_utf8_lossy(&bytes).encode_utf16().collect())
+    }
+
+    /// Parse `string` using `formatter`, updating `rangep` to the consumed
+    /// substring. `rangep` is an input/output parameter: NULL means the whole
+    /// string, and any other pointer restricts the parse to its range.
+    unsafe fn parse_number_from_string(
+        formatter: CFTypeRef,
+        string: CFTypeRef,
+        rangep: *mut corefoundation::api::CFRange,
+        target: ParseTarget,
+    ) -> Option<Number> {
+        let input_location = match rangep.is_null() {
+            true => 0,
+            false => unsafe { (*rangep).location },
+        };
+        let Some(format) =
+            (unsafe { super::settings_of::<NumberFormat>(formatter, super::number_class()) })
+        else {
+            unsafe { clear_range(rangep, input_location) };
+            return None;
+        };
+        let Some(units) = (unsafe { string_units(string) }) else {
+            unsafe { clear_range(rangep, input_location) };
+            return None;
+        };
+        let (start, end) = if rangep.is_null() {
+            (0, units.len())
+        } else {
+            let range = unsafe { *rangep };
+            let Some(start) = usize::try_from(range.location).ok() else {
+                unsafe { clear_range(rangep, input_location) };
+                return None;
+            };
+            let Some(length) = usize::try_from(range.length).ok() else {
+                unsafe { clear_range(rangep, input_location) };
+                return None;
+            };
+            let Some(end) = start.checked_add(length) else {
+                unsafe { clear_range(rangep, input_location) };
+                return None;
+            };
+            if end > units.len() {
+                unsafe { clear_range(rangep, input_location) };
+                return None;
+            }
+            (start, end)
+        };
+        let text = String::from_utf16_lossy(&units[start..end]);
+        let Some((value, consumed)) = format.parse_as(&text, target) else {
+            unsafe { clear_range(rangep, input_location) };
+            return None;
+        };
+        if !rangep.is_null() {
+            // SAFETY: as above - a live out-parameter.
+            unsafe {
+                (*rangep).location = input_location;
+                (*rangep).length = consumed as CFIndex;
+            }
+        }
+        Some(value)
+    }
+
+    /// `CFNumberRef CFNumberFormatterCreateNumberFromString(CFAllocatorRef,
+    /// CFNumberFormatterRef, CFStringRef, CFRange *, CFOptionFlags)`
+    ///
+    /// Parses a number in the formatter's style and separators, honouring
+    /// `kCFNumberFormatterParseIntegersOnly` (bit 0). The returned number is
+    /// owned by the caller.
+    pub(super) unsafe extern "C" fn CFNumberFormatterCreateNumberFromString(
+        _allocator: CFTypeRef,
+        formatter: CFTypeRef,
+        string: CFTypeRef,
+        rangep: *mut corefoundation::api::CFRange,
+        options: u64,
+    ) -> CFTypeRef {
+        const PARSE_INTEGERS_ONLY: u64 = 1;
+        let target = ParseTarget::number(options & PARSE_INTEGERS_ONLY != 0);
+        let Some(value) = (unsafe { parse_number_from_string(formatter, string, rangep, target) })
+        else {
+            return std::ptr::null();
+        };
+        corefoundation::collections::new_number(value)
+    }
+
+    /// Write `value` into `out` according to `kind`, answering whether the
+    /// conversion succeeded. Nothing is written when it did not.
+    ///
+    /// A floating-point destination takes any value: the conversion is the
+    /// rounding to that width, so a `Float32` of `0.1` is a successful read of
+    /// `0.1` and not a lossy one. An integer destination takes only a whole
+    /// number that fits its width - a fractional part or an overflow is a
+    /// conversion that did not happen, and writing the truncated bytes anyway
+    /// would hand the caller a number the string never said.
+    fn write_number(value: Number, kind: CFIndex, out: *mut std::ffi::c_void) -> bool {
+        let (Some((width, is_float)), false) = (
+            corefoundation::collections::number_shape(kind),
+            out.is_null(),
+        ) else {
+            return false;
+        };
+        let mut bytes = [0u8; 8];
+        if is_float {
+            let value = value.as_f64();
+            if !value.is_finite() {
+                return false;
+            }
+            match width {
+                4 => {
+                    let rounded = value as f32;
+                    if !rounded.is_finite() {
+                        return false;
+                    }
+                    bytes[..4].copy_from_slice(&rounded.to_le_bytes());
+                }
+                _ => bytes = value.to_le_bytes(),
+            }
+        } else {
+            let Number::Integer(v) = value else {
+                return false;
+            };
+            let shift = 64 - width * 8;
+            let fits = width == 8 || ((v << shift) >> shift) == v;
+            if !fits {
+                return false;
+            }
+            bytes = v.to_le_bytes();
+        }
+        // SAFETY: the caller says `out` has room for a value of this width.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, width) };
+        true
+    }
+
+    /// `Boolean CFNumberFormatterGetValueFromString(CFNumberFormatterRef,
+    /// CFStringRef, CFRange *, CFNumberType, void *)`
+    pub(super) unsafe extern "C" fn CFNumberFormatterGetValueFromString(
+        formatter: CFTypeRef,
+        string: CFTypeRef,
+        rangep: *mut corefoundation::api::CFRange,
+        kind: CFIndex,
+        out: *mut std::ffi::c_void,
+    ) -> u8 {
+        let mut range = if rangep.is_null() {
+            corefoundation::api::CFRange {
+                location: 0,
+                length: 0,
+            }
+        } else {
+            unsafe { *rangep }
+        };
+        let location = range.location;
+        let target = match corefoundation::collections::number_shape(kind) {
+            Some((_, true)) if !out.is_null() => ParseTarget::Number,
+            Some((_, false)) if !out.is_null() => ParseTarget::ExactInteger,
+            _ => {
+                unsafe { clear_range(rangep, location) };
+                return 0;
+            }
+        };
+        let parsed_range = if rangep.is_null() {
+            std::ptr::null_mut()
+        } else {
+            &mut range
+        };
+        let Some(value) =
+            (unsafe { parse_number_from_string(formatter, string, parsed_range, target) })
+        else {
+            unsafe { clear_range(rangep, location) };
+            return 0;
+        };
+        if !write_number(value, kind, out) {
+            unsafe { clear_range(rangep, location) };
+            return 0;
+        }
+        if !rangep.is_null() {
+            unsafe { *rangep = range };
+        }
+        1
     }
 
     /// `CFDateFormatterRef CFDateFormatterCreate(CFAllocatorRef, CFLocaleRef,
@@ -1915,10 +3516,16 @@ pub mod cf {
     unsafe extern "C" fn CFDateFormatterCreate(
         _allocator: CFTypeRef,
         _locale: CFTypeRef,
-        date: i32,
-        time: i32,
+        date: CFIndex,
+        time: CFIndex,
     ) -> CFTypeRef {
-        super::make(super::date_class(), DateFormat::styled(date, time))
+        super::make(
+            super::date_class(),
+            DateFormat::styled(
+                i32::try_from(date).unwrap_or(date as i32),
+                i32::try_from(time).unwrap_or(time as i32),
+            ),
+        )
     }
 
     /// `CFStringRef CFDateFormatterGetFormat(CFDateFormatterRef)`
@@ -2413,6 +4020,9 @@ pub mod cf {
     /// `CFNumberFormatterKey`/`CFDateFormatterKey` names. Each is its own symbol
     /// without the leading `k`, which is how CoreFoundation spells them.
     const CURRENCY_SYMBOL: &str = "kCFNumberFormatterCurrencySymbol";
+    const DECIMAL_SEPARATOR: &str = "kCFNumberFormatterDecimalSeparator";
+    const GROUPING_SEPARATOR: &str = "kCFNumberFormatterGroupingSeparator";
+    const USE_GROUPING_SEPARATOR: &str = "kCFNumberFormatterUseGroupingSeparator";
     const GROUPING_SIZE: &str = "kCFNumberFormatterGroupingSize";
     // These two carry a `Key` suffix their symbols do not.
     const MAX_FRACTION_DIGITS: &str = "kCFNumberFormatterMaxFractionDigitsKey";
@@ -2441,6 +4051,12 @@ pub mod cf {
     /// key. The value is the key's own name, which is what CoreFoundation's is.
     pub const KEYS: &[(&str, &str)] = &[
         ("_kCFNumberFormatterCurrencySymbol", CURRENCY_SYMBOL),
+        ("_kCFNumberFormatterDecimalSeparator", DECIMAL_SEPARATOR),
+        ("_kCFNumberFormatterGroupingSeparator", GROUPING_SEPARATOR),
+        (
+            "_kCFNumberFormatterUseGroupingSeparator",
+            USE_GROUPING_SEPARATOR,
+        ),
         ("_kCFNumberFormatterGroupingSize", GROUPING_SIZE),
         ("_kCFNumberFormatterMaxFractionDigits", MAX_FRACTION_DIGITS),
         ("_kCFNumberFormatterMinFractionDigits", MIN_FRACTION_DIGITS),
@@ -2490,10 +4106,13 @@ pub mod cf {
     exports::exports! {
         functions {
             "CFNumberFormatterCreate" => CFNumberFormatterCreate,
+            "CFNumberFormatterGetTypeID" => CFNumberFormatterGetTypeID,
             "CFNumberFormatterSetProperty" => CFNumberFormatterSetProperty,
             "CFNumberFormatterCopyProperty" => CFNumberFormatterCopyProperty,
             "CFNumberFormatterCreateStringWithNumber" => CFNumberFormatterCreateStringWithNumber,
             "CFNumberFormatterCreateStringWithValue" => CFNumberFormatterCreateStringWithValue,
+            "CFNumberFormatterCreateNumberFromString" => CFNumberFormatterCreateNumberFromString,
+            "CFNumberFormatterGetValueFromString" => CFNumberFormatterGetValueFromString,
             "CFDateFormatterCreate" => CFDateFormatterCreate,
             "CFDateFormatterGetFormat" => CFDateFormatterGetFormat,
             "CFDateFormatterCreateStringWithDate" => CFDateFormatterCreateStringWithDate,
@@ -2518,6 +4137,558 @@ pub mod cf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use corefoundation::api::{CFRange, CFRelease};
+
+    fn number_formatter(style: i32) -> CFTypeRef {
+        make(
+            number_class(),
+            NumberFormat {
+                style,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Parse a complete string through the C entry point, returning the number
+    /// (or NULL) and the updated range.
+    fn parse_full(formatter: CFTypeRef, text: &str, options: u64) -> (CFTypeRef, CFRange) {
+        let string = crate::string::from_str(text) as CFTypeRef;
+        let length = unsafe { corefoundation::api::CFStringGetLength(string) };
+        let mut range = CFRange {
+            location: 0,
+            length,
+        };
+        let number = unsafe {
+            cf::CFNumberFormatterCreateNumberFromString(
+                std::ptr::null(),
+                formatter,
+                string,
+                &mut range,
+                options,
+            )
+        };
+        // SAFETY: a fresh string made above.
+        unsafe { CFRelease(string) };
+        (number, range)
+    }
+
+    fn number_value(number: CFTypeRef) -> Number {
+        // SAFETY: a number returned by the formatter, or null.
+        unsafe { corefoundation::collections::number(number) }.expect("a number")
+    }
+
+    #[test]
+    fn number_formatter_parses_integers_and_floats() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        let (integer, range) = parse_full(formatter, "1,234", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 5
+            }
+        );
+        assert!(matches!(number_value(integer), Number::Integer(1234)));
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(integer) };
+
+        let (negative, range) = parse_full(formatter, "-987", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 4
+            }
+        );
+        assert!(matches!(number_value(negative), Number::Integer(-987)));
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(negative) };
+
+        let (float, range) = parse_full(formatter, "1234.50", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 7
+            }
+        );
+        assert_eq!(number_value(float).as_f64(), 1234.5);
+        assert!(number_value(float).is_float());
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(float) };
+
+        let (leading_dot, range) = parse_full(formatter, ".5", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 2
+            }
+        );
+        assert_eq!(number_value(leading_dot).as_f64(), 0.5);
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(leading_dot) };
+
+        let (prefix, range) = parse_full(formatter, "12.5xyz", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 4
+            }
+        );
+        assert_eq!(number_value(prefix).as_f64(), 12.5);
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(prefix) };
+
+        // SAFETY: a fresh formatter.
+        unsafe { CFRelease(formatter) };
+    }
+
+    #[test]
+    fn number_formatter_parse_integers_only_stops_before_decimal() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        let (integer, range) = parse_full(formatter, "1234.50", 1);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 4
+            }
+        );
+        assert!(matches!(number_value(integer), Number::Integer(1234)));
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(integer) };
+
+        let (grouped, range) = parse_full(formatter, "1,234.50", 1);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 5
+            }
+        );
+        assert!(matches!(number_value(grouped), Number::Integer(1234)));
+        // SAFETY: a fresh number.
+        unsafe { CFRelease(grouped) };
+
+        let (none, range) = parse_full(formatter, ".5", 1);
+        assert!(none.is_null());
+        assert_eq!(range.length, 0);
+
+        // SAFETY: a fresh formatter.
+        unsafe { CFRelease(formatter) };
+    }
+
+    #[test]
+    fn number_formatter_rangep_parses_substring_and_rejects_out_of_range() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        let string = crate::string::from_str("abc-42.5xyz") as CFTypeRef;
+        assert_eq!(
+            unsafe { corefoundation::api::CFStringGetLength(string) },
+            11
+        );
+
+        let mut range = CFRange {
+            location: 3,
+            length: 5,
+        };
+        let number = unsafe {
+            cf::CFNumberFormatterCreateNumberFromString(
+                std::ptr::null(),
+                formatter,
+                string,
+                &mut range,
+                0,
+            )
+        };
+        assert_eq!(
+            range,
+            CFRange {
+                location: 3,
+                length: 5
+            }
+        );
+        assert_eq!(number_value(number).as_f64(), -42.5);
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(number);
+        }
+
+        // A range extending past the string fails rather than reading beyond it.
+        let mut out = CFRange {
+            location: 8,
+            length: 10,
+        };
+        let number = unsafe {
+            cf::CFNumberFormatterCreateNumberFromString(
+                std::ptr::null(),
+                formatter,
+                string,
+                &mut out,
+                0,
+            )
+        };
+        assert!(number.is_null());
+        assert_eq!(out.length, 0);
+
+        let mut negative = CFRange {
+            location: -1,
+            length: 2,
+        };
+        assert!(
+            unsafe {
+                cf::CFNumberFormatterCreateNumberFromString(
+                    std::ptr::null(),
+                    formatter,
+                    string,
+                    &mut negative,
+                    0,
+                )
+            }
+            .is_null()
+        );
+
+        let mut zero = CFRange {
+            location: 0,
+            length: 0,
+        };
+        assert!(
+            unsafe {
+                cf::CFNumberFormatterCreateNumberFromString(
+                    std::ptr::null(),
+                    formatter,
+                    string,
+                    &mut zero,
+                    0,
+                )
+            }
+            .is_null()
+        );
+
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(string);
+            CFRelease(formatter);
+        }
+    }
+
+    #[test]
+    fn number_formatter_invalid_strings_return_null() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        for text in ["", "abc", "--1", ".", ","] {
+            let (number, range) = parse_full(formatter, text, 0);
+            assert!(number.is_null(), "{text:?}");
+            assert_eq!(range.length, 0, "{text:?}");
+        }
+        // SAFETY: a fresh formatter.
+        unsafe { CFRelease(formatter) };
+    }
+
+    #[test]
+    fn number_formatter_honours_separators_and_styles() {
+        let mut format = NumberFormat {
+            style: number_style::DECIMAL,
+            ..Default::default()
+        };
+        format.settings.decimal_separator = Some(",".to_string());
+        format.settings.grouping_separator = Some(".".to_string());
+        let formatter = make(number_class(), format);
+        let (number, range) = parse_full(formatter, "1.234,50", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 8
+            }
+        );
+        assert_eq!(number_value(number).as_f64(), 1234.5);
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(number);
+            CFRelease(formatter);
+        }
+
+        let percent = number_formatter(number_style::PERCENT);
+        let (number, range) = parse_full(percent, "50%", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 3
+            }
+        );
+        assert_eq!(number_value(number).as_f64(), 0.5);
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(number);
+            CFRelease(percent);
+        }
+
+        let currency = number_formatter(number_style::CURRENCY);
+        let (number, range) = parse_full(currency, "$1,234.50", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 9
+            }
+        );
+        assert_eq!(number_value(number).as_f64(), 1234.5);
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(number);
+            CFRelease(currency);
+        }
+
+        let scientific = number_formatter(number_style::SCIENTIFIC);
+        let (number, range) = parse_full(scientific, "1.5e2", 0);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 0,
+                length: 5
+            }
+        );
+        assert_eq!(number_value(number).as_f64(), 150.0);
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(number);
+            CFRelease(scientific);
+        }
+    }
+
+    #[test]
+    fn number_formatter_get_value_from_string_writes_the_requested_type() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        let string = crate::string::from_str("..12.25..") as CFTypeRef;
+        let mut range = CFRange {
+            location: 2,
+            length: 5,
+        };
+        let mut real = 0.0f64;
+        let ok = unsafe {
+            cf::CFNumberFormatterGetValueFromString(
+                formatter,
+                string,
+                &mut range,
+                corefoundation::collections::number_type::FLOAT64,
+                &mut real as *mut f64 as *mut std::ffi::c_void,
+            )
+        };
+        assert_eq!(ok, 1);
+        assert_eq!(real, 12.25);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 2,
+                length: 5
+            }
+        );
+
+        let ints = crate::string::from_str(" 42") as CFTypeRef;
+        let mut range = CFRange {
+            location: 1,
+            length: 2,
+        };
+        let mut integer = 0i64;
+        let ok = unsafe {
+            cf::CFNumberFormatterGetValueFromString(
+                formatter,
+                ints,
+                &mut range,
+                corefoundation::collections::number_type::SINT64,
+                &mut integer as *mut i64 as *mut std::ffi::c_void,
+            )
+        };
+        assert_eq!(ok, 1);
+        assert_eq!(integer, 42);
+        assert_eq!(
+            range,
+            CFRange {
+                location: 1,
+                length: 2
+            }
+        );
+
+        let mut range = CFRange {
+            location: 0,
+            length: 5,
+        };
+        assert_eq!(
+            unsafe {
+                cf::CFNumberFormatterGetValueFromString(
+                    formatter,
+                    ints,
+                    &mut range,
+                    corefoundation::collections::number_type::SINT64,
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+
+        // SAFETY: fresh objects.
+        unsafe {
+            CFRelease(ints);
+            CFRelease(string);
+            CFRelease(formatter);
+        }
+    }
+
+    /// `kCFNumberFormatterUseGroupingSeparator` shapes the read as well as the
+    /// write: with it off, the separator is where the number ends.
+    #[test]
+    fn a_formatter_without_grouping_reads_the_separator_as_the_end() {
+        let mut format = NumberFormat {
+            style: number_style::DECIMAL,
+            ..Default::default()
+        };
+        format.settings.uses_grouping_separator = Some(false);
+        let (number, consumed) = format.parse_number("1,234", false).expect("a number");
+        assert_eq!(number.as_f64(), 1.0);
+        assert_eq!(consumed, 1);
+
+        format.settings.uses_grouping_separator = Some(true);
+        let (number, consumed) = format.parse_number("1,234", false).expect("a number");
+        assert_eq!(number.as_f64(), 1234.0);
+        assert_eq!(consumed, 5);
+
+        // The default is the style's own shape: a bare number has no separator
+        // to read, a decimal one does.
+        for (style, expected) in [(number_style::NONE, 1.0), (number_style::DECIMAL, 1234.0)] {
+            let format = NumberFormat {
+                style,
+                ..Default::default()
+            };
+            let (number, _) = format.parse_number("1,234", false).expect("a number");
+            assert_eq!(number.as_f64(), expected, "style {style}");
+        }
+    }
+
+    /// `kCFNumberFormatterParseIntegersOnly` draws a line the parse does not
+    /// cross: an integer past `i64` fails instead of coming back as a float.
+    #[test]
+    fn an_integers_only_parse_does_not_fall_back_to_floating_point() {
+        let format = NumberFormat {
+            style: number_style::DECIMAL,
+            ..Default::default()
+        };
+        const TOO_LARGE: &str = "9223372036854775808";
+        assert!(format.parse_number(TOO_LARGE, true).is_none());
+        let (number, consumed) = format.parse_number(TOO_LARGE, false).expect("a number");
+        assert!(number.is_float(), "a plain parse answers it as a float");
+        assert_eq!(consumed, TOO_LARGE.len());
+    }
+
+    /// A `Float32` destination rounds - that is the conversion, so it reports
+    /// success; an integer destination takes only a whole number that fits, and
+    /// a failed conversion leaves the caller's storage untouched.
+    #[test]
+    fn a_float32_read_rounds_and_a_failed_conversion_writes_nothing() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        let tenth = crate::string::from_str("0.1") as CFTypeRef;
+        let mut rounded = 0.0f32;
+        let ok = unsafe {
+            cf::CFNumberFormatterGetValueFromString(
+                formatter,
+                tenth,
+                std::ptr::null_mut(),
+                corefoundation::collections::number_type::FLOAT32,
+                &mut rounded as *mut f32 as *mut std::ffi::c_void,
+            )
+        };
+        assert_eq!(ok, 1, "rounding to a Float32 is a successful conversion");
+        assert_eq!(rounded, 0.1f32);
+
+        let fraction = crate::string::from_str("12.25") as CFTypeRef;
+        let mut whole = 7i64;
+        let ok = unsafe {
+            cf::CFNumberFormatterGetValueFromString(
+                formatter,
+                fraction,
+                std::ptr::null_mut(),
+                corefoundation::collections::number_type::SINT64,
+                &mut whole as *mut i64 as *mut std::ffi::c_void,
+            )
+        };
+        assert_eq!(ok, 0, "12.25 is not an integer");
+        assert_eq!(whole, 7, "a failed conversion writes nothing");
+
+        // The same for an integer too wide for the destination.
+        let wide = crate::string::from_str("300") as CFTypeRef;
+        let mut narrow = 5i8;
+        let ok = unsafe {
+            cf::CFNumberFormatterGetValueFromString(
+                formatter,
+                wide,
+                std::ptr::null_mut(),
+                corefoundation::collections::number_type::SINT8,
+                &mut narrow as *mut i8 as *mut std::ffi::c_void,
+            )
+        };
+        assert_eq!(ok, 0, "300 does not fit a SInt8");
+        assert_eq!(narrow, 5);
+
+        // SAFETY: fresh objects this test made.
+        unsafe {
+            CFRelease(fraction);
+            CFRelease(wide);
+            CFRelease(tenth);
+            CFRelease(formatter);
+        }
+    }
+
+    #[test]
+    fn integer_destinations_check_the_decimal_before_rounding() {
+        let formatter = number_formatter(number_style::DECIMAL);
+        for (text, expected) in [
+            ("-9223372036854775809", None),
+            ("9223372036854775808.0", None),
+            ("9007199254740992.01", None),
+            ("1e-9999", None),
+            ("-9223372036854775808.00", Some(i64::MIN)),
+            ("92233720368547758070e-1", Some(i64::MAX)),
+            ("9.007199254740993e15", Some(9_007_199_254_740_993)),
+        ] {
+            let string = crate::string::from_str(text) as CFTypeRef;
+            let mut range = CFRange {
+                location: 0,
+                length: text.len() as CFIndex,
+            };
+            let mut output = 42i64;
+            let ok = unsafe {
+                cf::CFNumberFormatterGetValueFromString(
+                    formatter,
+                    string,
+                    &mut range,
+                    corefoundation::collections::number_type::SINT64,
+                    (&raw mut output).cast(),
+                )
+            };
+            assert_eq!(ok != 0, expected.is_some(), "{text}");
+            assert_eq!(output, expected.unwrap_or(42), "{text}");
+            assert_eq!(range.length, expected.map_or(0, |_| text.len() as CFIndex));
+            unsafe { CFRelease(string) };
+        }
+        unsafe { CFRelease(formatter) };
+    }
+
+    #[test]
+    fn integer_percentages_require_exact_divisibility_and_range() {
+        let formatter = number_formatter(number_style::PERCENT);
+        for text in ["900719925474099201%", "-922337203685477580900%"] {
+            let (number, range) = parse_full(formatter, text, 1);
+            assert!(number.is_null());
+            assert_eq!(range.length, 0);
+        }
+        let (number, _) = parse_full(formatter, "922337203685477580700%", 1);
+        assert!(matches!(number_value(number), Number::Integer(i64::MAX)));
+        unsafe {
+            CFRelease(number);
+            CFRelease(formatter);
+        }
+    }
 
     #[test]
     fn a_decimal_style_groups_by_thousands() {
