@@ -73,6 +73,7 @@ enum State {
     Handshake = 1,
     Connected = 2,
     Closed = 3,
+    Aborted = 4,
 }
 
 /// The `SSLSessionOption`s that change what a client handshake does.
@@ -85,6 +86,9 @@ mod option {
 
 /// A TLS record's header: type, version, and the length of what follows.
 const RECORD_HEADER: usize = 5;
+
+/// Maximum TLS plaintext fragment size, bounding scratch reads.
+const READ_CHUNK: usize = 16 * 1024;
 
 type ReadFunc = unsafe extern "C" fn(*const c_void, *mut u8, *mut usize) -> OSStatus;
 type WriteFunc = unsafe extern "C" fn(*const c_void, *const u8, *mut usize) -> OSStatus;
@@ -104,6 +108,7 @@ struct Session {
     /// The caller's `SSLConnectionRef`, as an address.
     connection: usize,
     peer_name: Option<String>,
+    peer_id: Option<Vec<u8>>,
     minimum: i32,
     maximum: i32,
     ciphers: Vec<u16>,
@@ -119,8 +124,14 @@ struct Session {
     incoming: Vec<u8>,
     /// Records the caller's write function has yet to take.
     outgoing: Vec<u8>,
+    /// Plaintext rustls holds, as last measured after processing a record.
+    buffered_plaintext: usize,
     /// What ended the session, answered again by every later call.
     failure: Option<OSStatus>,
+    /// True while a transport I/O callback may be running.
+    io_in_flight: bool,
+    /// True once `close_notify` has been queued for `SSLClose`.
+    close_notify_sent: bool,
 }
 
 impl Session {
@@ -131,6 +142,7 @@ impl Session {
             write: None,
             connection: 0,
             peer_name: None,
+            peer_id: None,
             minimum: protocol::TLS_1,
             maximum: protocol::TLS_1_2,
             ciphers: supported_ciphers(),
@@ -142,7 +154,10 @@ impl Session {
             told_client_certificate: false,
             incoming: Vec::new(),
             outgoing: Vec::new(),
+            buffered_plaintext: 0,
             failure: None,
+            io_in_flight: false,
+            close_notify_sent: false,
         }
     }
 
@@ -159,12 +174,22 @@ impl Session {
         if self.tls.is_some() {
             return Ok(());
         }
-        let provider = CryptoProvider {
-            cipher_suites: aws_lc_rs::ALL_CIPHER_SUITES
+        // The caller's preference is the order the suites are offered in, as
+        // Apple's is; a repeat keeps the place of its first appearance.
+        let mut suites = Vec::with_capacity(self.ciphers.len());
+        for (index, id) in self.ciphers.iter().enumerate() {
+            if self.ciphers[..index].contains(id) {
+                continue;
+            }
+            let found = aws_lc_rs::ALL_CIPHER_SUITES
                 .iter()
-                .filter(|suite| self.ciphers.contains(&u16::from(suite.suite())))
-                .copied()
-                .collect(),
+                .find(|suite| u16::from(suite.suite()) == *id);
+            if let Some(suite) = found {
+                suites.push(*suite);
+            }
+        }
+        let provider = CryptoProvider {
+            cipher_suites: suites,
             ..aws_lc_rs::default_provider()
         };
         let verifier = Verifier {
@@ -231,21 +256,26 @@ impl Session {
             if tls.read_tls(&mut rest).is_err() {
                 return Err(status::RECORD_OVERFLOW);
             }
-            if let Err(error) = tls.process_new_packets() {
-                return Err(status_of(&error));
+            match tls.process_new_packets() {
+                Ok(io) => self.buffered_plaintext = io.plaintext_bytes_to_read(),
+                Err(error) => return Err(status_of(&error)),
             }
         }
         Ok(())
     }
 
     fn fail(&mut self, status: OSStatus) -> OSStatus {
-        if status != status::WOULD_BLOCK {
-            self.failure = Some(status);
-            if status == status::CLOSED_GRACEFUL {
-                self.state = State::Closed;
-            }
+        if status == status::WOULD_BLOCK || status == status::SUCCESS {
+            return status;
         }
-        status
+        self.buffered_plaintext = 0;
+        let recorded = *self.failure.get_or_insert(status);
+        self.state = if recorded == status::CLOSED_GRACEFUL {
+            State::Closed
+        } else {
+            State::Aborted
+        };
+        recorded
     }
 }
 
@@ -424,6 +454,55 @@ fn lock(session: &Mutex<Session>) -> MutexGuard<'_, Session> {
     session.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Retains an `SSLContext` across I/O callbacks so a guest `CFRelease`
+/// cannot free the session before the mutex is relocked.
+struct HeldContext(CFTypeRef);
+
+impl HeldContext {
+    /// # Safety
+    ///
+    /// As [`session`].
+    unsafe fn retain(context: CFTypeRef) -> Option<Self> {
+        // SAFETY: the caller's guarantee.
+        unsafe { session(context)? };
+        // SAFETY: verified live CF object above.
+        unsafe { corefoundation::api::CFRetain(context) };
+        Some(Self(context))
+    }
+
+    fn session(&self) -> &Mutex<Session> {
+        // SAFETY: validated and retained in `retain`.
+        unsafe { &*(*(self.0 as *const Body)).session }
+    }
+}
+
+impl Drop for HeldContext {
+    fn drop(&mut self) {
+        // SAFETY: balances the `CFRetain` in `retain`.
+        unsafe { corefoundation::api::CFRelease(self.0) };
+    }
+}
+
+/// Rejects reentrant I/O from callbacks and resets the flag on return or unwind.
+struct IoInFlightGuard<'a>(&'a Mutex<Session>);
+
+impl<'a> IoInFlightGuard<'a> {
+    fn enter(session: &'a Mutex<Session>) -> Result<Self, OSStatus> {
+        let mut guard = lock(session);
+        if guard.io_in_flight {
+            return Err(status::BAD_REQUEST);
+        }
+        guard.io_in_flight = true;
+        Ok(Self(session))
+    }
+}
+
+impl Drop for IoInFlightGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.0).io_in_flight = false;
+    }
+}
+
 /// Offers the queued records to the caller's write function until it takes
 /// them all or answers with a status of its own.
 fn flush(session: &Mutex<Session>) -> OSStatus {
@@ -454,7 +533,7 @@ fn flush(session: &Mutex<Session>) -> OSStatus {
             return result;
         }
         if taken == 0 {
-            return status::WOULD_BLOCK;
+            return status::CLOSED_ABORT;
         }
     }
 }
@@ -493,7 +572,7 @@ fn receive(session: &Mutex<Session>) -> OSStatus {
             return result;
         }
         if got == 0 {
-            return status::WOULD_BLOCK;
+            return status::CLOSED_ABORT;
         }
     }
 }
@@ -533,7 +612,11 @@ unsafe fn configure(context: CFTypeRef, change: impl FnOnce(&mut Session) -> OSS
         return status::PARAM;
     };
     let mut session = lock(session);
-    if session.tls.is_some() {
+    if session.state != State::Idle
+        || session.tls.is_some()
+        || session.failure.is_some()
+        || session.io_in_flight
+    {
         return status::BAD_REQUEST;
     }
     change(&mut session)
@@ -622,6 +705,12 @@ pub unsafe extern "C" fn SSLSetSessionOption(
     if !(0..=option::LAST).contains(&option) {
         return status::PARAM;
     }
+    if !matches!(
+        option,
+        option::BREAK_ON_SERVER_AUTH | option::BREAK_ON_CERT_REQUESTED
+    ) {
+        return status::UNIMPLEMENTED;
+    }
     // SAFETY: the caller's guarantee.
     unsafe {
         configure(context, |session| {
@@ -644,6 +733,12 @@ pub unsafe extern "C" fn SSLGetSessionOption(
 ) -> OSStatus {
     if !(0..=option::LAST).contains(&option) {
         return status::PARAM;
+    }
+    if !matches!(
+        option,
+        option::BREAK_ON_SERVER_AUTH | option::BREAK_ON_CERT_REQUESTED
+    ) {
+        return status::UNIMPLEMENTED;
     }
     // SAFETY: the caller's guarantee.
     unsafe { answer(context, value, |s| u8::from(s.has_option(option))) }
@@ -723,6 +818,33 @@ pub unsafe extern "C" fn SSLGetProtocolVersionMax(
 ) -> OSStatus {
     // SAFETY: the caller's guarantee.
     unsafe { answer(context, version, |s| s.maximum) }
+}
+
+/// `OSStatus SSLSetPeerID(SSLContextRef, const void *, size_t)`.
+///
+/// # Safety
+///
+/// `context` is null or live; `peer_id` is null or readable for `peer_id_len` bytes.
+pub unsafe extern "C" fn SSLSetPeerID(
+    context: CFTypeRef,
+    peer_id: *const c_void,
+    peer_id_len: usize,
+) -> OSStatus {
+    if context.is_null() || peer_id.is_null() || peer_id_len == 0 {
+        return status::PARAM;
+    }
+    if peer_id_len > isize::MAX as usize {
+        return status::PARAM;
+    }
+    // SAFETY: readable, per the caller.
+    let peer_id = unsafe { std::slice::from_raw_parts(peer_id.cast::<u8>(), peer_id_len) };
+    // FIXME (ACCURACY): session resumption is disabled; every handshake is full.
+    unsafe {
+        configure(context, |session| {
+            session.peer_id = Some(peer_id.to_vec());
+            status::SUCCESS
+        })
+    }
 }
 
 /// `OSStatus SSLSetPeerDomainName(SSLContextRef, const char *, size_t)`.
@@ -869,26 +991,74 @@ pub unsafe extern "C" fn SSLGetNumberSupportedCiphers(
 /// # Safety
 ///
 /// `context` is null or live, `count` null or readable and writable, and
-/// `ciphers` null or writable for `*count` elements.
+/// `ciphers` null or writable for `*count` elements when `*count` covers the
+/// list; with too small a `*count` the call only reports the requirement.
 pub unsafe extern "C" fn SSLGetSupportedCiphers(
     context: CFTypeRef,
     ciphers: *mut c_void,
     count: *mut usize,
 ) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    if unsafe { session(context) }.is_none() || ciphers.is_null() || count.is_null() {
+    if unsafe { session(context) }.is_none() || count.is_null() {
         return status::PARAM;
     }
     let supported = supported_ciphers();
     // SAFETY: as the caller states.
     unsafe {
         if count.read() < supported.len() {
+            // Report the capacity a retry needs, as Apple does. The buffer is
+            // null-checked only once the capacity fits, so a null query with
+            // zero capacity reports the requirement instead of refusing.
+            count.write(supported.len());
+            return status::PARAM;
+        }
+        if ciphers.is_null() {
             return status::PARAM;
         }
         for (index, &cipher) in supported.iter().enumerate() {
             write_cipher(ciphers, index, cipher);
         }
         count.write(supported.len());
+    }
+    status::SUCCESS
+}
+
+/// `OSStatus SSLGetEnabledCiphers(SSLContextRef, SSLCipherSuite *, size_t *)`.
+///
+/// # Safety
+///
+/// `context` is null or live, `count` null or readable and writable, and
+/// `ciphers` null or writable for `*count` elements when `*count` covers the
+/// list; with too small a `*count` the call only reports the requirement.
+pub unsafe extern "C" fn SSLGetEnabledCiphers(
+    context: CFTypeRef,
+    ciphers: *mut c_void,
+    count: *mut usize,
+) -> OSStatus {
+    // SAFETY: the caller's guarantee.
+    let Some(session) = (unsafe { session(context) }) else {
+        return status::PARAM;
+    };
+    if count.is_null() {
+        return status::PARAM;
+    }
+    let enabled = lock(session).ciphers.clone();
+    // SAFETY: as the caller states.
+    unsafe {
+        if count.read() < enabled.len() {
+            // Report the capacity a retry needs, as Apple does. The buffer is
+            // null-checked only once the capacity fits, so a null query with
+            // zero capacity reports the requirement instead of refusing.
+            count.write(enabled.len());
+            return status::PARAM;
+        }
+        if ciphers.is_null() {
+            return status::PARAM;
+        }
+        for (index, &cipher) in enabled.iter().enumerate() {
+            write_cipher(ciphers, index, cipher);
+        }
+        count.write(enabled.len());
     }
     status::SUCCESS
 }
@@ -979,24 +1149,6 @@ pub unsafe extern "C" fn SSLSetCertificate(
     status::UNIMPLEMENTED
 }
 
-/// `OSStatus SecPKCS12Import(CFDataRef, CFDictionaryRef, CFArrayRef *)`.
-///
-/// # Safety
-///
-/// `items` is null or writable.
-pub unsafe extern "C" fn SecPKCS12Import(
-    _data: CFTypeRef,
-    _options: CFTypeRef,
-    items: *mut CFTypeRef,
-) -> OSStatus {
-    eprintln!("rosemary: security: SecPKCS12Import: identities are not supported");
-    if !items.is_null() {
-        // SAFETY: writable, per the caller.
-        unsafe { items.write(std::ptr::null()) };
-    }
-    status::UNIMPLEMENTED
-}
-
 /// `OSStatus SSLGetSessionState(SSLContextRef, SSLSessionState *)`.
 ///
 /// # Safety
@@ -1063,14 +1215,25 @@ pub unsafe extern "C" fn SSLGetNegotiatedCipher(
 /// `context` is null or live, `trust` null or writable.
 pub unsafe extern "C" fn SSLCopyPeerTrust(context: CFTypeRef, trust: *mut CFTypeRef) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    unsafe {
-        answer(context, trust, |session| {
-            let chain = session.events().server_chain.clone();
-            chain.map_or(std::ptr::null(), |chain| {
-                trust::for_server(chain, session.peer_name.clone())
-            })
-        })
+    let Some(session) = (unsafe { session(context) }) else {
+        return status::PARAM;
+    };
+    if trust.is_null() {
+        return status::PARAM;
     }
+    let (chain, peer_name) = {
+        let session = lock(session);
+        (
+            session.events().server_chain.clone(),
+            session.peer_name.clone(),
+        )
+    };
+    let value = chain.map_or(std::ptr::null(), |chain| {
+        trust::for_server(chain, peer_name)
+    });
+    // SAFETY: writable, per the caller.
+    unsafe { trust.write(value) };
+    status::SUCCESS
 }
 
 /// `OSStatus SSLHandshake(SSLContextRef)`.
@@ -1083,20 +1246,32 @@ pub unsafe extern "C" fn SSLCopyPeerTrust(context: CFTypeRef, trust: *mut CFType
 /// `context` is null or live, with I/O functions and a connection set.
 pub unsafe extern "C" fn SSLHandshake(context: CFTypeRef) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    let Some(session) = (unsafe { session(context) }) else {
+    let Some(held) = (unsafe { HeldContext::retain(context) }) else {
         return status::PARAM;
     };
+    let session = held.session();
+    let Ok(_in_flight) = IoInFlightGuard::enter(session) else {
+        return status::BAD_REQUEST;
+    };
+    handshake(session)
+}
+
+/// Drives the TLS handshake while the caller holds the context and I/O guard.
+fn handshake(session: &Mutex<Session>) -> OSStatus {
     {
         let mut session = lock(session);
         if let Some(failure) = session.failure {
             return failure;
+        }
+        if session.close_notify_sent && session.state == State::Connected {
+            return status::CLOSED_ABORT;
         }
         // Asked again once done, Apple looks for a renegotiation, finds
         // nothing to read, and says so.
         if session.state == State::Connected {
             return status::WOULD_BLOCK;
         }
-        if session.state == State::Closed {
+        if matches!(session.state, State::Closed | State::Aborted) {
             return status::CLOSED_ABORT;
         }
         if let Err(status) = session.start() {
@@ -1162,17 +1337,22 @@ fn pending_break(session: &mut Session) -> Option<OSStatus> {
 }
 
 /// Runs the handshake if it is not done, as reading and writing do.
-///
-/// # Safety
-///
-/// As [`SSLHandshake`].
-unsafe fn connected(context: CFTypeRef, session: &Mutex<Session>) -> OSStatus {
-    let state = lock(session).state;
+fn connected(session: &Mutex<Session>) -> OSStatus {
+    let state = {
+        let session = lock(session);
+        if let Some(failure) = session.failure {
+            return failure;
+        }
+        if session.close_notify_sent && session.state == State::Connected {
+            return status::CLOSED_GRACEFUL;
+        }
+        session.state
+    };
     match state {
         State::Connected => status::SUCCESS,
-        // SAFETY: the caller's guarantee.
-        State::Idle | State::Handshake => unsafe { SSLHandshake(context) },
+        State::Idle | State::Handshake => handshake(session),
         State::Closed => status::CLOSED_GRACEFUL,
+        State::Aborted => status::CLOSED_ABORT,
     }
 }
 
@@ -1193,7 +1373,7 @@ pub unsafe extern "C" fn SSLWrite(
     processed: *mut usize,
 ) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    let Some(session) = (unsafe { session(context) }) else {
+    let Some(held) = (unsafe { HeldContext::retain(context) }) else {
         return status::PARAM;
     };
     if processed.is_null() || (data.is_null() && length != 0) {
@@ -1201,14 +1381,17 @@ pub unsafe extern "C" fn SSLWrite(
     }
     // SAFETY: writable, per the caller.
     unsafe { processed.write(0) };
-    // SAFETY: the caller's guarantee.
-    let ready = unsafe { connected(context, session) };
+    let session = held.session();
+    let Ok(_in_flight) = IoInFlightGuard::enter(session) else {
+        return status::BAD_REQUEST;
+    };
+    let ready = connected(session);
     if ready != status::SUCCESS {
         return ready;
     }
     let queued = flush(session);
     if queued != status::SUCCESS {
-        return queued;
+        return lock(session).fail(queued);
     }
     if length == 0 {
         return status::SUCCESS;
@@ -1226,7 +1409,11 @@ pub unsafe extern "C" fn SSLWrite(
     }
     // SAFETY: writable, per the caller.
     unsafe { processed.write(length) };
-    flush(session)
+    let flushed = flush(session);
+    if flushed != status::SUCCESS {
+        return lock(session).fail(flushed);
+    }
+    status::SUCCESS
 }
 
 /// `OSStatus SSLRead(SSLContextRef, void *, size_t, size_t *processed)`.
@@ -1244,7 +1431,7 @@ pub unsafe extern "C" fn SSLRead(
     processed: *mut usize,
 ) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    let Some(session) = (unsafe { session(context) }) else {
+    let Some(held) = (unsafe { HeldContext::retain(context) }) else {
         return status::PARAM;
     };
     if processed.is_null() || (data.is_null() && length != 0) {
@@ -1252,19 +1439,29 @@ pub unsafe extern "C" fn SSLRead(
     }
     // SAFETY: writable, per the caller.
     unsafe { processed.write(0) };
+    let session = held.session();
+    let Ok(_in_flight) = IoInFlightGuard::enter(session) else {
+        return status::BAD_REQUEST;
+    };
     if length == 0 {
-        return status::SUCCESS;
+        let session = lock(session);
+        if let Some(failure) = session.failure {
+            return failure;
+        }
+        if session.close_notify_sent && session.state == State::Connected {
+            return status::CLOSED_GRACEFUL;
+        }
+        return match session.state {
+            State::Closed => status::CLOSED_GRACEFUL,
+            State::Aborted => status::CLOSED_ABORT,
+            State::Idle | State::Handshake | State::Connected => status::SUCCESS,
+        };
     }
-    // SAFETY: the caller's guarantee.
-    let ready = unsafe { connected(context, session) };
+    let ready = connected(session);
     if ready != status::SUCCESS {
         return ready;
     }
-    // SAFETY: writable, per the caller; zeroed so that it is initialized.
-    let buffer = unsafe {
-        data.write_bytes(0, length);
-        std::slice::from_raw_parts_mut(data, length)
-    };
+    let mut scratch = vec![0u8; length.min(READ_CHUNK)];
     loop {
         {
             let mut session = lock(session);
@@ -1273,11 +1470,15 @@ pub unsafe extern "C" fn SSLRead(
             };
             // No plaintext yet is an error of kind `WouldBlock`; an end is a
             // read of nothing, once the peer has said goodbye.
-            match std::io::Read::read(&mut tls.reader(), buffer) {
+            match std::io::Read::read(&mut tls.reader(), &mut scratch) {
                 Ok(0) => return session.fail(status::CLOSED_GRACEFUL),
                 Ok(count) => {
-                    // SAFETY: writable, per the caller.
-                    unsafe { processed.write(count) };
+                    session.buffered_plaintext = session.buffered_plaintext.saturating_sub(count);
+                    // SAFETY: writable for `length` bytes and `count <= length`, per the caller.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(scratch.as_ptr(), data, count);
+                        processed.write(count);
+                    }
                     return status::SUCCESS;
                 }
                 Err(_) => {
@@ -1287,12 +1488,28 @@ pub unsafe extern "C" fn SSLRead(
                 }
             }
         }
+        // Output already queued goes first: a blocked write must not stall the
+        // records rustls is waiting to send.
+        let pending = {
+            let session = lock(session);
+            !session.outgoing.is_empty()
+                || session.tls.as_ref().is_some_and(|tls| tls.wants_write())
+        };
+        if pending {
+            let flushed = flush(session);
+            if flushed != status::SUCCESS {
+                return lock(session).fail(flushed);
+            }
+        }
         let received = receive(session);
         if received != status::SUCCESS {
             return lock(session).fail(received);
         }
         // An answer the record called for, such as to a renegotiation.
-        flush(session);
+        let flushed = flush(session);
+        if flushed != status::SUCCESS {
+            return lock(session).fail(flushed);
+        }
     }
 }
 
@@ -1310,11 +1527,15 @@ pub unsafe extern "C" fn SSLGetBufferedReadSize(context: CFTypeRef, size: *mut u
     if size.is_null() {
         return status::PARAM;
     }
-    let buffered = lock(session)
-        .tls
-        .as_mut()
-        .and_then(|tls| tls.process_new_packets().ok())
-        .map_or(0, |io| io.plaintext_bytes_to_read());
+    let buffered = {
+        let s = lock(session);
+        // A session that has ended, or is ending, will not deliver it.
+        if s.failure.is_some() || s.close_notify_sent || s.state != State::Connected {
+            0
+        } else {
+            s.buffered_plaintext
+        }
+    };
     // SAFETY: writable, per the caller.
     unsafe { size.write(buffered) };
     status::SUCCESS
@@ -1328,22 +1549,52 @@ pub unsafe extern "C" fn SSLGetBufferedReadSize(context: CFTypeRef, size: *mut u
 /// `context` is null or live.
 pub unsafe extern "C" fn SSLClose(context: CFTypeRef) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    let Some(session) = (unsafe { session(context) }) else {
+    let Some(held) = (unsafe { HeldContext::retain(context) }) else {
         return status::PARAM;
+    };
+    let session = held.session();
+    let Ok(_in_flight) = IoInFlightGuard::enter(session) else {
+        return status::BAD_REQUEST;
     };
     let speaking = {
         let mut session = lock(session);
-        let speaking = session.state == State::Connected;
-        if speaking && let Some(tls) = session.tls.as_mut() {
-            tls.send_close_notify();
+        if let Some(failure) = session.failure {
+            return if failure == status::CLOSED_GRACEFUL {
+                status::SUCCESS
+            } else {
+                failure
+            };
         }
-        session.state = State::Closed;
-        speaking
+        match session.state {
+            State::Connected => {
+                if !session.close_notify_sent {
+                    if let Some(tls) = session.tls.as_mut() {
+                        tls.send_close_notify();
+                    }
+                    session.close_notify_sent = true;
+                }
+                session.buffered_plaintext = 0;
+                true
+            }
+            State::Aborted => return status::CLOSED_ABORT,
+            State::Idle | State::Handshake | State::Closed => {
+                session.state = State::Closed;
+                session.buffered_plaintext = 0;
+                false
+            }
+        }
     };
-    if speaking {
-        flush(session)
-    } else {
-        status::SUCCESS
+    if !speaking {
+        return status::SUCCESS;
+    }
+    let result = flush(session);
+    match result {
+        status::SUCCESS => {
+            lock(session).state = State::Closed;
+            status::SUCCESS
+        }
+        status::WOULD_BLOCK => status::WOULD_BLOCK,
+        err => lock(session).fail(err),
     }
 }
 
@@ -1370,15 +1621,16 @@ exports::exports! {
         "SSLGetProtocolVersionMin" => SSLGetProtocolVersionMin,
         "SSLGetProtocolVersionMax" => SSLGetProtocolVersionMax,
         "SSLSetPeerDomainName" => SSLSetPeerDomainName,
+        "SSLSetPeerID" => SSLSetPeerID,
         "SSLSetALPNProtocols" => SSLSetALPNProtocols,
         "SSLCopyALPNProtocols" => SSLCopyALPNProtocols,
         "SSLGetNumberSupportedCiphers" => SSLGetNumberSupportedCiphers,
         "SSLGetSupportedCiphers" => SSLGetSupportedCiphers,
+        "SSLGetEnabledCiphers" => SSLGetEnabledCiphers,
         "SSLSetEnabledCiphers" => SSLSetEnabledCiphers,
         "SSLSetDiffieHellmanParams" => SSLSetDiffieHellmanParams,
         "SSLSetClientSideAuthenticate" => SSLSetClientSideAuthenticate,
         "SSLSetCertificate" => SSLSetCertificate,
-        "SecPKCS12Import" => SecPKCS12Import,
         "SSLGetSessionState" => SSLGetSessionState,
         "SSLGetNegotiatedProtocolVersion" => SSLGetNegotiatedProtocolVersion,
         "SSLGetNegotiatedCipher" => SSLGetNegotiatedCipher,
@@ -1401,6 +1653,10 @@ mod tests {
     /// The name `testdata/server.der` is for, issued by `testdata/root.der`.
     /// Both are valid for a century from their making.
     const SERVER_NAME: &str = "rosemary.test";
+
+    /// Serialises the tests that set the process-global guest arch to probe
+    /// both cipher widths on any host.
+    static CIPHER_WIDTH_LOCK: Mutex<()> = Mutex::new(());
 
     /// The far end of a connection, which the I/O functions talk to directly.
     fn server() -> ServerConnection {
@@ -1474,6 +1730,48 @@ mod tests {
     }
 
     #[test]
+    fn peer_id_requires_a_context_and_non_empty_readable_id() {
+        let mut server = server();
+        let context = client(&mut server);
+        let peer_id = b"session-key";
+        // SAFETY: live context and readable peer ID.
+        unsafe {
+            assert_eq!(
+                SSLSetPeerID(std::ptr::null(), peer_id.as_ptr().cast(), peer_id.len()),
+                status::PARAM
+            );
+            assert_eq!(
+                SSLSetPeerID(context, std::ptr::null(), peer_id.len()),
+                status::PARAM
+            );
+            assert_eq!(
+                SSLSetPeerID(context, peer_id.as_ptr().cast(), 0),
+                status::PARAM
+            );
+            assert_eq!(
+                SSLSetPeerID(context, peer_id.as_ptr().cast(), usize::MAX),
+                status::PARAM
+            );
+            assert_eq!(
+                SSLSetPeerID(context, peer_id.as_ptr().cast(), peer_id.len()),
+                status::SUCCESS
+            );
+            assert_eq!(
+                lock(session(context).unwrap()).peer_id.as_deref(),
+                Some(peer_id.as_slice())
+            );
+            SSLSetSessionOption(context, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(context), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(context), status::SUCCESS);
+            assert_eq!(
+                SSLSetPeerID(context, peer_id.as_ptr().cast(), peer_id.len()),
+                status::BAD_REQUEST
+            );
+            corefoundation::api::CFRelease(context);
+        }
+    }
+
+    #[test]
     fn a_server_the_system_does_not_know_is_refused() {
         let mut server = server();
         let context = client(&mut server);
@@ -1524,6 +1822,1136 @@ mod tests {
             server.send_close_notify();
             assert_eq!(read(), (status::CLOSED_GRACEFUL, vec![]));
             corefoundation::api::CFRelease(context);
+        }
+    }
+
+    #[test]
+    fn callback_releasing_last_context_ref_does_not_uaf() {
+        struct DropInWrite {
+            context: CFTypeRef,
+            released: bool,
+        }
+        unsafe extern "C" fn release_write(
+            connection: *const c_void,
+            _data: *const u8,
+            length: *mut usize,
+        ) -> OSStatus {
+            // SAFETY: test state pointer and Secure Transport's length pointer.
+            unsafe {
+                let state = &mut *(connection as *mut DropInWrite);
+                if !state.released {
+                    state.released = true;
+                    corefoundation::api::CFRelease(state.context);
+                }
+                *length = 0;
+            }
+            status::WOULD_BLOCK
+        }
+        objc::bootstrap();
+        // SAFETY: live context configured with test callback and state.
+        unsafe {
+            let context = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            let mut state = DropInWrite {
+                context,
+                released: false,
+            };
+            SSLSetIOFuncs(context, Some(read), Some(release_write));
+            SSLSetConnection(context, std::ptr::from_mut(&mut state).cast());
+            SSLSetPeerDomainName(context, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            assert_eq!(SSLHandshake(context), status::WOULD_BLOCK);
+            assert!(state.released);
+        }
+    }
+
+    #[test]
+    fn reentrant_io_from_callback_is_rejected_without_double_drain() {
+        struct Reentrant {
+            server: ServerConnection,
+            context: CFTypeRef,
+            armed: bool,
+            results: [OSStatus; 4],
+        }
+        unsafe extern "C" fn r_read(c: *const c_void, d: *mut u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                read(
+                    std::ptr::from_mut(&mut (*(c as *mut Reentrant)).server).cast(),
+                    d,
+                    l,
+                )
+            }
+        }
+        unsafe extern "C" fn r_write(c: *const c_void, d: *const u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let st = &mut *(c as *mut Reentrant);
+                if st.armed {
+                    st.armed = false;
+                    let (mut n, mut buf) = (0usize, [0u8; 4]);
+                    st.results = [
+                        SSLWrite(st.context, b"x".as_ptr(), 1, &mut n),
+                        SSLRead(st.context, buf.as_mut_ptr(), buf.len(), &mut n),
+                        SSLHandshake(st.context),
+                        SSLClose(st.context),
+                    ];
+                }
+                write(std::ptr::from_mut(&mut st.server).cast(), d, l)
+            }
+        }
+        objc::bootstrap();
+        unsafe {
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            let mut st = Reentrant {
+                server: server(),
+                context: ctx,
+                armed: false,
+                results: [0; 4],
+            };
+            SSLSetIOFuncs(ctx, Some(r_read), Some(r_write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut st).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+            st.armed = true;
+            let mut sent = 0;
+            assert_eq!(
+                SSLWrite(ctx, b"ping".as_ptr(), 4, &mut sent),
+                status::SUCCESS
+            );
+            assert_eq!(sent, 4);
+            assert_eq!(st.results, [status::BAD_REQUEST; 4]);
+            let mut got = [0u8; 4];
+            st.server.reader().read_exact(&mut got).expect("ping");
+            assert_eq!(&got, b"ping");
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    #[test]
+    fn transport_eof_returns_closed_abort() {
+        unsafe extern "C" fn eof_read(
+            _connection: *const c_void,
+            _data: *mut u8,
+            length: *mut usize,
+        ) -> OSStatus {
+            // SAFETY: Secure Transport's length pointer.
+            unsafe { *length = 0 };
+            status::SUCCESS
+        }
+        unsafe extern "C" fn eof_write(
+            _connection: *const c_void,
+            _data: *const u8,
+            length: *mut usize,
+        ) -> OSStatus {
+            // SAFETY: Secure Transport's length pointer.
+            unsafe { *length = 0 };
+            status::SUCCESS
+        }
+        objc::bootstrap();
+        // SAFETY: live contexts configured with test EOF callbacks.
+        unsafe {
+            let mut srv = server();
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            SSLSetIOFuncs(ctx, Some(eof_read), Some(write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut srv).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            assert_eq!(SSLHandshake(ctx), status::CLOSED_ABORT);
+            corefoundation::api::CFRelease(ctx);
+
+            let ctx2 = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            SSLSetIOFuncs(ctx2, Some(read), Some(eof_write));
+            SSLSetConnection(ctx2, std::ptr::from_mut(&mut srv).cast());
+            SSLSetPeerDomainName(ctx2, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            assert_eq!(SSLHandshake(ctx2), status::CLOSED_ABORT);
+            corefoundation::api::CFRelease(ctx2);
+        }
+    }
+
+    #[test]
+    fn ssl_close_retries_after_would_block_and_reaches_closed() {
+        struct CloseRetry {
+            server: ServerConnection,
+            block_once: bool,
+            flushed_bytes: usize,
+        }
+        unsafe extern "C" fn c_read(c: *const c_void, d: *mut u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                read(
+                    std::ptr::from_mut(&mut (*(c as *mut CloseRetry)).server).cast(),
+                    d,
+                    l,
+                )
+            }
+        }
+        unsafe extern "C" fn c_write(c: *const c_void, d: *const u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let st = &mut *(c as *mut CloseRetry);
+                if st.block_once {
+                    st.block_once = false;
+                    *l = 0;
+                    return status::WOULD_BLOCK;
+                }
+                st.flushed_bytes += *l;
+                write(std::ptr::from_mut(&mut st.server).cast(), d, l)
+            }
+        }
+        objc::bootstrap();
+        unsafe {
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            let mut st = CloseRetry {
+                server: server(),
+                block_once: false,
+                flushed_bytes: 0,
+            };
+            SSLSetIOFuncs(ctx, Some(c_read), Some(c_write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut st).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+            st.block_once = true;
+            st.flushed_bytes = 0;
+            assert_eq!(SSLClose(ctx), status::WOULD_BLOCK);
+            let mut state = 0;
+            assert_eq!(SSLGetSessionState(ctx, &mut state), status::SUCCESS);
+            assert_eq!(state, State::Connected as i32);
+            let queued = lock(session(ctx).unwrap()).outgoing.len();
+            assert!(queued > 0);
+            assert_eq!(SSLClose(ctx), status::SUCCESS);
+            assert_eq!(st.flushed_bytes, queued);
+            assert_eq!(SSLGetSessionState(ctx, &mut state), status::SUCCESS);
+            assert_eq!(state, State::Closed as i32);
+            let mut buf = [0u8; 4];
+            assert_eq!(st.server.reader().read(&mut buf).expect("eof"), 0);
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    #[test]
+    fn post_connection_eof_aborts_and_replays_without_io() {
+        struct EofAfterConnect {
+            server: ServerConnection,
+            eof: bool,
+            io_calls: usize,
+        }
+        unsafe extern "C" fn e_read(c: *const c_void, d: *mut u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let st = &mut *(c as *mut EofAfterConnect);
+                st.io_calls += 1;
+                if st.eof {
+                    *l = 0;
+                    return status::SUCCESS;
+                }
+                read(std::ptr::from_mut(&mut st.server).cast(), d, l)
+            }
+        }
+        unsafe extern "C" fn e_write(c: *const c_void, d: *const u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let st = &mut *(c as *mut EofAfterConnect);
+                st.io_calls += 1;
+                write(std::ptr::from_mut(&mut st.server).cast(), d, l)
+            }
+        }
+        objc::bootstrap();
+        unsafe {
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            let mut st = EofAfterConnect {
+                server: server(),
+                eof: false,
+                io_calls: 0,
+            };
+            SSLSetIOFuncs(ctx, Some(e_read), Some(e_write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut st).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+            st.eof = true;
+            let (mut buf, mut n, mut state) = ([0u8; 8], 0, 0);
+            assert_eq!(
+                SSLRead(ctx, buf.as_mut_ptr(), buf.len(), &mut n),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(SSLGetSessionState(ctx, &mut state), status::SUCCESS);
+            assert_eq!(state, State::Aborted as i32);
+            st.io_calls = 0;
+            assert_eq!(
+                SSLWrite(ctx, b"hi".as_ptr(), 2, &mut n),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(
+                SSLRead(ctx, buf.as_mut_ptr(), buf.len(), &mut n),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(
+                SSLRead(ctx, buf.as_mut_ptr(), 0, &mut n),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(SSLClose(ctx), status::CLOSED_ABORT);
+            assert_eq!(st.io_calls, 0);
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    #[test]
+    fn ssl_write_flush_failure_is_cached_and_replayed() {
+        struct FailWrite {
+            server: ServerConnection,
+            fail_write: bool,
+            io_calls: usize,
+        }
+        unsafe extern "C" fn f_read(c: *const c_void, d: *mut u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let st = &mut *(c as *mut FailWrite);
+                st.io_calls += 1;
+                read(std::ptr::from_mut(&mut st.server).cast(), d, l)
+            }
+        }
+        unsafe extern "C" fn f_write(c: *const c_void, d: *const u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let st = &mut *(c as *mut FailWrite);
+                st.io_calls += 1;
+                if st.fail_write {
+                    *l = 0;
+                    return status::CLOSED_ABORT;
+                }
+                write(std::ptr::from_mut(&mut st.server).cast(), d, l)
+            }
+        }
+        objc::bootstrap();
+        unsafe {
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            let mut st = FailWrite {
+                server: server(),
+                fail_write: false,
+                io_calls: 0,
+            };
+            SSLSetIOFuncs(ctx, Some(f_read), Some(f_write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut st).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+            st.fail_write = true;
+            let (mut n, mut buf, mut state) = (0usize, [0u8; 8], 0i32);
+            assert_eq!(
+                SSLWrite(ctx, b"hi".as_ptr(), 2, &mut n),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(SSLGetSessionState(ctx, &mut state), status::SUCCESS);
+            assert_eq!(state, State::Aborted as i32);
+            st.io_calls = 0;
+            assert_eq!(
+                SSLWrite(ctx, b"hi".as_ptr(), 2, &mut n),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(
+                SSLRead(ctx, buf.as_mut_ptr(), buf.len(), &mut n),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(st.io_calls, 0);
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    #[test]
+    fn blocked_close_rejects_traffic_and_caches_retry_failure() {
+        struct CloseState {
+            server: ServerConnection,
+            write_status: OSStatus,
+            io_calls: usize,
+        }
+        unsafe extern "C" fn cs_read(c: *const c_void, d: *mut u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let st = &mut *(c as *mut CloseState);
+                st.io_calls += 1;
+                read(std::ptr::from_mut(&mut st.server).cast(), d, l)
+            }
+        }
+        unsafe extern "C" fn cs_write(c: *const c_void, d: *const u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let st = &mut *(c as *mut CloseState);
+                st.io_calls += 1;
+                if st.write_status != status::SUCCESS {
+                    *l = 0;
+                    return st.write_status;
+                }
+                write(std::ptr::from_mut(&mut st.server).cast(), d, l)
+            }
+        }
+        objc::bootstrap();
+        for retry_status in [status::SUCCESS, status::CLOSED_ABORT] {
+            unsafe {
+                let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+                let mut st = CloseState {
+                    server: server(),
+                    write_status: status::SUCCESS,
+                    io_calls: 0,
+                };
+                SSLSetIOFuncs(ctx, Some(cs_read), Some(cs_write));
+                SSLSetConnection(ctx, std::ptr::from_mut(&mut st).cast());
+                SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+                SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+                assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+                assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+                st.write_status = status::WOULD_BLOCK;
+                assert_eq!(SSLClose(ctx), status::WOULD_BLOCK);
+                let (mut state, mut n, mut buf) = (0i32, 0usize, [0u8; 8]);
+                assert_eq!(SSLGetSessionState(ctx, &mut state), status::SUCCESS);
+                assert_eq!(state, State::Connected as i32);
+                st.io_calls = 0;
+                assert_eq!(
+                    SSLWrite(ctx, b"hi".as_ptr(), 2, &mut n),
+                    status::CLOSED_GRACEFUL
+                );
+                assert_eq!(
+                    SSLRead(ctx, buf.as_mut_ptr(), buf.len(), &mut n),
+                    status::CLOSED_GRACEFUL
+                );
+                assert_eq!(SSLHandshake(ctx), status::CLOSED_ABORT);
+                assert_eq!(st.io_calls, 0);
+                st.write_status = retry_status;
+                assert_eq!(SSLClose(ctx), retry_status);
+                assert_eq!(SSLGetSessionState(ctx, &mut state), status::SUCCESS);
+                if retry_status == status::SUCCESS {
+                    assert_eq!(state, State::Closed as i32);
+                } else {
+                    assert_eq!(state, State::Aborted as i32);
+                    st.io_calls = 0;
+                    assert_eq!(SSLClose(ctx), retry_status);
+                    assert_eq!(
+                        SSLRead(ctx, buf.as_mut_ptr(), buf.len(), &mut n),
+                        retry_status
+                    );
+                    assert_eq!(st.io_calls, 0);
+                }
+                corefoundation::api::CFRelease(ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn ssl_read_preserves_untouched_buffer_bytes() {
+        let mut srv = server();
+        let ctx = client(&mut srv);
+        unsafe {
+            SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+            let mut buf = [0xA5u8; 16];
+            let mut count = 99;
+            assert_eq!(
+                SSLRead(ctx, buf.as_mut_ptr(), buf.len(), &mut count),
+                status::WOULD_BLOCK
+            );
+            assert_eq!(count, 0);
+            assert_eq!(buf, [0xA5u8; 16]);
+            srv.writer().write_all(b"pong").expect("room");
+            assert_eq!(
+                SSLRead(ctx, buf.as_mut_ptr(), buf.len(), &mut count),
+                status::SUCCESS
+            );
+            assert_eq!(count, 4);
+            assert_eq!(&buf[..4], b"pong");
+            assert_eq!(&buf[4..], &[0xA5u8; 12]);
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    #[test]
+    fn configure_rejects_closed_idle_and_failed_handshake_contexts() {
+        let mut srv = server();
+        let closed = client(&mut srv);
+        let failed = client(&mut srv);
+        let peer_id = b"id";
+        unsafe {
+            assert_eq!(SSLClose(closed), status::SUCCESS);
+            assert_eq!(
+                SSLSetPeerID(closed, peer_id.as_ptr().cast(), peer_id.len()),
+                status::BAD_REQUEST
+            );
+            assert_eq!(
+                SSLSetPeerDomainName(closed, SERVER_NAME.as_ptr(), SERVER_NAME.len()),
+                status::BAD_REQUEST
+            );
+            assert_eq!(SSLHandshake(failed), status::CERT_CHAIN_INVALID);
+            assert_eq!(
+                SSLSetPeerID(failed, peer_id.as_ptr().cast(), peer_id.len()),
+                status::BAD_REQUEST
+            );
+            assert_eq!(
+                SSLSetPeerDomainName(failed, SERVER_NAME.as_ptr(), SERVER_NAME.len()),
+                status::BAD_REQUEST
+            );
+            corefoundation::api::CFRelease(closed);
+            corefoundation::api::CFRelease(failed);
+        }
+    }
+
+    #[test]
+    fn session_options_reject_unimplemented_and_out_of_range() {
+        const FALSE_START: i32 = 7;
+        const INVALID_OPTION: i32 = 99;
+        let mut srv = server();
+        let ctx = client(&mut srv);
+        let mut value = 0u8;
+        unsafe {
+            assert_eq!(
+                SSLSetSessionOption(ctx, FALSE_START, 1),
+                status::UNIMPLEMENTED
+            );
+            assert_eq!(
+                SSLGetSessionOption(ctx, FALSE_START, &mut value),
+                status::UNIMPLEMENTED
+            );
+            assert_eq!(SSLSetSessionOption(ctx, INVALID_OPTION, 1), status::PARAM);
+            assert_eq!(
+                SSLGetSessionOption(ctx, INVALID_OPTION, &mut value),
+                status::PARAM
+            );
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    /// Everything the server has queued, as a read function would have been
+    /// handed it.
+    fn pending_records(server: &mut ServerConnection) -> Vec<u8> {
+        let mut records = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut records).expect("a vec takes bytes");
+        }
+        records
+    }
+
+    /// Sets `ciphers` as the context's, in the width the guest reads them at.
+    ///
+    /// # Safety
+    ///
+    /// As [`SSLSetEnabledCiphers`].
+    unsafe fn set_ciphers(context: CFTypeRef, ciphers: &[u16]) -> OSStatus {
+        let wide: Vec<u32> = ciphers.iter().map(|&id| u32::from(id)).collect();
+        // SAFETY: a live context and buffers of the guest's element width.
+        unsafe {
+            if cipher_width() == size_of::<u32>() {
+                SSLSetEnabledCiphers(context, wide.as_ptr().cast(), wide.len())
+            } else {
+                SSLSetEnabledCiphers(context, ciphers.as_ptr().cast(), ciphers.len())
+            }
+        }
+    }
+
+    /// The suites the first record offers, in the order offered.
+    fn offered_suites(record: &[u8]) -> Vec<u16> {
+        // Past the record and handshake headers, the version, the random, and
+        // the session ID, is the suite list.
+        let mut at = RECORD_HEADER + 4 + 2 + 32;
+        at += 1 + record[at] as usize;
+        let length = u16::from_be_bytes([record[at], record[at + 1]]) as usize;
+        record[at + 2..at + 2 + length]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|suite| u16::from_be_bytes(*suite))
+            .collect()
+    }
+
+    #[test]
+    fn enabled_ciphers_are_offered_in_the_callers_order() {
+        struct Capture {
+            hello: Vec<u8>,
+        }
+        unsafe extern "C" fn capture_write(
+            connection: *const c_void,
+            data: *const u8,
+            length: *mut usize,
+        ) -> OSStatus {
+            // SAFETY: test state and Secure Transport's buffer.
+            unsafe {
+                let state = &mut *(connection as *mut Capture);
+                state.hello = std::slice::from_raw_parts(data, *length).to_vec();
+                *length = 0;
+            }
+            status::WOULD_BLOCK
+        }
+        // Deliberately off provider order and with duplicates that keep their
+        // first place, so first appearance rather than provider order decides.
+        let supported = supported_ciphers();
+        assert!(
+            supported.len() >= 3,
+            "the suite list has at least three entries"
+        );
+        let requested = vec![
+            supported[2],
+            supported[0],
+            supported[2],
+            supported[1],
+            supported[0],
+        ];
+        let expected = vec![supported[2], supported[0], supported[1]];
+        assert_ne!(
+            expected.as_slice(),
+            &supported[..3],
+            "provider order would fail this test"
+        );
+        let _width = CIPHER_WIDTH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        objc::bootstrap();
+        // SAFETY: a fresh context, its settings, and this test's own state.
+        unsafe {
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            assert_eq!(set_ciphers(ctx, &requested), status::SUCCESS);
+            let mut state = Capture { hello: Vec::new() };
+            SSLSetIOFuncs(ctx, Some(read), Some(capture_write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut state).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            assert_eq!(SSLHandshake(ctx), status::WOULD_BLOCK);
+            // RFC 5746: rustls appends TLS_EMPTY_RENEGOTIATION_INFO_SCSV.
+            const TLS_EMPTY_RENEGOTIATION_INFO_SCSV: u16 = 0x00ff;
+            let offered: Vec<u16> = offered_suites(&state.hello)
+                .into_iter()
+                .filter(|&id| id != TLS_EMPTY_RENEGOTIATION_INFO_SCSV)
+                .collect();
+            assert_eq!(offered, expected);
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    #[test]
+    fn undersized_cipher_buffers_report_the_required_count() {
+        let _width = CIPHER_WIDTH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let original = darwin::sysctl::guest_arch();
+        objc::bootstrap();
+        for (arch, width) in [
+            (
+                darwin::sysctl::GuestArch::X86_64,
+                std::mem::size_of::<u32>(),
+            ),
+            (darwin::sysctl::GuestArch::Arm64, std::mem::size_of::<u16>()),
+        ] {
+            darwin::sysctl::set_guest_arch(arch);
+            assert_eq!(cipher_width(), width);
+            let supported = supported_ciphers();
+            let required = supported.len();
+            // A caller-chosen subset, so an enabled read is not mistaken for
+            // the supported list.
+            let chosen = vec![supported[required - 1], supported[0]];
+            // SAFETY: a fresh context per width, and buffers of that width.
+            unsafe {
+                let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+                assert!(!ctx.is_null());
+                assert_eq!(set_ciphers(ctx, &chosen), status::SUCCESS);
+
+                // A null buffer with zero capacity reports the requirement
+                // for both getters instead of refusing for the missing buffer.
+                let (mut queried_supported, mut queried_enabled) = (0usize, 0usize);
+                assert_eq!(
+                    SSLGetSupportedCiphers(ctx, std::ptr::null_mut(), &mut queried_supported),
+                    status::PARAM
+                );
+                assert_eq!(queried_supported, required);
+                assert_eq!(
+                    SSLGetEnabledCiphers(ctx, std::ptr::null_mut(), &mut queried_enabled),
+                    status::PARAM
+                );
+                assert_eq!(queried_enabled, chosen.len());
+
+                // One slot short: both getters write the requirement and refuse.
+                let (mut one_supported, mut one_enabled) = (1usize, 1usize);
+                if width == std::mem::size_of::<u32>() {
+                    let mut one = [0u32; 1];
+                    assert_eq!(
+                        SSLGetSupportedCiphers(ctx, one.as_mut_ptr().cast(), &mut one_supported),
+                        status::PARAM
+                    );
+                    assert_eq!(one_supported, required);
+                    assert_eq!(
+                        SSLGetEnabledCiphers(ctx, one.as_mut_ptr().cast(), &mut one_enabled),
+                        status::PARAM
+                    );
+                    assert_eq!(one_enabled, chosen.len());
+
+                    let mut full = vec![0u32; required];
+                    let mut capacity = required;
+                    assert_eq!(
+                        SSLGetSupportedCiphers(ctx, full.as_mut_ptr().cast(), &mut capacity),
+                        status::SUCCESS
+                    );
+                    assert_eq!(capacity, required);
+                    let ids: Vec<u16> = full.iter().map(|&id| u16::try_from(id).unwrap()).collect();
+                    assert_eq!(ids, supported);
+
+                    let mut enabled = vec![0u32; chosen.len()];
+                    let mut capacity = chosen.len();
+                    assert_eq!(
+                        SSLGetEnabledCiphers(ctx, enabled.as_mut_ptr().cast(), &mut capacity),
+                        status::SUCCESS
+                    );
+                    assert_eq!(capacity, chosen.len());
+                    let ids: Vec<u16> = enabled
+                        .iter()
+                        .map(|&id| u16::try_from(id).unwrap())
+                        .collect();
+                    assert_eq!(ids, chosen);
+                } else {
+                    let mut one = [0u16; 1];
+                    assert_eq!(
+                        SSLGetSupportedCiphers(ctx, one.as_mut_ptr().cast(), &mut one_supported),
+                        status::PARAM
+                    );
+                    assert_eq!(one_supported, required);
+                    assert_eq!(
+                        SSLGetEnabledCiphers(ctx, one.as_mut_ptr().cast(), &mut one_enabled),
+                        status::PARAM
+                    );
+                    assert_eq!(one_enabled, chosen.len());
+
+                    let mut full = vec![0u16; required];
+                    let mut capacity = required;
+                    assert_eq!(
+                        SSLGetSupportedCiphers(ctx, full.as_mut_ptr().cast(), &mut capacity),
+                        status::SUCCESS
+                    );
+                    assert_eq!(capacity, required);
+                    assert_eq!(full, supported);
+
+                    let mut enabled = vec![0u16; chosen.len()];
+                    let mut capacity = chosen.len();
+                    assert_eq!(
+                        SSLGetEnabledCiphers(ctx, enabled.as_mut_ptr().cast(), &mut capacity),
+                        status::SUCCESS
+                    );
+                    assert_eq!(capacity, chosen.len());
+                    assert_eq!(enabled, chosen);
+                }
+                corefoundation::api::CFRelease(ctx);
+            }
+        }
+        darwin::sysctl::set_guest_arch(original);
+    }
+
+    #[test]
+    fn ssl_read_retries_a_blocked_flush_before_reading_more() {
+        struct BlockedFlush {
+            server: ServerConnection,
+            write_status: OSStatus,
+            read_calls: usize,
+            write_calls: usize,
+        }
+        unsafe extern "C" fn b_read(c: *const c_void, d: *mut u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let state = &mut *(c as *mut BlockedFlush);
+                state.read_calls += 1;
+                read(std::ptr::from_mut(&mut state.server).cast(), d, l)
+            }
+        }
+        unsafe extern "C" fn b_write(c: *const c_void, d: *const u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let state = &mut *(c as *mut BlockedFlush);
+                state.write_calls += 1;
+                if state.write_status != status::SUCCESS {
+                    *l = 0;
+                    return state.write_status;
+                }
+                write(std::ptr::from_mut(&mut state.server).cast(), d, l)
+            }
+        }
+        objc::bootstrap();
+        // SAFETY: a fresh context, its settings, and this test's own state.
+        unsafe {
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            let mut state = BlockedFlush {
+                server: server(),
+                write_status: status::SUCCESS,
+                read_calls: 0,
+                write_calls: 0,
+            };
+            SSLSetIOFuncs(ctx, Some(b_read), Some(b_write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut state).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+            // A record the caller's write function cannot take stays queued.
+            state.write_status = status::WOULD_BLOCK;
+            let (mut count, mut buffer) = (0usize, [0u8; 8]);
+            assert_eq!(
+                SSLWrite(ctx, b"ping".as_ptr(), 4, &mut count),
+                status::WOULD_BLOCK
+            );
+            assert_eq!(count, 4);
+            assert!(!lock(session(ctx).unwrap()).outgoing.is_empty());
+            // The queued record is what a read retries, not more inbound bytes.
+            // Count both kinds of call before it, so extra work is caught.
+            let read_calls = state.read_calls;
+            let write_calls = state.write_calls;
+            assert_eq!(
+                SSLRead(ctx, buffer.as_mut_ptr(), buffer.len(), &mut count),
+                status::WOULD_BLOCK
+            );
+            assert_eq!(count, 0, "the blocked read processed nothing");
+            assert_eq!(
+                state.write_calls,
+                write_calls + 1,
+                "the queued record got exactly one write attempt"
+            );
+            assert_eq!(
+                state.read_calls, read_calls,
+                "the blocked read asked for no more bytes"
+            );
+            assert_eq!(lock(session(ctx).unwrap()).failure, None);
+            assert!(!lock(session(ctx).unwrap()).outgoing.is_empty());
+            // The answer arrives whole, so no more bytes are asked for.
+            state.server.writer().write_all(b"pong").expect("room");
+            let answer = pending_records(&mut state.server);
+            lock(session(ctx).unwrap())
+                .incoming
+                .extend_from_slice(&answer);
+            let read_calls = state.read_calls;
+            state.write_status = status::SUCCESS;
+            state.write_calls = 0;
+            assert_eq!(
+                SSLRead(ctx, buffer.as_mut_ptr(), buffer.len(), &mut count),
+                status::SUCCESS
+            );
+            assert_eq!(&buffer[..count], b"pong");
+            assert_eq!(state.write_calls, 1, "the queued record was retried");
+            assert_eq!(state.read_calls, read_calls, "no more bytes were asked for");
+            assert_eq!(lock(session(ctx).unwrap()).failure, None);
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    #[test]
+    fn ssl_read_retries_a_blocked_flush_after_receiving() {
+        struct Answer {
+            server: ServerConnection,
+            context: CFTypeRef,
+            write_status: OSStatus,
+            inject: bool,
+            queued: bool,
+            read_calls: usize,
+            write_calls: usize,
+        }
+        unsafe extern "C" fn a_read(c: *const c_void, d: *mut u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let state = &mut *(c as *mut Answer);
+                state.read_calls += 1;
+                let result = read(std::ptr::from_mut(&mut state.server).cast(), d, l);
+                if state.inject && !state.queued {
+                    state.queued = true;
+                    // Stands in for the answer a received record can call for.
+                    lock(session(state.context).unwrap())
+                        .outgoing
+                        .extend_from_slice(b"answer");
+                }
+                result
+            }
+        }
+        unsafe extern "C" fn a_write(c: *const c_void, d: *const u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let state = &mut *(c as *mut Answer);
+                state.write_calls += 1;
+                if state.write_status != status::SUCCESS {
+                    *l = 0;
+                    return state.write_status;
+                }
+                write(std::ptr::from_mut(&mut state.server).cast(), d, l)
+            }
+        }
+        objc::bootstrap();
+        // SAFETY: a fresh context, its settings, and this test's own state.
+        unsafe {
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            let mut state = Answer {
+                server: server(),
+                context: ctx,
+                write_status: status::SUCCESS,
+                inject: false,
+                queued: false,
+                read_calls: 0,
+                write_calls: 0,
+            };
+            SSLSetIOFuncs(ctx, Some(a_read), Some(a_write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut state).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+            // The next record is received whole, but its answer cannot be sent.
+            state.server.writer().write_all(b"pong").expect("room");
+            state.inject = true;
+            state.write_status = status::WOULD_BLOCK;
+            let (mut count, mut buffer) = (0usize, [0u8; 8]);
+            let reads_before = state.read_calls;
+            let writes_before = state.write_calls;
+            assert_eq!(
+                SSLRead(ctx, buffer.as_mut_ptr(), buffer.len(), &mut count),
+                status::WOULD_BLOCK
+            );
+            assert_eq!(count, 0, "the blocked read processed nothing");
+            assert!(
+                state.read_calls > reads_before,
+                "the record was received through the read function"
+            );
+            assert_eq!(
+                state.write_calls,
+                writes_before + 1,
+                "the answer was offered to the write function once"
+            );
+            assert_eq!(lock(session(ctx).unwrap()).failure, None);
+            assert!(!lock(session(ctx).unwrap()).outgoing.is_empty());
+            // The plaintext arrived and is buffered for the caller.
+            let mut size = 0;
+            assert_eq!(SSLGetBufferedReadSize(ctx, &mut size), status::SUCCESS);
+            assert_eq!(size, 4);
+            // Retrying the write flushes the answer with no new inbound bytes.
+            let read_calls = state.read_calls;
+            state.write_status = status::SUCCESS;
+            state.write_calls = 0;
+            assert_eq!(
+                SSLWrite(ctx, std::ptr::null(), 0, &mut count),
+                status::SUCCESS
+            );
+            assert_eq!(state.write_calls, 1, "the pending answer was flushed");
+            assert_eq!(
+                state.read_calls, read_calls,
+                "no new inbound bytes were asked for"
+            );
+            assert!(lock(session(ctx).unwrap()).outgoing.is_empty());
+            assert_eq!(lock(session(ctx).unwrap()).failure, None);
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    #[test]
+    fn ssl_read_caches_a_fatal_flush_after_receiving() {
+        struct Answer {
+            server: ServerConnection,
+            context: CFTypeRef,
+            write_status: OSStatus,
+            inject: bool,
+            queued: bool,
+            read_calls: usize,
+        }
+        unsafe extern "C" fn a_read(c: *const c_void, d: *mut u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let state = &mut *(c as *mut Answer);
+                state.read_calls += 1;
+                let result = read(std::ptr::from_mut(&mut state.server).cast(), d, l);
+                if state.inject && !state.queued {
+                    state.queued = true;
+                    // Stands in for the answer a received record can call for.
+                    lock(session(state.context).unwrap())
+                        .outgoing
+                        .extend_from_slice(b"answer");
+                }
+                result
+            }
+        }
+        unsafe extern "C" fn a_write(c: *const c_void, d: *const u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let state = &mut *(c as *mut Answer);
+                if state.write_status != status::SUCCESS {
+                    *l = 0;
+                    return state.write_status;
+                }
+                write(std::ptr::from_mut(&mut state.server).cast(), d, l)
+            }
+        }
+        objc::bootstrap();
+        // SAFETY: a fresh context, its settings, and this test's own state.
+        unsafe {
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            let mut state = Answer {
+                server: server(),
+                context: ctx,
+                write_status: status::SUCCESS,
+                inject: false,
+                queued: false,
+                read_calls: 0,
+            };
+            SSLSetIOFuncs(ctx, Some(a_read), Some(a_write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut state).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+            state.server.writer().write_all(b"pong").expect("room");
+            state.inject = true;
+            state.write_status = status::CLOSED_ABORT;
+            let (mut count, mut buffer, mut session_state, mut size) =
+                (0usize, [0u8; 8], 0i32, 99usize);
+            assert_eq!(
+                SSLRead(ctx, buffer.as_mut_ptr(), buffer.len(), &mut count),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(SSLGetSessionState(ctx, &mut session_state), status::SUCCESS);
+            assert_eq!(session_state, State::Aborted as i32);
+            assert_eq!(
+                lock(session(ctx).unwrap()).failure,
+                Some(status::CLOSED_ABORT)
+            );
+            // The plaintext the record carried is there, and is not reported.
+            let mut plaintext = [0u8; 8];
+            let unread = lock(session(ctx).unwrap())
+                .tls
+                .as_mut()
+                .unwrap()
+                .reader()
+                .read(&mut plaintext)
+                .expect("unread plaintext");
+            assert_eq!(&plaintext[..unread], b"pong");
+            assert_eq!(SSLGetBufferedReadSize(ctx, &mut size), status::SUCCESS);
+            assert_eq!(size, 0);
+            let read_calls = state.read_calls;
+            assert_eq!(
+                SSLRead(ctx, buffer.as_mut_ptr(), buffer.len(), &mut count),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(
+                SSLWrite(ctx, b"hi".as_ptr(), 2, &mut count),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(state.read_calls, read_calls);
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    #[test]
+    fn ssl_write_flushes_queued_records_first_and_caches_the_failure() {
+        struct Queued {
+            server: ServerConnection,
+            write_status: OSStatus,
+            io_calls: usize,
+        }
+        unsafe extern "C" fn q_read(c: *const c_void, d: *mut u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let state = &mut *(c as *mut Queued);
+                state.io_calls += 1;
+                read(std::ptr::from_mut(&mut state.server).cast(), d, l)
+            }
+        }
+        unsafe extern "C" fn q_write(c: *const c_void, d: *const u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                let state = &mut *(c as *mut Queued);
+                state.io_calls += 1;
+                if state.write_status != status::SUCCESS {
+                    *l = 0;
+                    return state.write_status;
+                }
+                write(std::ptr::from_mut(&mut state.server).cast(), d, l)
+            }
+        }
+        objc::bootstrap();
+        // SAFETY: a fresh context, its settings, and this test's own state.
+        unsafe {
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            let mut state = Queued {
+                server: server(),
+                write_status: status::SUCCESS,
+                io_calls: 0,
+            };
+            SSLSetIOFuncs(ctx, Some(q_read), Some(q_write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut state).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+            state.write_status = status::WOULD_BLOCK;
+            let (mut count, mut buffer, mut session_state) = (0usize, [0u8; 8], 0i32);
+            assert_eq!(
+                SSLWrite(ctx, b"hi".as_ptr(), 2, &mut count),
+                status::WOULD_BLOCK
+            );
+            assert!(!lock(session(ctx).unwrap()).outgoing.is_empty());
+            // The failure of taking those records is the session's from then on.
+            state.write_status = status::CLOSED_ABORT;
+            state.io_calls = 0;
+            assert_eq!(
+                SSLWrite(ctx, std::ptr::null(), 0, &mut count),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(state.io_calls, 1);
+            assert_eq!(SSLGetSessionState(ctx, &mut session_state), status::SUCCESS);
+            assert_eq!(session_state, State::Aborted as i32);
+            state.io_calls = 0;
+            assert_eq!(
+                SSLWrite(ctx, b"hi".as_ptr(), 2, &mut count),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(
+                SSLRead(ctx, buffer.as_mut_ptr(), buffer.len(), &mut count),
+                status::CLOSED_ABORT
+            );
+            assert_eq!(SSLClose(ctx), status::CLOSED_ABORT);
+            assert_eq!(state.io_calls, 0);
+            corefoundation::api::CFRelease(ctx);
+        }
+    }
+
+    #[test]
+    fn buffered_read_size_is_zero_once_the_close_starts() {
+        struct Closing {
+            server: ServerConnection,
+            write_status: OSStatus,
+        }
+        unsafe extern "C" fn c_read(c: *const c_void, d: *mut u8, l: *mut usize) -> OSStatus {
+            unsafe {
+                read(
+                    std::ptr::from_mut(&mut (*(c as *mut Closing)).server).cast(),
+                    d,
+                    l,
+                )
+            }
+        }
+        unsafe extern "C" fn closing_write(
+            c: *const c_void,
+            d: *const u8,
+            l: *mut usize,
+        ) -> OSStatus {
+            unsafe {
+                let state = &mut *(c as *mut Closing);
+                if state.write_status != status::SUCCESS {
+                    *l = 0;
+                    return state.write_status;
+                }
+                write(std::ptr::from_mut(&mut state.server).cast(), d, l)
+            }
+        }
+        objc::bootstrap();
+        // SAFETY: a fresh context, its settings, and this test's own state.
+        unsafe {
+            let ctx = SSLCreateContext(std::ptr::null(), CLIENT_SIDE, STREAM_TYPE);
+            let mut state = Closing {
+                server: server(),
+                write_status: status::SUCCESS,
+            };
+            SSLSetIOFuncs(ctx, Some(c_read), Some(closing_write));
+            SSLSetConnection(ctx, std::ptr::from_mut(&mut state).cast());
+            SSLSetPeerDomainName(ctx, SERVER_NAME.as_ptr(), SERVER_NAME.len());
+            SSLSetSessionOption(ctx, option::BREAK_ON_SERVER_AUTH, 1);
+            assert_eq!(SSLHandshake(ctx), status::PEER_AUTH_COMPLETED);
+            assert_eq!(SSLHandshake(ctx), status::SUCCESS);
+            // Plaintext the caller has not read yet.
+            state.server.writer().write_all(b"pong").expect("room");
+            let answer = pending_records(&mut state.server);
+            lock(session(ctx).unwrap())
+                .incoming
+                .extend_from_slice(&answer);
+            assert_eq!(receive(session(ctx).unwrap()), status::SUCCESS);
+            let mut size = 0;
+            assert_eq!(SSLGetBufferedReadSize(ctx, &mut size), status::SUCCESS);
+            assert_eq!(size, 4);
+            // The goodbye the caller cannot take yet still ends the session.
+            state.write_status = status::WOULD_BLOCK;
+            assert_eq!(SSLClose(ctx), status::WOULD_BLOCK);
+            size = 99;
+            assert_eq!(SSLGetBufferedReadSize(ctx, &mut size), status::SUCCESS);
+            assert_eq!(size, 0);
+            state.write_status = status::SUCCESS;
+            assert_eq!(SSLClose(ctx), status::SUCCESS);
+            size = 99;
+            assert_eq!(SSLGetBufferedReadSize(ctx, &mut size), status::SUCCESS);
+            assert_eq!(size, 0);
+            corefoundation::api::CFRelease(ctx);
         }
     }
 }
