@@ -8,15 +8,15 @@
 //! naming the sender, compared by its text, and the user info must be a
 //! property list - what is carried is the plist, as a Mac carries it.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc::class::Class;
 use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
-use crate::notification::{WeakObserver, text_of};
+use crate::notification::{HoldQueue, WeakObserver, text_of};
 use crate::plist::Value;
 
 /// One `-addObserver:selector:name:object:`, holding its observer weakly as
@@ -52,10 +52,18 @@ unsafe impl Send for BlockObserver {}
 
 static BLOCK_OBSERVERS: Mutex<Vec<BlockObserver>> = Mutex::new(Vec::new());
 
-static SUSPENDED: AtomicBool = AtomicBool::new(false);
+/// Delivery suspension and the messages that arrived while suspended.
+struct SuspensionState {
+    suspended: bool,
+    held: VecDeque<Vec<u8>>,
+    drain_scheduled: bool,
+}
 
-/// Messages that arrived while suspended, delivered when that ends.
-static HELD: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static SUSPENSION: Mutex<SuspensionState> = Mutex::new(SuspensionState {
+    suspended: false,
+    held: VecDeque::new(),
+    drain_scheduled: false,
+});
 
 fn class() -> &'static Class {
     let parent = objc::class::lookup(c"NSNotificationCenter");
@@ -97,14 +105,61 @@ fn arrived(message: Vec<u8>) {
     };
 }
 
+/// Deliver now, or hold until suspension ends; never deliver under the lock.
+fn deliver_or_hold(message: Vec<u8>) {
+    let immediate = {
+        let mut state = SUSPENSION.lock().unwrap_or_else(|e| e.into_inner());
+        if state.suspended || !state.held.is_empty() {
+            state.held.push_back(message);
+            if !state.suspended && !state.drain_scheduled {
+                state.drain_scheduled = true;
+                None
+            } else {
+                return;
+            }
+        } else {
+            Some(message)
+        }
+    };
+    if let Some(message) = immediate {
+        deliver(&message);
+    } else {
+        // SAFETY: `drain_held_on_main` ignores its context.
+        unsafe {
+            darwin::dispatch::queue::async_f(
+                darwin::dispatch::queue::main_queue(),
+                0,
+                drain_held_on_main as *const () as u64,
+            )
+        };
+    }
+}
+
+/// Drain held messages on the main queue, stopping if a callback re-suspends.
+unsafe extern "C" fn drain_held_on_main(_context: *mut std::ffi::c_void) {
+    loop {
+        let message = {
+            let mut state = SUSPENSION.lock().unwrap_or_else(|e| e.into_inner());
+            if state.suspended {
+                state.drain_scheduled = false;
+                return;
+            }
+            match state.held.pop_front() {
+                Some(message) => message,
+                None => {
+                    state.drain_scheduled = false;
+                    return;
+                }
+            }
+        };
+        deliver(&message);
+    }
+}
+
 unsafe extern "C" fn deliver_on_main(context: *mut std::ffi::c_void) {
     // SAFETY: the box `arrived` made.
     let message = *unsafe { Box::from_raw(context.cast::<Vec<u8>>()) };
-    if SUSPENDED.load(Ordering::Acquire) {
-        HELD.lock().unwrap_or_else(|e| e.into_inner()).push(message);
-        return;
-    }
-    deliver(&message);
+    deliver_or_hold(message);
 }
 
 /// What travels: the name, the sender's string and the user info.
@@ -172,15 +227,20 @@ fn deliver(message: &[u8]) {
         unsafe { crate::notification::send_notification(observer, selector, notification) };
         objc::arc::release(observer);
     }
-    let blocks: Vec<(usize, Id)> = BLOCK_OBSERVERS
+    let blocks: Vec<(usize, HoldQueue)> = BLOCK_OBSERVERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|o| matches(&o.name, &o.object))
-        .map(|o| (objc::block::copy(o.block as Id) as usize, o.queue))
+        .map(|o| {
+            (
+                objc::block::copy(o.block as Id) as usize,
+                HoldQueue::retain(o.queue),
+            )
+        })
         .collect();
     for (block, queue) in blocks {
-        crate::notification::deliver(block, queue, notification);
+        crate::notification::deliver(block, queue.id(), notification);
     }
     // SAFETY: the notification's object, which the CF observers compare by
     // identity as their table records it.
@@ -380,16 +440,31 @@ unsafe extern "C" fn post_name_user_info_flag(
 }
 
 unsafe extern "C" fn suspended(_receiver: Id, _sel: Sel) -> u8 {
-    SUSPENDED.load(Ordering::Acquire) as u8
+    SUSPENSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .suspended as u8
 }
 
 unsafe extern "C" fn set_suspended(_receiver: Id, _sel: Sel, value: u8) {
-    SUSPENDED.store(value != 0, Ordering::Release);
-    if value == 0 {
-        let held = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
-        for message in held {
-            deliver(&message);
+    let schedule = {
+        let mut state = SUSPENSION.lock().unwrap_or_else(|e| e.into_inner());
+        state.suspended = value != 0;
+        let schedule = !state.suspended && !state.held.is_empty() && !state.drain_scheduled;
+        if schedule {
+            state.drain_scheduled = true;
         }
+        schedule
+    };
+    if schedule {
+        // SAFETY: `drain_held_on_main` ignores its context.
+        unsafe {
+            darwin::dispatch::queue::async_f(
+                darwin::dispatch::queue::main_queue(),
+                0,
+                drain_held_on_main as *const () as u64,
+            )
+        };
     }
 }
 
@@ -442,5 +517,379 @@ mod tests {
         let (_, object, user_info) = decode(&encode("n", None, None)).expect("a message");
         assert_eq!(object, None);
         assert_eq!(user_info, None);
+    }
+
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Tests share the global `SUSPENSION` state.
+    static SUSPENSION_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+    fn lock_suspension() -> std::sync::MutexGuard<'static, ()> {
+        SUSPENSION_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stack block literal (`flags = 0`) so `objc::block::copy` moves it to
+    /// the heap and async `Delivery::drop` never reads test-owned memory.
+    #[repr(C)]
+    struct StackBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: *const c_void,
+        descriptor: *const StackDescriptor,
+    }
+
+    #[repr(C)]
+    struct StackDescriptor {
+        reserved: usize,
+        size: usize,
+    }
+
+    static STACK_DESCRIPTOR: StackDescriptor = StackDescriptor {
+        reserved: 0,
+        size: size_of::<StackBlock>(),
+    };
+
+    impl StackBlock {
+        fn new(imp: *const c_void) -> Self {
+            objc::bootstrap();
+            let isa = objc::class::lookup(c"__NSStackBlock__")
+                .map(|class| objc::class::ptr(class) as *const c_void)
+                .expect("registered by `objc::block`");
+            Self {
+                isa,
+                flags: 0,
+                reserved: 0,
+                invoke: imp,
+                descriptor: &STACK_DESCRIPTOR,
+            }
+        }
+
+        fn id(&self) -> Id {
+            self as *const StackBlock as Id
+        }
+    }
+
+    struct TestPool(*mut c_void);
+
+    impl TestPool {
+        fn new() -> Self {
+            Self(objc::arc::pool_push())
+        }
+    }
+
+    impl Drop for TestPool {
+        fn drop(&mut self) {
+            objc::arc::pool_pop(self.0);
+        }
+    }
+
+    const QUEUE_POLL_ATTEMPTS: usize = 500;
+    const QUEUE_POLL_INTERVAL_MS: u64 = 10;
+
+    static DIST_REMOVE_REG: AtomicUsize = AtomicUsize::new(0);
+    static DIST_QUEUED_RAN: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn remove_the_queued(_block: Id, _notification: Id) {
+        let registration = DIST_REMOVE_REG.load(Ordering::SeqCst) as Id;
+        // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
+        unsafe {
+            remove_observer(center(), objc::sel::get("removeObserver:"), registration);
+        }
+    }
+
+    unsafe extern "C" fn count_queued(_block: Id, _notification: Id) {
+        DIST_QUEUED_RAN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    static DIST_SUSPENDED_RAN: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn count_suspended(_block: Id, _notification: Id) {
+        DIST_SUSPENDED_RAN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    static DIST_DELIVERY_THREADS: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+    static DIST_REENTRANT_RAN: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn record_delivery_thread(_block: Id, _notification: Id) {
+        DIST_DELIVERY_THREADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(std::thread::current().id());
+    }
+
+    unsafe extern "C" fn resuspend_on_first(_block: Id, _notification: Id) {
+        if DIST_REENTRANT_RAN.fetch_add(1, Ordering::SeqCst) == 0 {
+            // SAFETY: the selector matches `setSuspended:`.
+            unsafe { set_suspended(center(), objc::sel::get("setSuspended:"), 1) };
+        }
+    }
+
+    fn register_block(name: &str, imp: *const c_void) -> Id {
+        let block = StackBlock::new(imp);
+        let name_id = crate::string::from_str(name);
+        // SAFETY: `-addObserverForName:object:queue:usingBlock:` takes
+        // `(id, SEL, id, id, id, block)`; a null queue delivers synchronously.
+        let registration = unsafe {
+            add_observer_for_name(
+                center(),
+                objc::sel::get("addObserverForName:object:queue:usingBlock:"),
+                name_id,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                block.id(),
+            )
+        };
+        objc::arc::release(name_id);
+        assert!(!registration.is_null());
+        registration
+    }
+
+    /// Suspension holds every arrival and resume delivers each one once.
+    #[test]
+    fn resume_delivers_every_held_message() {
+        let _guard = lock_suspension();
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        const NAME: &str = "RosemaryDistributedSuspendResume";
+        const COUNT: usize = 4;
+        let block = StackBlock::new(count_suspended as *const c_void);
+        let name = crate::string::from_str(NAME);
+        // SAFETY: `-addObserverForName:object:queue:usingBlock:` takes
+        // `(id, SEL, id, id, id, block)`; a null queue delivers synchronously.
+        let registration = unsafe {
+            add_observer_for_name(
+                center(),
+                objc::sel::get("addObserverForName:object:queue:usingBlock:"),
+                name,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                block.id(),
+            )
+        };
+        objc::arc::release(name);
+        assert!(!registration.is_null());
+
+        DIST_SUSPENDED_RAN.store(0, Ordering::SeqCst);
+        let center = center();
+        // SAFETY: the selectors match `setSuspended:` and `suspended`.
+        unsafe {
+            set_suspended(center, objc::sel::get("setSuspended:"), 1);
+            assert_eq!(suspended(center, objc::sel::get("suspended")), 1);
+        }
+        for _ in 0..COUNT {
+            deliver_or_hold(encode(NAME, None, None));
+        }
+        assert_eq!(
+            DIST_SUSPENDED_RAN.load(Ordering::SeqCst),
+            0,
+            "a message was delivered while suspended"
+        );
+        assert_eq!(
+            SUSPENSION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .held
+                .len(),
+            COUNT
+        );
+
+        // SAFETY: the selectors match `setSuspended:` and `suspended`.
+        unsafe {
+            set_suspended(center, objc::sel::get("setSuspended:"), 0);
+            assert_eq!(suspended(center, objc::sel::get("suspended")), 0);
+        }
+        darwin::dispatch::queue::drain_main();
+        assert_eq!(DIST_SUSPENDED_RAN.load(Ordering::SeqCst), COUNT);
+        assert!(
+            SUSPENSION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .held
+                .is_empty()
+        );
+
+        // After resume an arrival is delivered directly, not held again.
+        deliver_or_hold(encode(NAME, None, None));
+        assert_eq!(DIST_SUSPENDED_RAN.load(Ordering::SeqCst), COUNT + 1);
+
+        // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
+        unsafe {
+            remove_observer(center, objc::sel::get("removeObserver:"), registration);
+        }
+    }
+
+    /// Resuming from a worker thread only queues delivery; the main thread runs it.
+    #[test]
+    fn background_resume_delivers_held_messages_on_main_queue() {
+        let _guard = lock_suspension();
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        const NAME: &str = "RosemaryDistributedBackgroundResume";
+        const COUNT: usize = 3;
+        let registration = register_block(NAME, record_delivery_thread as *const c_void);
+        DIST_DELIVERY_THREADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let center = center();
+        // SAFETY: the selector matches `setSuspended:`.
+        unsafe { set_suspended(center, objc::sel::get("setSuspended:"), 1) };
+        for _ in 0..COUNT {
+            deliver_or_hold(encode(NAME, None, None));
+        }
+
+        let center_addr = center as usize;
+        let worker = std::thread::spawn(move || {
+            // SAFETY: the selector matches `setSuspended:`.
+            unsafe { set_suspended(center_addr as Id, objc::sel::get("setSuspended:"), 0) };
+        });
+        let worker_id = worker.thread().id();
+        worker.join().expect("resume thread");
+
+        let threads = DIST_DELIVERY_THREADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(threads.is_empty(), "a message ran on the worker thread");
+        drop(threads);
+
+        darwin::dispatch::queue::drain_main();
+
+        let threads = DIST_DELIVERY_THREADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(threads.len(), COUNT);
+        assert!(threads.iter().all(|id| *id == std::thread::current().id()));
+        assert!(!threads.contains(&worker_id));
+        drop(threads);
+        assert!(
+            SUSPENSION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .held
+                .is_empty()
+        );
+
+        // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
+        unsafe {
+            remove_observer(center, objc::sel::get("removeObserver:"), registration);
+        }
+    }
+
+    /// A callback that re-suspends stops the drain with later messages held.
+    #[test]
+    fn resuspending_during_resume_leaves_remaining_messages_held() {
+        let _guard = lock_suspension();
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        const NAME: &str = "RosemaryDistributedReentrantSuspend";
+        let registration = register_block(NAME, resuspend_on_first as *const c_void);
+        DIST_REENTRANT_RAN.store(0, Ordering::SeqCst);
+
+        let center = center();
+        // SAFETY: the selectors match `setSuspended:`.
+        unsafe {
+            set_suspended(center, objc::sel::get("setSuspended:"), 1);
+            deliver_or_hold(encode(NAME, None, None));
+            deliver_or_hold(encode(NAME, None, None));
+            set_suspended(center, objc::sel::get("setSuspended:"), 0);
+        }
+        darwin::dispatch::queue::drain_main();
+
+        assert_eq!(DIST_REENTRANT_RAN.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            SUSPENSION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .held
+                .len(),
+            1
+        );
+
+        // SAFETY: the selector matches `setSuspended:`.
+        unsafe { set_suspended(center, objc::sel::get("setSuspended:"), 0) };
+        darwin::dispatch::queue::drain_main();
+
+        assert_eq!(DIST_REENTRANT_RAN.load(Ordering::SeqCst), 2);
+        let state = SUSPENSION.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(state.held.is_empty());
+        assert!(!state.drain_scheduled);
+        drop(state);
+
+        // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
+        unsafe {
+            remove_observer(center, objc::sel::get("removeObserver:"), registration);
+        }
+    }
+
+    /// Removing a queued distributed observer mid-delivery releases its last
+    /// external reference to its queue; `deliver` must keep the queue alive.
+    #[test]
+    fn a_queue_removed_by_an_earlier_observer_stays_alive_for_its_delivery() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        const NAME: &str = "RosemaryDistributedQueueRemovedMidDeliver";
+        let class = objc::class::lookup(c"NSOperationQueue").expect("registered by `operation`");
+        // SAFETY: `+new` is `id (Class, SEL)`.
+        let queue =
+            unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("new"); Id) };
+        assert!(!queue.is_null());
+
+        let block_a = StackBlock::new(remove_the_queued as *const c_void);
+        let block_b = StackBlock::new(count_queued as *const c_void);
+        let name = crate::string::from_str(NAME);
+        // SAFETY: `-addObserverForName:object:queue:usingBlock:` takes
+        // `(id, SEL, id, id, id, block)`.
+        let (reg_a, reg_b) = unsafe {
+            let sel = objc::sel::get("addObserverForName:object:queue:usingBlock:");
+            let a = add_observer_for_name(
+                center(),
+                sel,
+                name,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                block_a.id(),
+            );
+            let b = add_observer_for_name(
+                center(),
+                sel,
+                name,
+                std::ptr::null_mut(),
+                queue,
+                block_b.id(),
+            );
+            (a, b)
+        };
+        objc::arc::release(name);
+        assert!(!reg_a.is_null() && !reg_b.is_null());
+
+        DIST_REMOVE_REG.store(reg_b as usize, Ordering::SeqCst);
+        DIST_QUEUED_RAN.store(0, Ordering::SeqCst);
+        // The registration is now the queue's last external owner.
+        objc::arc::release(queue);
+
+        deliver(&encode(NAME, None, None));
+
+        for _ in 0..QUEUE_POLL_ATTEMPTS {
+            if DIST_QUEUED_RAN.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(QUEUE_POLL_INTERVAL_MS));
+        }
+        assert_eq!(
+            DIST_QUEUED_RAN.load(Ordering::SeqCst),
+            1,
+            "the queued distributed handler never ran"
+        );
+
+        // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
+        unsafe {
+            remove_observer(center(), objc::sel::get("removeObserver:"), reg_a);
+        }
     }
 }

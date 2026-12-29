@@ -320,6 +320,7 @@ pub const CLASSES: &[&str] = &[
     "NSNull",
     "NSNotification",
     "NSNotificationCenter",
+    "NSNotificationQueue",
     "NSDistributedNotificationCenter",
     "NSAutoreleasePool",
     "NSBundle",

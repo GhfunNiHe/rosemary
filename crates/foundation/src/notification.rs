@@ -1,7 +1,7 @@
 use std::cell::UnsafeCell;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use objc::class::Class;
 use objc::object::Id;
@@ -10,13 +10,46 @@ use objc::sel::Sel;
 use crate::block;
 use crate::define::{class_methods, methods};
 
+/// A sender's stable identity, which outlives the raw pointer: a dying sender
+/// keeps its own key after `ClearUnretained` zeroes the pointer, and two senders
+/// that reuse one address still get different keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SenderKey {
+    Nil,
+    Live(usize),
+    Dying(u64),
+}
+
 /// An `NSNotification`, laid out by this crate.
 #[repr(C)]
 struct Notification {
     isa: *const c_void,
     name: Id,
-    object: Id,
-    user_info: Id,
+    object: AtomicPtr<c_void>,
+    user_info: AtomicPtr<c_void>,
+    object_retained: bool,
+    user_info_retained: bool,
+    owner_thread: Option<std::thread::ThreadId>,
+    /// Survives `ClearUnretained`, which only zeroes `object`.
+    sender_key: SenderKey,
+}
+
+impl Notification {
+    fn load_object(&self) -> Id {
+        if self.object_retained || self.owner_thread == Some(std::thread::current().id()) {
+            self.object.load(Ordering::Acquire)
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
+    fn load_user_info(&self) -> Id {
+        if self.user_info_retained || self.owner_thread == Some(std::thread::current().id()) {
+            self.user_info.load(Ordering::Acquire)
+        } else {
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// A zeroing weak reference to a selector observer.
@@ -36,8 +69,7 @@ impl WeakObserver {
     /// The observer's address, null once it has deallocated. For comparing
     /// identity only: nothing keeps it alive.
     pub(crate) fn address(&self) -> Id {
-        // SAFETY: a slot this owns; the runtime only ever stores a word to it.
-        unsafe { *self.0.get() }
+        objc::arc::weak_address(self.0.get())
     }
 
     /// The observer, retained, or null once it has begun deallocating.
@@ -147,18 +179,66 @@ fn notification_class() -> &'static Class {
 ///
 /// `name` is text rather than an `NSString` because every caller here has text:
 /// the constants are `&'static str` in this crate and in AppKit.
-fn new(name: &str, object: Id, user_info: Id) -> Id {
+fn build(name: &str, object: Id, user_info: Id, keep_unretained: bool) -> Id {
     crate::bootstrap();
     // SAFETY: `Notification` is the layout `notification_class` was registered
     // with, and its first field is the `isa`.
     let n = unsafe { corefoundation::base::allocate::<Notification>(notification_class()) };
+    let (object, object_retained) = match unsafe { objc::arc::retain_if_alive(object) } {
+        Some(retained) => (retained, !retained.is_null()),
+        None => (
+            if keep_unretained {
+                object
+            } else {
+                std::ptr::null_mut()
+            },
+            false,
+        ),
+    };
+    let (user_info, user_info_retained) = match unsafe { objc::arc::retain_if_alive(user_info) } {
+        Some(retained) => (retained, !retained.is_null()),
+        None => (
+            if keep_unretained {
+                user_info
+            } else {
+                std::ptr::null_mut()
+            },
+            false,
+        ),
+    };
+    let owner_thread = (keep_unretained
+        && ((!object_retained && !object.is_null())
+            || (!user_info_retained && !user_info.is_null())))
+    .then(|| std::thread::current().id());
+    let sender_key = if object.is_null() {
+        SenderKey::Nil
+    } else if object_retained {
+        SenderKey::Live(object as usize)
+    } else {
+        SenderKey::Dying(objc::arc::dying_id(object))
+    };
     // SAFETY: freshly allocated, and every field is written before it is read.
     unsafe {
         (*n).name = crate::string::from_str(name);
-        (*n).object = objc::arc::retain(object);
-        (*n).user_info = objc::arc::retain(user_info);
+        (*n).object = AtomicPtr::new(object);
+        (*n).user_info = AtomicPtr::new(user_info);
+        (*n).object_retained = object_retained;
+        (*n).user_info_retained = user_info_retained;
+        (*n).owner_thread = owner_thread;
+        (*n).sender_key = sender_key;
     }
     n as Id
+}
+
+/// Build a notification the caller owns, clearing any dying pointer.
+fn new(name: &str, object: Id, user_info: Id) -> Id {
+    build(name, object, user_info, false)
+}
+
+/// Build a scoped notification for [`sending`]; caller must clear unretained
+/// fields before returning.
+fn new_scoped(name: &str, object: Id, user_info: Id) -> Id {
+    build(name, object, user_info, true)
 }
 
 /// Build a notification, autoreleased, as every method that hands one out does.
@@ -166,19 +246,40 @@ pub fn make(name: &str, object: Id, user_info: Id) -> Id {
     objc::arc::autorelease(new(name, object, user_info))
 }
 
+/// Clears unretained dying pointers before [`sending`] returns or unwinds.
+struct ClearUnretained(Id);
+
+impl Drop for ClearUnretained {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a live `Notification` owned by `sending`.
+        let n = unsafe { &*(self.0 as *const Notification) };
+        if !n.object_retained {
+            n.object.store(std::ptr::null_mut(), Ordering::Release);
+        }
+        if !n.user_info_retained {
+            n.user_info.store(std::ptr::null_mut(), Ordering::Release);
+        }
+    }
+}
+
 /// Send a notification with `send`, and let go of it at once. `object` may be
 /// posting from its own `-dealloc`, which an autoreleased one would outlive.
 pub fn sending(name: &str, object: Id, user_info: Id, send: impl FnOnce(Id)) {
-    let notification = new(name, object, user_info);
+    let notification = new_scoped(name, object, user_info);
+    let _release = HeldObject(notification);
+    let _clear = ClearUnretained(notification);
     send(notification);
-    objc::arc::release(notification);
 }
 
 unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a notification, whose last reference is gone.
     let n = unsafe { &*(receiver as *const Notification) };
-    for held in [n.name, n.object, n.user_info] {
-        objc::arc::release(held);
+    objc::arc::release(n.name);
+    if n.object_retained {
+        objc::arc::release(n.object.load(Ordering::Acquire));
+    }
+    if n.user_info_retained {
+        objc::arc::release(n.user_info.load(Ordering::Acquire));
     }
     objc::arc::finalize(receiver);
 }
@@ -290,35 +391,154 @@ fn registered(center: Id, name: &str, object: Id) -> HashSet<(Id, Sel)> {
         .collect()
 }
 
+/// A queue retained for one delivery, released when the delivery is done.
+///
+/// `post_to_blocks` copies the block under the lock but needs the queue alive
+/// until `deliver` submits to it: a concurrent `-removeObserver:`, or an earlier
+/// observer removing this one, can drop the last external reference in between,
+/// which would leave `deliver` with a dangling queue.
+pub(crate) struct HoldQueue(Id);
+
+impl HoldQueue {
+    pub(crate) fn retain(queue: Id) -> Self {
+        Self(objc::arc::retain(queue))
+    }
+
+    pub(crate) fn id(&self) -> Id {
+        self.0
+    }
+}
+
+impl Drop for HoldQueue {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            darwin::call_as_darwin!(objc::arc::release(self.0));
+        }
+    }
+}
+
 /// Hand the notification to every block observer of `name`.
 ///
 /// Each block is copied *under the lock*: a `-removeObserver:` between the scan
 /// and the call would otherwise free a block this is about to invoke, and a
-/// queued delivery outlives the scan by definition.
+/// queued delivery outlives the scan by definition. The queue is retained there
+/// for the same reason.
 fn post_to_blocks(center: Id, name: &str, object: Id, notification: Id) {
-    let targets: Vec<(usize, Id)> = BLOCK_OBSERVERS
+    let targets: Vec<(usize, HoldQueue)> = BLOCK_OBSERVERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|o| o.center == center)
         .filter(|o| o.name.as_deref().is_none_or(|n| n == name))
         .filter(|o| o.object.is_null() || o.object == object)
-        .map(|o| (objc::block::copy(o.block as Id) as usize, o.queue))
+        .map(|o| {
+            (
+                objc::block::copy(o.block as Id) as usize,
+                HoldQueue::retain(o.queue),
+            )
+        })
         .collect();
     for (block, queue) in targets {
-        deliver(block, queue, notification);
+        deliver(block, queue.id(), notification);
     }
 }
 
 /// A notification and the block that wants it, on their way to another thread.
+///
+/// Owns the copied block and the retained notification, so it releases both on
+/// `Drop` whether the operation ran or was discarded unexecuted by
+/// `-cancelAllOperations`.
 struct Delivery {
     block: usize,
     notification: usize,
 }
 
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        // A discarded operation drops this on whatever thread ran -cancel; the
+        // release can run guest -dealloc, so enter a Darwin context and pool.
+        darwin::call_as_darwin!({
+            let pool = objc::arc::pool_push();
+            if self.block != 0 {
+                objc::block::release(self.block as Id);
+            }
+            if self.notification != 0 {
+                objc::arc::release(self.notification as Id);
+            }
+            objc::arc::pool_pop(pool);
+        });
+    }
+}
+
 // SAFETY: the block is a copy this delivery owns and the notification is
 // retained for it, so neither can go while the operation is queued.
 unsafe impl Send for Delivery {}
+
+/// Return an owned (`+1`) notification safe to hold across deferred delivery.
+///
+/// Clears any unretained deallocating field so deferred observers never retain
+/// or dereference a dying pointer. Returns `null_mut()` only when the fields
+/// cannot be read safely, so callers skip the delivery instead of queuing a
+/// dangling pointer.
+fn own_for_deferred(notification: Id) -> Id {
+    if notification.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(n) = own_fields(notification) else {
+        // A subclass keeps its state where it likes; own it while it is alive.
+        if let Some(retained) = unsafe { objc::arc::retain_if_alive(notification) } {
+            return retained;
+        }
+        // Posting/enqueueing itself from `-dealloc`: snapshot through its
+        // accessors, keeping only the fields still alive.
+        let name = unsafe { name_of(notification) };
+        let object = unsafe { object_of(notification) };
+        let user_info = unsafe { user_info_of(notification) };
+        return snapshot(name, object, user_info);
+    };
+    // Decide from ownership metadata, not the thread-filtered accessors: a
+    // non-owner thread must still see a scoped notification's unretained field
+    // and snapshot it before it can be delivered back on the owner thread.
+    let raw_object = n.object.load(Ordering::Acquire);
+    let raw_user_info = n.user_info.load(Ordering::Acquire);
+    let sanitize = (!n.object_retained && !raw_object.is_null())
+        || (!n.user_info_retained && !raw_user_info.is_null())
+        || n.owner_thread.is_some();
+    if !sanitize {
+        if let Some(retained) = unsafe { objc::arc::retain_if_alive(notification) } {
+            return retained;
+        }
+    }
+    let object = if n.object_retained {
+        raw_object
+    } else {
+        std::ptr::null_mut()
+    };
+    let user_info = if n.user_info_retained {
+        raw_user_info
+    } else {
+        std::ptr::null_mut()
+    };
+    snapshot(n.name, object, user_info)
+}
+
+/// Build a fresh notification from fields that may be dying: `new` keeps each
+/// object only while it is still alive, and `null_mut()` comes back if the name
+/// itself can no longer be read.
+fn snapshot(name: Id, object: Id, user_info: Id) -> Id {
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `name` is a live string owned by the source notification.
+    let Some(name) = (unsafe { objc::arc::retain_if_alive(name) }) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: a retained live string.
+    let text = unsafe { text_of(name) };
+    let result = new(&text, object, user_info);
+    objc::arc::release(name);
+    result
+}
 
 /// Run one block observer's handler, on its queue if it asked for one.
 ///
@@ -333,16 +553,22 @@ pub(crate) fn deliver(block: usize, queue: Id, notification: Id) {
         objc::block::release(block as Id);
         return;
     }
+    let owned_notification = own_for_deferred(notification);
+    if owned_notification.is_null() {
+        // No safe snapshot of a dying notification: balance the copied block
+        // and skip this delivery rather than queue a dangling pointer.
+        objc::block::release(block as Id);
+        return;
+    }
     let delivery = Delivery {
         block,
-        notification: objc::arc::retain(notification) as usize,
+        notification: owned_notification as usize,
     };
     let operation = crate::operation::with_work(move || {
         let delivery = delivery;
         // SAFETY: as above; both were kept alive for this call.
         unsafe { block::call_with(delivery.block as Id, delivery.notification as Id) };
-        objc::block::release(delivery.block as Id);
-        objc::arc::release(delivery.notification as Id);
+        // `delivery` drops here, releasing the block and the notification.
     });
     crate::operation::add_to_queue(queue, operation);
     objc::arc::release(operation);
@@ -451,14 +677,38 @@ pub(crate) unsafe fn name_of(notification: Id) -> Id {
 ///
 /// As [`name_of`].
 pub(crate) unsafe fn object_of(notification: Id) -> Id {
-    own_fields(notification).map_or_else(|| accessor(notification, "object"), |n| n.object)
+    own_fields(notification).map_or_else(|| accessor(notification, "object"), |n| n.load_object())
 }
 
 /// # Safety
 ///
 /// As [`name_of`].
 pub(crate) unsafe fn user_info_of(notification: Id) -> Id {
-    own_fields(notification).map_or_else(|| accessor(notification, "userInfo"), |n| n.user_info)
+    own_fields(notification).map_or_else(
+        || accessor(notification, "userInfo"),
+        |n| n.load_user_info(),
+    )
+}
+
+/// A notification's sender identity, stable across `ClearUnretained` and address
+/// reuse. Our own class carries it; anything else answers `-object`.
+fn sender_key_of(notification: Id) -> SenderKey {
+    if let Some(n) = own_fields(notification) {
+        return n.sender_key;
+    }
+    let object = unsafe { object_of(notification) };
+    if object.is_null() {
+        return SenderKey::Nil;
+    }
+    // A dying subclass sender is still in `-dealloc`: its address may be reused
+    // by an unrelated object, so it gets a dying identity rather than `Live`.
+    match unsafe { objc::arc::retain_if_alive(object) } {
+        Some(retained) => {
+            objc::arc::release(retained);
+            SenderKey::Live(object as usize)
+        }
+        None => SenderKey::Dying(objc::arc::dying_id(object)),
+    }
 }
 
 unsafe extern "C" fn name(receiver: Id, _sel: Sel) -> Id {
@@ -468,12 +718,12 @@ unsafe extern "C" fn name(receiver: Id, _sel: Sel) -> Id {
 
 unsafe extern "C" fn object(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a notification.
-    unsafe { (*(receiver as *const Notification)).object }
+    unsafe { (*(receiver as *const Notification)).load_object() }
 }
 
 unsafe extern "C" fn user_info(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a notification.
-    unsafe { (*(receiver as *const Notification)).user_info }
+    unsafe { (*(receiver as *const Notification)).load_user_info() }
 }
 
 unsafe extern "C" fn notification_with_name(class: Id, _sel: Sel, name: Id, sender: Id) -> Id {
@@ -652,6 +902,10 @@ unsafe extern "C" fn post_notification(receiver: Id, _sel: Sel, notification: Id
     if notification.is_null() {
         return;
     }
+    // Keep a borrowed notification alive across its synchronous observers: the
+    // first handler may release the last external owner. If it is already in
+    // `-dealloc` this is `None`, and `deliver_to_all` snapshots the dying one.
+    let _keep = unsafe { objc::arc::retain_if_alive(notification) }.map(HeldObject::owned);
     // SAFETY: an NSNotification, by the method's prototype.
     let (name, object, user_info) = unsafe {
         (
@@ -908,6 +1162,411 @@ pub fn default_center_object() -> Id {
     }
 }
 
+/// SDK `NSNotificationPostingStyle` values.
+const POST_WHEN_IDLE: usize = 1;
+const POST_ASAP: usize = 2;
+const POST_NOW: usize = 3;
+
+/// `NSNotificationCoalescing` bits.
+const COALESCE_ON_NAME: usize = 1;
+const COALESCE_ON_SENDER: usize = 2;
+
+/// One notification waiting in an `NSNotificationQueue`.
+struct QueuedNotification {
+    notification: Id,
+    name: String,
+    /// Stable sender identity for coalescing/dequeue; never dereferenced.
+    sender: SenderKey,
+    style: usize,
+    modes: Vec<String>,
+    serial: u64,
+}
+
+/// The state of one `NSNotificationQueue`.
+struct NotificationQueueState {
+    center: Id,
+    /// What has been enqueued and not posted yet, oldest first.
+    entries: VecDeque<QueuedNotification>,
+    delivering: usize,
+    next_serial: u64,
+    run_loop: std::sync::Arc<corefoundation::runloop::RunLoop>,
+    observer: Option<std::sync::Arc<corefoundation::runloop::Observer>>,
+    watched_modes: HashSet<String>,
+}
+
+impl NotificationQueueState {
+    fn new(center: Id) -> NotificationQueueState {
+        NotificationQueueState {
+            center: objc::arc::retain(center),
+            entries: VecDeque::new(),
+            delivering: 0,
+            next_serial: 0,
+            run_loop: corefoundation::runloop::current(),
+            observer: None,
+            watched_modes: HashSet::new(),
+        }
+    }
+
+    fn update_modes(&mut self, receiver: Id) {
+        use corefoundation::runloop::{self, activity};
+        let pending: HashSet<_> = self
+            .entries
+            .iter()
+            .flat_map(|entry| entry.modes.iter().cloned())
+            .collect();
+        if pending == self.watched_modes {
+            return;
+        }
+        let observer = self.observer.get_or_insert_with(|| {
+            runloop::new_observer(
+                activity::BEFORE_TIMERS | activity::BEFORE_WAITING | activity::EXIT,
+                true,
+                0,
+                Some(deliver_queued),
+                receiver as usize,
+            )
+        });
+        for mode in self.watched_modes.difference(&pending) {
+            self.run_loop.remove_observer(observer, mode);
+        }
+        // Removing common modes can also remove an explicit registration.
+        for mode in &pending {
+            self.run_loop.add_observer(observer, mode);
+        }
+        self.watched_modes = pending;
+    }
+}
+
+impl Drop for NotificationQueueState {
+    fn drop(&mut self) {
+        if let Some(observer) = &self.observer {
+            observer.invalidate();
+            for mode in &self.watched_modes {
+                self.run_loop.remove_observer(observer, mode);
+            }
+        }
+        for entry in self.entries.drain(..) {
+            objc::arc::release(entry.notification);
+        }
+        if !self.center.is_null() {
+            objc::arc::release(self.center);
+        }
+    }
+}
+
+fn queue_class() -> &'static Class {
+    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let ptr = *CLASS.get_or_init(|| {
+        objc::class::ptr(crate::boxed::register::<NotificationQueueState>(
+            c"NSNotificationQueue",
+            None,
+        )) as usize
+    });
+    // SAFETY: a class this function registered.
+    unsafe { objc::class::from_ptr(ptr as *const Class).expect("a class") }
+}
+
+/// # Safety
+///
+/// `receiver` must be null or an `NSNotificationQueue` this runtime allocated.
+unsafe fn queue_of<'a>(receiver: Id) -> Option<&'a mut NotificationQueueState> {
+    unsafe { crate::boxed::contents::<NotificationQueueState>(receiver, queue_class()) }
+}
+
+/// Cached fields avoid guest calls while the queue is borrowed.
+fn queued_matches(queued: &QueuedNotification, name: &str, sender: SenderKey, mask: usize) -> bool {
+    mask != 0
+        && (mask & COALESCE_ON_NAME == 0 || queued.name == name)
+        && (mask & COALESCE_ON_SENDER == 0 || queued.sender == sender)
+}
+
+struct HeldObject(Id);
+
+impl HeldObject {
+    fn new(object: Id) -> Self {
+        Self(objc::arc::retain(object))
+    }
+
+    /// Take over an already-retained pointer, releasing it on `Drop`.
+    fn owned(object: Id) -> Self {
+        Self(object)
+    }
+}
+
+impl Drop for HeldObject {
+    fn drop(&mut self) {
+        objc::arc::release(self.0);
+    }
+}
+
+/// # Safety
+///
+/// `notification` must be a live notification.
+unsafe fn matching_fields(notification: Id) -> (String, SenderKey) {
+    let name = unsafe { name_of(notification) };
+    let name = unsafe { text_of(name) };
+    (name, sender_key_of(notification))
+}
+
+/// Add `notification` to the queue, dropping earlier entries `mask` coalesces.
+///
+/// # Safety
+///
+/// `notification` must be a live notification this runtime made.
+unsafe fn push_queued(
+    receiver: Id,
+    notification: Id,
+    style: usize,
+    mask: usize,
+    modes: Vec<String>,
+) {
+    // Capture original sender identity before sanitization clears dying
+    // pointers; `sender_key` survives `ClearUnretained`.
+    let (name, sender) = unsafe { matching_fields(notification) };
+    // Deferred delivery can outlive a sender posting from `-dealloc`; store
+    // an owned copy with any unretained deallocating fields cleared.
+    let owned = own_for_deferred(notification);
+    if owned.is_null() {
+        return;
+    }
+    let retained = HeldObject(owned);
+    let removed = {
+        let Some(queue) = (unsafe { queue_of(receiver) }) else {
+            return;
+        };
+        let mut removed = Vec::new();
+        queue.entries.retain(|entry| {
+            if queued_matches(entry, &name, sender, mask) {
+                removed.push(entry.notification);
+                false
+            } else {
+                true
+            }
+        });
+        let serial = queue.next_serial;
+        queue.next_serial = serial.checked_add(1).expect("notification serial overflow");
+        queue.entries.push_back(QueuedNotification {
+            notification: retained.0,
+            name,
+            sender,
+            style,
+            modes,
+            serial,
+        });
+        std::mem::forget(retained);
+        queue.update_modes(receiver);
+        removed
+    };
+    for notification in removed {
+        objc::arc::release(notification);
+    }
+}
+
+/// Post one queued notification through its center.
+///
+/// # Safety
+///
+/// `notification` must be a notification this runtime made.
+unsafe fn post_queued(center: Id, notification: Id) {
+    unsafe { post_notification(center, objc::sel::get("postNotification:"), notification) };
+}
+
+/// Deliver only entries eligible at this phase, retaining the original object.
+unsafe fn flush(receiver: Id, activity: u32, mode: &str) {
+    use corefoundation::runloop;
+    let _receiver = HeldObject::new(receiver);
+    let (center, limit) = {
+        let Some(queue) = (unsafe { queue_of(receiver) }) else {
+            return;
+        };
+        if queue.delivering != 0 {
+            return;
+        }
+        queue.delivering += 1;
+        (queue.center, queue.next_serial)
+    };
+    let run_loop = runloop::current();
+    // ASAP precedes idle even when both become eligible before waiting.
+    for style in [POST_ASAP, POST_WHEN_IDLE] {
+        if style == POST_WHEN_IDLE && activity != runloop::activity::BEFORE_WAITING {
+            continue;
+        }
+        loop {
+            let entry = {
+                let queue = unsafe { queue_of(receiver) }.expect("a queue");
+                let at = queue.entries.iter().position(|entry| {
+                    entry.serial < limit
+                        && entry.style == style
+                        && entry
+                            .modes
+                            .iter()
+                            .any(|requested| run_loop.includes(requested, mode))
+                });
+                at.and_then(|at| {
+                    let entry = queue.entries.remove(at);
+                    queue.update_modes(receiver);
+                    entry
+                })
+            };
+            let Some(entry) = entry else {
+                break;
+            };
+            let _notification = HeldObject(entry.notification);
+            unsafe { post_queued(center, entry.notification) };
+        }
+    }
+    unsafe { queue_of(receiver) }.expect("a queue").delivering -= 1;
+}
+
+unsafe extern "C" fn deliver_queued(
+    _observer: corefoundation::base::CFTypeRef,
+    activity: u32,
+    info: *mut c_void,
+) {
+    if let Some(mode) = corefoundation::runloop::current().current_mode() {
+        unsafe { flush(info as Id, activity, &mode) };
+    }
+}
+
+unsafe extern "C" fn default_queue(_class: Id, _sel: Sel) -> Id {
+    thread_local! {
+        static QUEUE: HeldObject = HeldObject(crate::boxed::make(
+            queue_class(),
+            NotificationQueueState::new(default_center_object()),
+        ));
+    }
+    QUEUE.with(|queue| queue.0)
+}
+
+unsafe extern "C" fn queue_init(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a newly allocated instance of this class.
+    unsafe {
+        crate::boxed::fill(
+            receiver,
+            NotificationQueueState::new(default_center_object()),
+        )
+    };
+    receiver
+}
+
+unsafe extern "C" fn init_with_notification_center(receiver: Id, _sel: Sel, center: Id) -> Id {
+    let center = match center.is_null() {
+        true => default_center_object(),
+        false => center,
+    };
+    // SAFETY: a newly allocated instance of this class.
+    unsafe { crate::boxed::fill(receiver, NotificationQueueState::new(center)) };
+    receiver
+}
+
+/// # Safety
+///
+/// The receiver belongs to this thread; notification and modes are live objects.
+unsafe fn enqueue(receiver: Id, notification: Id, style: usize, mask: usize, modes: Id) {
+    if notification.is_null() {
+        return;
+    }
+    let _receiver = HeldObject::new(receiver);
+    let _notification = HeldObject::new(notification);
+    let Some(center) = (unsafe { queue_of(receiver) }).map(|queue| queue.center) else {
+        return;
+    };
+    match style {
+        POST_NOW => unsafe { post_queued(center, notification) },
+        POST_ASAP | POST_WHEN_IDLE => {
+            let modes = if modes.is_null() {
+                vec![corefoundation::runloop::DEFAULT_MODE.to_owned()]
+            } else {
+                let Some(array) = (unsafe { corefoundation::collections::array_view(modes as _) })
+                else {
+                    objc::fail!("NSNotificationQueue: modes must be an array");
+                };
+                // A string subclass can empty the array in -length.
+                let snapshot: Vec<_> = array
+                    .values
+                    .iter()
+                    .map(|&mode| HeldObject::new(mode as Id))
+                    .collect();
+                snapshot
+                    .iter()
+                    .map(|mode| unsafe { text_of(mode.0) })
+                    .collect()
+            };
+            unsafe { push_queued(receiver, notification, style, mask, modes) };
+        }
+        _ => objc::fail!("NSNotificationQueue: unsupported posting style {style}"),
+    }
+}
+
+unsafe extern "C" fn enqueue_with_style(receiver: Id, _sel: Sel, notification: Id, style: usize) {
+    unsafe {
+        enqueue(
+            receiver,
+            notification,
+            style,
+            COALESCE_ON_NAME | COALESCE_ON_SENDER,
+            std::ptr::null_mut(),
+        )
+    };
+}
+
+unsafe extern "C" fn enqueue_with_coalescing(
+    receiver: Id,
+    _sel: Sel,
+    notification: Id,
+    style: usize,
+    mask: usize,
+    modes: Id,
+) {
+    unsafe { enqueue(receiver, notification, style, mask, modes) };
+}
+
+/// Remove every queued notification matching `notification` under `mask`.
+///
+/// A notification already posted is past cancelling; what this reaches is what a
+/// handler left queued, which is why it is worth calling from one.
+///
+/// # Safety
+///
+/// `notification` must be null or a live notification this runtime made.
+unsafe fn dequeue_matching(receiver: Id, notification: Id, mask: usize) {
+    if notification.is_null() {
+        return;
+    }
+    let _receiver = HeldObject::new(receiver);
+    let _notification = HeldObject::new(notification);
+    let (name, sender) = unsafe { matching_fields(notification) };
+    let removed = {
+        let Some(queue) = (unsafe { queue_of(receiver) }) else {
+            return;
+        };
+        let mut removed = Vec::new();
+        queue.entries.retain(|entry| {
+            if queued_matches(entry, &name, sender, mask) {
+                removed.push(entry.notification);
+                false
+            } else {
+                true
+            }
+        });
+        queue.update_modes(receiver);
+        removed
+    };
+    for notification in removed {
+        objc::arc::release(notification);
+    }
+}
+
+unsafe extern "C" fn dequeue_notifications_matching(
+    receiver: Id,
+    _sel: Sel,
+    notification: Id,
+    mask: usize,
+) {
+    // SAFETY: as `dequeue_matching`.
+    unsafe { dequeue_matching(receiver, notification, mask) };
+}
+
 pub(crate) fn install() {
     let notification = notification_class();
     methods!(notification, {
@@ -937,6 +1596,23 @@ pub(crate) fn install() {
         "postNotificationName:object:" => post_name, c"v32@0:8@16@24";
         "postNotificationName:object:userInfo:" => post_name_user_info, c"v40@0:8@16@24@32";
     });
+    install_queue();
+}
+
+fn install_queue() {
+    let class = queue_class();
+    class_methods!(class, {
+        "defaultQueue" => default_queue, c"@16@0:8"
+    });
+    methods!(class, {
+        "init" => queue_init, c"@16@0:8";
+        "initWithNotificationCenter:" => init_with_notification_center, c"@24@0:8@16";
+        "enqueueNotification:postingStyle:" => enqueue_with_style, c"v32@0:8@16Q24";
+        "enqueueNotification:postingStyle:coalesceMask:forModes:"
+            => enqueue_with_coalescing, c"v48@0:8@16Q24Q32@40";
+        "dequeueNotificationsMatching:coalesceMask:"
+            => dequeue_notifications_matching, c"v32@0:8@16Q24"
+    });
 }
 
 #[cfg(test)]
@@ -944,7 +1620,66 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::block::fake;
+    struct TestPool(*mut c_void);
+
+    impl TestPool {
+        fn new() -> Self {
+            Self(objc::arc::pool_push())
+        }
+    }
+
+    impl Drop for TestPool {
+        fn drop(&mut self) {
+            objc::arc::pool_pop(self.0);
+        }
+    }
+
+    /// Stack block literal (`flags = 0`) so `objc::block::copy` moves it to the
+    /// heap; an async `Delivery` then reads its own copy, never test memory.
+    #[repr(C)]
+    struct StackBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: *const c_void,
+        descriptor: *const StackDescriptor,
+    }
+
+    #[repr(C)]
+    struct StackDescriptor {
+        reserved: usize,
+        size: usize,
+    }
+
+    static STACK_DESCRIPTOR: StackDescriptor = StackDescriptor {
+        reserved: 0,
+        size: size_of::<StackBlock>(),
+    };
+
+    impl StackBlock {
+        fn new(imp: *const c_void) -> Self {
+            objc::bootstrap();
+            let isa = objc::class::lookup(c"__NSStackBlock__")
+                .map(|class| objc::class::ptr(class) as *const c_void)
+                .expect("registered by `objc::block`");
+            Self {
+                isa,
+                flags: 0,
+                reserved: 0,
+                invoke: imp,
+                descriptor: &STACK_DESCRIPTOR,
+            }
+        }
+
+        fn id(&self) -> Id {
+            self as *const StackBlock as Id
+        }
+    }
+
+    fn run_queue_turn() {
+        use corefoundation::runloop::{self, DEFAULT_MODE};
+        runloop::current().run_in_mode(DEFAULT_MODE, 0.0, false);
+    }
 
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -1244,13 +1979,9 @@ mod tests {
         HEARD.lock().unwrap_or_else(|e| e.into_inner()).push(text);
     }
 
-    fn add_block_observer(
-        name: &str,
-        queue: Id,
-        imp: *const c_void,
-    ) -> (Id, Box<fake::GlobalBlock>) {
+    fn add_block_observer(name: &str, queue: Id, imp: *const c_void) -> (Id, StackBlock) {
         crate::bootstrap();
-        let block = fake::block(imp);
+        let block = StackBlock::new(imp);
         let name = crate::string::from_str(name);
         // SAFETY: the prototype is the method's, and the block is a valid
         // literal whose `invoke` takes itself and one object.
@@ -1357,6 +2088,13 @@ mod tests {
             "the handler ran on the posting thread"
         );
 
+        // SAFETY: `-waitUntilAllOperationsAreFinished` is `void (id, SEL)`; the
+        // worker may still be releasing its copied block.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("waitUntilAllOperationsAreFinished"); ())
+            );
+        }
         // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
         unsafe {
             remove_observer(
@@ -1366,5 +2104,1728 @@ mod tests {
             )
         };
         objc::arc::release(queue);
+    }
+
+    #[test]
+    fn the_default_queue_is_one_object() {
+        crate::bootstrap();
+        // SAFETY: direct calls with the signatures installed above.
+        unsafe {
+            let class = objc::class::ptr(queue_class()) as Id;
+            let first = default_queue(class, objc::sel::get("defaultQueue"));
+            let second = default_queue(class, objc::sel::get("defaultQueue"));
+            assert!(!first.is_null());
+            assert_eq!(first, second);
+        }
+    }
+
+    #[test]
+    fn enqueue_posts_the_notification_through_its_center() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        // SAFETY: a private center and queue this test owns.
+        unsafe {
+            let center_class = objc::class::lookup(c"NSNotificationCenter").expect("registered");
+            let center = send0(send0(objc::class::ptr(center_class) as Id, "alloc"), "init");
+            let alloc = objc::object::create_instance(queue_class(), 0);
+            let queue = init_with_notification_center(
+                alloc,
+                objc::sel::get("initWithNotificationCenter:"),
+                center,
+            );
+            const NAME: &str = "RosemaryQueueEvent";
+            let observer = observe_on(center, NAME);
+            let notification = make(NAME, std::ptr::null_mut(), std::ptr::null_mut());
+            enqueue_with_style(
+                queue,
+                objc::sel::get("enqueueNotification:postingStyle:"),
+                notification,
+                POST_NOW,
+            );
+            assert_eq!(heard_by(center, NAME), 1);
+            // SAFETY: `-removeObserver:` and a queue this test made.
+            remove_observer(center, objc::sel::get("removeObserver:"), observer);
+            objc::arc::release(queue);
+            objc::arc::release(center);
+        }
+    }
+
+    /// The posting and coalescing values are Apple's numbers: a guest passes
+    /// one in, so the number is the interface.
+    #[test]
+    fn the_posting_and_coalescing_values_are_the_sdk_ones() {
+        assert_eq!((POST_WHEN_IDLE, POST_ASAP, POST_NOW), (1, 2, 3));
+        assert_eq!((COALESCE_ON_NAME, COALESCE_ON_SENDER), (1, 2));
+    }
+
+    /// The four-argument enqueue method frames 48 bytes: `self`, `_cmd` and four
+    /// arguments, the last `@` at offset 40.
+    #[test]
+    fn enqueue_coalescing_method_encoding_is_48_bytes_with_six_arguments() {
+        crate::bootstrap();
+        let class = queue_class();
+        let method = class
+            .method(objc::sel::get(
+                "enqueueNotification:postingStyle:coalesceMask:forModes:",
+            ))
+            .expect("the method is registered");
+        // SAFETY: a method's type encoding is a live NUL-terminated string.
+        let types = unsafe { std::ffi::CStr::from_ptr(method.types()) }
+            .to_str()
+            .expect("ASCII encoding");
+        assert_eq!(types, "v48@0:8@16Q24Q32@40");
+        let frame: usize = types[1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .expect("a frame size");
+        assert_eq!(frame, 48);
+        assert_eq!(objc::encoding::arguments(types.as_bytes()).count(), 6);
+    }
+
+    /// A private center, and a queue made for it, which no other test shares.
+    ///
+    /// # Safety
+    ///
+    /// Called on the test thread, with `crate::bootstrap()` already run.
+    unsafe fn queue_on_private_center() -> (Id, Id) {
+        // SAFETY: the center class this crate registered, and a queue this
+        // runtime makes.
+        unsafe {
+            let center_class = objc::class::lookup(c"NSNotificationCenter").expect("registered");
+            let center = send0(send0(objc::class::ptr(center_class) as Id, "alloc"), "init");
+            let alloc = objc::object::create_instance(queue_class(), 0);
+            let queue = init_with_notification_center(
+                alloc,
+                objc::sel::get("initWithNotificationCenter:"),
+                center,
+            );
+            (queue, center)
+        }
+    }
+
+    #[test]
+    fn mode_strings_survive_an_array_emptied_by_the_first_length_query() {
+        static MODES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn empty_array(_: Id, _: Sel) -> usize {
+            let array = MODES.load(Ordering::SeqCst) as *const c_void;
+            unsafe { corefoundation::api::CFArrayRemoveAllValues(array) };
+            0
+        }
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        let class = corefoundation::base::register(
+            c"RosemaryMutatingMode",
+            objc::class::lookup(c"NSString"),
+            size_of::<Id>(),
+            false,
+        );
+        methods!(class, {
+            "length" => empty_array, c"Q16@0:8";
+        });
+        let first = objc::object::create_instance(class, 0);
+        let second = crate::string::from_str("OtherMode");
+        let modes = corefoundation::collections::new_array(
+            &[first.cast(), second.cast()],
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            true,
+        );
+        MODES.store(modes as usize, Ordering::SeqCst);
+        objc::arc::release(first);
+        objc::arc::release(second);
+        unsafe {
+            let (queue, center) = queue_on_private_center();
+            let event = make("ModeSnapshot", std::ptr::null_mut(), std::ptr::null_mut());
+            enqueue(queue, event, POST_ASAP, 0, modes as Id);
+            assert_eq!(corefoundation::api::CFArrayGetCount(modes), 0);
+            let state = queue_of(queue).unwrap();
+            assert_eq!(state.entries[0].modes, ["", "OtherMode"]);
+            let observer = state.observer.clone().unwrap();
+            let run_loop = state.run_loop.clone();
+            assert!(run_loop.contains_observer(&observer, "OtherMode"));
+            objc::arc::release(queue);
+            assert!(!run_loop.contains_observer(&observer, "OtherMode"));
+            objc::arc::release(center);
+            corefoundation::api::CFRelease(modes);
+        }
+    }
+
+    #[test]
+    fn an_asap_enqueue_waits_for_the_run_loop() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        // SAFETY: a private center and queue this test owns.
+        unsafe {
+            let (queue, center) = queue_on_private_center();
+            const NAME: &str = "RosemaryAsapQueueEvent";
+            let observer = observe_on(center, NAME);
+            let notification = make(NAME, std::ptr::null_mut(), std::ptr::null_mut());
+            enqueue_with_style(
+                queue,
+                objc::sel::get("enqueueNotification:postingStyle:"),
+                notification,
+                POST_ASAP,
+            );
+            assert_eq!(heard_by(center, NAME), 0);
+            run_queue_turn();
+            assert_eq!(heard_by(center, NAME), 1);
+            let state = queue_of(queue).expect("the queue");
+            assert_eq!(state.entries.len(), 0, "nothing is left queued");
+            assert_eq!(state.delivering, 0, "the delivery finished");
+            remove_observer(center, objc::sel::get("removeObserver:"), observer);
+            objc::arc::release(queue);
+            objc::arc::release(center);
+        }
+    }
+
+    static HANDLER_QUEUE: AtomicUsize = AtomicUsize::new(0);
+    static HANDLER_POSTS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A handler that, on its first delivery, enqueues two notifications of its
+    /// own name - the second coalescing on that name.
+    unsafe extern "C" fn enqueue_from_handler(_receiver: Id, _sel: Sel, _notification: Id) {
+        if HANDLER_POSTS.fetch_add(1, Ordering::SeqCst) != 0 {
+            return;
+        }
+        let queue = HANDLER_QUEUE.load(Ordering::SeqCst) as Id;
+        const NAME: &str = "RosemaryCoalescedFromHandler";
+        // SAFETY: notifications this runtime makes, and a queue this test owns.
+        unsafe {
+            let first = make(NAME, std::ptr::null_mut(), std::ptr::null_mut());
+            let second = make(NAME, std::ptr::null_mut(), std::ptr::null_mut());
+            enqueue_with_style(
+                queue,
+                objc::sel::get("enqueueNotification:postingStyle:"),
+                first,
+                POST_ASAP,
+            );
+            enqueue_with_coalescing(
+                queue,
+                objc::sel::get("enqueueNotification:postingStyle:coalesceMask:forModes:"),
+                second,
+                POST_ASAP,
+                COALESCE_ON_NAME,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    /// What a handler enqueues is queued behind the delivery running, so a later
+    /// enqueue can coalesce it away before it is posted: the first of the two
+    /// never reaches an observer.
+    #[test]
+    fn a_handler_can_coalesce_the_notifications_it_enqueues() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        HANDLER_POSTS.store(0, Ordering::SeqCst);
+        // SAFETY: a private center and queue this test owns.
+        unsafe {
+            let (queue, center) = queue_on_private_center();
+            const NAME: &str = "RosemaryCoalescedFromHandler";
+            let class = corefoundation::base::register(
+                c"RosemaryTestCoalescingHandler",
+                None,
+                size_of::<usize>(),
+                false,
+            );
+            methods!(class, {
+                "heard:" => enqueue_from_handler, c"v24@0:8@16";
+            });
+            let handler = objc::object::create_instance(class, 0);
+            let name = crate::string::from_str(NAME);
+            add_observer(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                handler,
+                objc::sel::get("heard:"),
+                name,
+                std::ptr::null_mut(),
+            );
+            objc::arc::release(name);
+            HANDLER_QUEUE.store(queue as usize, Ordering::SeqCst);
+
+            let notification = make(NAME, std::ptr::null_mut(), std::ptr::null_mut());
+            enqueue_with_style(
+                queue,
+                objc::sel::get("enqueueNotification:postingStyle:"),
+                notification,
+                POST_ASAP,
+            );
+            use corefoundation::runloop::{DEFAULT_MODE, activity, current};
+            let observer = queue_of(queue).unwrap().observer.clone().unwrap();
+            assert_eq!(HANDLER_POSTS.load(Ordering::SeqCst), 0);
+            flush(queue, activity::BEFORE_TIMERS, DEFAULT_MODE);
+            assert_eq!(HANDLER_POSTS.load(Ordering::SeqCst), 1);
+            assert!(current().contains_observer(&observer, DEFAULT_MODE));
+            run_queue_turn();
+            assert_eq!(HANDLER_POSTS.load(Ordering::SeqCst), 2);
+            assert!(!current().contains_observer(&observer, DEFAULT_MODE));
+            let state = queue_of(queue).expect("the queue");
+            assert_eq!(state.entries.len(), 0);
+            assert_eq!(state.delivering, 0);
+
+            remove_observer(center, objc::sel::get("removeObserver:"), handler);
+            objc::arc::release(queue);
+            objc::arc::release(center);
+        }
+    }
+
+    static DEQUEUE_QUEUE: AtomicUsize = AtomicUsize::new(0);
+    static DEQUEUE_POSTS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A handler that enqueues one notification and cancels it again.
+    unsafe extern "C" fn enqueue_then_dequeue(_receiver: Id, _sel: Sel, _notification: Id) {
+        if DEQUEUE_POSTS.fetch_add(1, Ordering::SeqCst) != 0 {
+            return;
+        }
+        let queue = DEQUEUE_QUEUE.load(Ordering::SeqCst) as Id;
+        const NAME: &str = "RosemaryDequeuedFromHandler";
+        // SAFETY: a notification this runtime makes, and a queue this test owns.
+        unsafe {
+            let extra = make(NAME, std::ptr::null_mut(), std::ptr::null_mut());
+            enqueue_with_style(
+                queue,
+                objc::sel::get("enqueueNotification:postingStyle:"),
+                extra,
+                POST_ASAP,
+            );
+            // Still queued - the delivery in progress has not finished - so this
+            // is a cancellation and not a no-op.
+            dequeue_matching(queue, extra, COALESCE_ON_NAME);
+            let state = queue_of(queue).expect("the queue");
+            assert_eq!(state.entries.len(), 0, "the dequeue removed it");
+            assert!(state.watched_modes.is_empty());
+            assert!(!state.run_loop.contains_observer(
+                state.observer.as_ref().unwrap(),
+                corefoundation::runloop::DEFAULT_MODE,
+            ));
+        }
+    }
+
+    #[test]
+    fn a_handler_can_dequeue_the_notification_it_enqueued() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        DEQUEUE_POSTS.store(0, Ordering::SeqCst);
+        // SAFETY: a private center and queue this test owns.
+        unsafe {
+            let (queue, center) = queue_on_private_center();
+            const NAME: &str = "RosemaryDequeuedFromHandler";
+            let class = corefoundation::base::register(
+                c"RosemaryTestDequeueHandler",
+                None,
+                size_of::<usize>(),
+                false,
+            );
+            methods!(class, {
+                "heard:" => enqueue_then_dequeue, c"v24@0:8@16";
+            });
+            let handler = objc::object::create_instance(class, 0);
+            let name = crate::string::from_str(NAME);
+            add_observer(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                handler,
+                objc::sel::get("heard:"),
+                name,
+                std::ptr::null_mut(),
+            );
+            objc::arc::release(name);
+            DEQUEUE_QUEUE.store(queue as usize, Ordering::SeqCst);
+
+            let notification = make(NAME, std::ptr::null_mut(), std::ptr::null_mut());
+            enqueue_with_style(
+                queue,
+                objc::sel::get("enqueueNotification:postingStyle:"),
+                notification,
+                POST_ASAP,
+            );
+            run_queue_turn();
+            assert_eq!(
+                DEQUEUE_POSTS.load(Ordering::SeqCst),
+                1,
+                "the cancelled notification was never posted"
+            );
+
+            remove_observer(center, objc::sel::get("removeObserver:"), handler);
+            objc::arc::release(queue);
+            objc::arc::release(center);
+        }
+    }
+
+    static REMOVE_QUEUED_REG: AtomicUsize = AtomicUsize::new(0);
+    static QUEUED_RAN: AtomicUsize = AtomicUsize::new(0);
+
+    /// An earlier block observer that removes a later, queued one while the post
+    /// is still in progress.
+    unsafe extern "C" fn remove_the_queued(_block: Id, _notification: Id) {
+        let registration = REMOVE_QUEUED_REG.load(Ordering::SeqCst) as Id;
+        // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
+        unsafe {
+            remove_observer(
+                default_center_object(),
+                objc::sel::get("removeObserver:"),
+                registration,
+            )
+        };
+    }
+
+    unsafe extern "C" fn count_queued(_block: Id, _notification: Id) {
+        QUEUED_RAN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Removing a queued observer mid-post releases its last external reference
+    /// to its queue; the delivery must still find that queue alive.
+    #[test]
+    fn a_queue_removed_by_an_earlier_observer_stays_alive_for_its_delivery() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        const NAME: &str = "RosemaryQueueRemovedMidPost";
+        let class = objc::class::lookup(c"NSOperationQueue").expect("registered by `operation`");
+        // SAFETY: `+new` is `id (Class, SEL)`.
+        let queue =
+            unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("new"); Id) };
+        assert!(!queue.is_null());
+
+        // The remover is registered first so it runs before the queued observer.
+        let (removal_a, _block_a) = add_block_observer(
+            NAME,
+            std::ptr::null_mut(),
+            remove_the_queued as *const std::ffi::c_void,
+        );
+        let (removal_b, _block_b) =
+            add_block_observer(NAME, queue, count_queued as *const std::ffi::c_void);
+        REMOVE_QUEUED_REG.store(removal_b as usize, Ordering::SeqCst);
+        QUEUED_RAN.store(0, Ordering::SeqCst);
+        // The registration is now the queue's last external owner.
+        objc::arc::release(queue);
+
+        post(NAME, std::ptr::null_mut(), std::ptr::null_mut());
+
+        for _ in 0..500 {
+            if QUEUED_RAN.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            QUEUED_RAN.load(Ordering::SeqCst),
+            1,
+            "the queued handler never ran"
+        );
+
+        // SAFETY: removing the still-registered earlier observer.
+        unsafe {
+            remove_observer(
+                default_center_object(),
+                objc::sel::get("removeObserver:"),
+                removal_a,
+            )
+        };
+    }
+
+    static PROBE_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct DeliveryProbe;
+
+    impl Drop for DeliveryProbe {
+        fn drop(&mut self) {
+            PROBE_DROPS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A notification queued to a suspended queue is released when
+    /// `-cancelAllOperations` discards the delivery before it can run.
+    #[test]
+    fn cancelling_a_suspended_queue_releases_the_queued_notification() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        PROBE_DROPS.store(0, Ordering::SeqCst);
+        const NAME: &str = "RosemaryCancelledQueuedNotification";
+        let class = objc::class::lookup(c"NSOperationQueue").expect("registered by `operation`");
+        // SAFETY: `+new` is `id (Class, SEL)`, and `-setSuspended:` takes a BOOL.
+        let queue =
+            unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("new"); Id) };
+        assert!(!queue.is_null());
+        // SAFETY: `-setSuspended:` takes a BOOL, and this may run guest code.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("setSuspended:"), 1u8 => u8; ())
+            );
+        }
+
+        let probe_class =
+            crate::boxed::register::<DeliveryProbe>(c"RosemaryNotificationDeliveryProbe", None);
+        let probe = crate::boxed::make(probe_class, DeliveryProbe);
+        let (removal, _block) = add_block_observer(NAME, queue, record_block as *const c_void);
+
+        // The delivery retains the notification, whose sender is the probe.
+        let post_pool = objc::arc::pool_push();
+        post(NAME, probe, std::ptr::null_mut());
+        objc::arc::pool_pop(post_pool);
+        // Drop our own reference: only the notification keeps the probe alive.
+        objc::arc::release(probe);
+        assert_eq!(
+            PROBE_DROPS.load(Ordering::SeqCst),
+            0,
+            "the queued delivery must keep the notification and its sender alive"
+        );
+
+        // SAFETY: `-cancelAllOperations` is `void (id, SEL)`, and it releases
+        // the queued deliveries, which can run guest -dealloc.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("cancelAllOperations"); ())
+            );
+        }
+        assert_eq!(
+            PROBE_DROPS.load(Ordering::SeqCst),
+            1,
+            "the cancelled delivery must release the notification"
+        );
+
+        // SAFETY: removing the still-registered block observer.
+        unsafe {
+            remove_observer(
+                default_center_object(),
+                objc::sel::get("removeObserver:"),
+                removal,
+            )
+        };
+        objc::arc::release(queue);
+    }
+
+    const DEALLOC_POST_NAME: &str = "RosemaryDeallocSenderNotification";
+    const QUEUE_POLL_ATTEMPTS: usize = 500;
+    const QUEUE_POLL_INTERVAL_MS: u64 = 10;
+
+    static DEALLOC_SENDER_FREED: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_SYNC_SEEN: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_SYNC_OBJECT: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_ASYNC_SEEN: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_ASYNC_OBJECT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    unsafe extern "C" fn dealloc_posting_self(receiver: Id, _sel: Sel) {
+        post(DEALLOC_POST_NAME, receiver, std::ptr::null_mut());
+        DEALLOC_SENDER_FREED.fetch_add(1, Ordering::SeqCst);
+        objc::arc::finalize(receiver);
+    }
+
+    unsafe extern "C" fn record_dealloc_sync(_receiver: Id, _sel: Sel, notification: Id) {
+        // SAFETY: `notification` is a live `NSNotification`.
+        let sender = unsafe { object_of(notification) };
+        DEALLOC_SYNC_OBJECT.store(sender as usize, Ordering::SeqCst);
+        DEALLOC_SYNC_SEEN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn record_dealloc_async(_block: Id, notification: Id) {
+        // SAFETY: `notification` is a live `NSNotification`.
+        let sender = unsafe { object_of(notification) };
+        DEALLOC_ASYNC_OBJECT.store(sender as usize, Ordering::SeqCst);
+        DEALLOC_ASYNC_SEEN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Posting with `self` during `-dealloc` delivers `self` to synchronous
+    /// observers while clearing the dying sender for async queued observers.
+    #[test]
+    fn posting_from_dealloc_is_safe_for_sync_and_queued_observers() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        DEALLOC_SENDER_FREED.store(0, Ordering::SeqCst);
+        DEALLOC_SYNC_SEEN.store(0, Ordering::SeqCst);
+        DEALLOC_SYNC_OBJECT.store(0, Ordering::SeqCst);
+        DEALLOC_ASYNC_SEEN.store(0, Ordering::SeqCst);
+        DEALLOC_ASYNC_OBJECT.store(usize::MAX, Ordering::SeqCst);
+
+        let sync_class = corefoundation::base::register(
+            c"RosemaryDeallocSyncObserver",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        methods!(sync_class, {
+            "heard:" => record_dealloc_sync, c"v24@0:8@16";
+        });
+        let sync_observer = objc::object::create_instance(sync_class, 0);
+        let name_obj = crate::string::from_str(DEALLOC_POST_NAME);
+        // SAFETY: `-addObserver:selector:name:object:` is
+        // `void (id, SEL, id, SEL, id, id)`.
+        unsafe {
+            add_observer(
+                default_center_object(),
+                objc::sel::get("addObserver:selector:name:object:"),
+                sync_observer,
+                objc::sel::get("heard:"),
+                name_obj,
+                std::ptr::null_mut(),
+            );
+        }
+        objc::arc::release(name_obj);
+
+        let op_queue_class =
+            objc::class::lookup(c"NSOperationQueue").expect("registered by `operation`");
+        // SAFETY: `+new` is `id (Class, SEL)`, and `-setSuspended:` takes a BOOL.
+        let queue_run = unsafe {
+            objc::msg_send!(objc::class::ptr(op_queue_class) as Id, objc::sel::get("new"); Id)
+        };
+        let queue_cancel = unsafe {
+            objc::msg_send!(objc::class::ptr(op_queue_class) as Id, objc::sel::get("new"); Id)
+        };
+        assert!(!queue_run.is_null() && !queue_cancel.is_null());
+        for queue in [queue_run, queue_cancel] {
+            // SAFETY: `-setSuspended:` takes a BOOL.
+            unsafe {
+                darwin::call_as_darwin!(
+                    objc::msg_send!(queue, objc::sel::get("setSuspended:"), 1u8 => u8; ())
+                );
+            }
+        }
+
+        let (token_run, _block_run) = add_block_observer(
+            DEALLOC_POST_NAME,
+            queue_run,
+            record_dealloc_async as *const c_void,
+        );
+        let (token_cancel, _block_cancel) = add_block_observer(
+            DEALLOC_POST_NAME,
+            queue_cancel,
+            record_dealloc_async as *const c_void,
+        );
+
+        let sender_class = corefoundation::base::register(
+            c"RosemaryDeallocPostingSender",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        methods!(sender_class, {
+            "dealloc" => dealloc_posting_self, c"v16@0:8";
+        });
+        let sender = objc::object::create_instance(sender_class, 0);
+        let sender_addr = sender as usize;
+        objc::arc::release(sender);
+
+        assert_eq!(DEALLOC_SENDER_FREED.load(Ordering::SeqCst), 1);
+        assert_eq!(DEALLOC_SYNC_SEEN.load(Ordering::SeqCst), 1);
+        assert_eq!(DEALLOC_SYNC_OBJECT.load(Ordering::SeqCst), sender_addr);
+        assert_eq!(DEALLOC_ASYNC_SEEN.load(Ordering::SeqCst), 0);
+
+        // SAFETY: `-cancelAllOperations` drops queued deliveries without running them.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue_cancel, objc::sel::get("cancelAllOperations"); ())
+            );
+        }
+        // SAFETY: `-setSuspended:` resumes `queue_run` after `-dealloc` completed.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue_run, objc::sel::get("setSuspended:"), 0u8 => u8; ())
+            );
+        }
+
+        for _ in 0..QUEUE_POLL_ATTEMPTS {
+            if DEALLOC_ASYNC_SEEN.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(QUEUE_POLL_INTERVAL_MS));
+        }
+        assert_eq!(DEALLOC_ASYNC_SEEN.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            DEALLOC_ASYNC_OBJECT.load(Ordering::SeqCst),
+            0,
+            "queued observer must not receive a dangling deallocating sender"
+        );
+        assert_eq!(DEALLOC_SENDER_FREED.load(Ordering::SeqCst), 1);
+
+        // Unsuspend `queue_cancel` so its cancelled operation drains, then wait
+        // for both queues to finish before dropping the mock global blocks.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue_cancel, objc::sel::get("setSuspended:"), 0u8 => u8; ())
+            );
+            for queue in [queue_run, queue_cancel] {
+                darwin::call_as_darwin!(
+                    objc::msg_send!(queue, objc::sel::get("waitUntilAllOperationsAreFinished"); ())
+                );
+            }
+        }
+
+        for observer in [sync_observer, token_run, token_cancel] {
+            // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
+            unsafe {
+                remove_observer(
+                    default_center_object(),
+                    objc::sel::get("removeObserver:"),
+                    observer,
+                );
+            }
+        }
+        objc::arc::release(sync_observer);
+        objc::arc::release(queue_run);
+        objc::arc::release(queue_cancel);
+    }
+
+    const DEALLOC_ENQUEUE_NAME: &str = "RosemaryDeallocEnqueuedNotification";
+
+    static DEALLOC_ENQUEUE_QUEUE: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_ENQUEUE_SENDER_FREED: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_ENQUEUE_SEEN: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_ENQUEUE_OBJECT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    unsafe extern "C" fn dealloc_enqueuing_self(receiver: Id, _sel: Sel) {
+        let queue = DEALLOC_ENQUEUE_QUEUE.load(Ordering::SeqCst) as Id;
+        let notification = new(DEALLOC_ENQUEUE_NAME, receiver, std::ptr::null_mut());
+        // SAFETY: `queue` and `notification` are live objects this test owns.
+        unsafe {
+            enqueue_with_style(
+                queue,
+                objc::sel::get("enqueueNotification:postingStyle:"),
+                notification,
+                POST_ASAP,
+            );
+        }
+        objc::arc::release(notification);
+        DEALLOC_ENQUEUE_SENDER_FREED.fetch_add(1, Ordering::SeqCst);
+        objc::arc::finalize(receiver);
+    }
+
+    unsafe extern "C" fn record_dealloc_enqueued(_receiver: Id, _sel: Sel, notification: Id) {
+        // SAFETY: `notification` is a live `NSNotification`.
+        let sender = unsafe { object_of(notification) };
+        DEALLOC_ENQUEUE_OBJECT.store(sender as usize, Ordering::SeqCst);
+        DEALLOC_ENQUEUE_SEEN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Enqueueing a notification with `self` during `-dealloc` clears the dying
+    /// sender so deferred run-loop flush delivers safely with `object == null`.
+    #[test]
+    fn enqueuing_from_dealloc_flushes_safely_with_null_object() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        DEALLOC_ENQUEUE_SENDER_FREED.store(0, Ordering::SeqCst);
+        DEALLOC_ENQUEUE_SEEN.store(0, Ordering::SeqCst);
+        DEALLOC_ENQUEUE_OBJECT.store(usize::MAX, Ordering::SeqCst);
+
+        // SAFETY: a private center and queue this test owns.
+        unsafe {
+            let (queue, center) = queue_on_private_center();
+            DEALLOC_ENQUEUE_QUEUE.store(queue as usize, Ordering::SeqCst);
+
+            let obs_class = corefoundation::base::register(
+                c"RosemaryDeallocEnqueuedObserver",
+                None,
+                size_of::<usize>(),
+                false,
+            );
+            methods!(obs_class, {
+                "heard:" => record_dealloc_enqueued, c"v24@0:8@16";
+            });
+            let obs = objc::object::create_instance(obs_class, 0);
+            let name_obj = crate::string::from_str(DEALLOC_ENQUEUE_NAME);
+            add_observer(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                obs,
+                objc::sel::get("heard:"),
+                name_obj,
+                std::ptr::null_mut(),
+            );
+            objc::arc::release(name_obj);
+
+            let sender_class = corefoundation::base::register(
+                c"RosemaryDeallocEnqueueSender",
+                None,
+                size_of::<usize>(),
+                false,
+            );
+            methods!(sender_class, {
+                "dealloc" => dealloc_enqueuing_self, c"v16@0:8";
+            });
+            let sender = objc::object::create_instance(sender_class, 0);
+            objc::arc::release(sender);
+
+            assert_eq!(DEALLOC_ENQUEUE_SENDER_FREED.load(Ordering::SeqCst), 1);
+            assert_eq!(DEALLOC_ENQUEUE_SEEN.load(Ordering::SeqCst), 0);
+            let state = queue_of(queue).expect("the queue");
+            assert_eq!(state.entries.len(), 1);
+            assert_eq!(state.entries[0].sender, SenderKey::Nil);
+
+            run_queue_turn();
+
+            assert_eq!(DEALLOC_ENQUEUE_SEEN.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                DEALLOC_ENQUEUE_OBJECT.load(Ordering::SeqCst),
+                0,
+                "deferred flush must not deliver a dangling deallocating sender"
+            );
+            assert_eq!(DEALLOC_ENQUEUE_SENDER_FREED.load(Ordering::SeqCst), 1);
+            assert!(queue_of(queue).expect("the queue").entries.is_empty());
+
+            remove_observer(center, objc::sel::get("removeObserver:"), obs);
+            objc::arc::release(obs);
+            objc::arc::release(queue);
+            objc::arc::release(center);
+        }
+    }
+
+    const RETAINED_DEALLOC_NAME: &str = "RosemaryRetainedDeallocNotification";
+    static RETAINED_SYNC_NOTIF: AtomicUsize = AtomicUsize::new(0);
+    static RETAINED_SYNC_OBJ: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn dealloc_posting_retained(receiver: Id, _sel: Sel) {
+        post(RETAINED_DEALLOC_NAME, receiver, std::ptr::null_mut());
+        objc::arc::finalize(receiver);
+    }
+
+    unsafe extern "C" fn retain_dealloc_notification(_receiver: Id, _sel: Sel, notification: Id) {
+        // SAFETY: `notification` is a live `NSNotification`.
+        let sender = unsafe { object_of(notification) };
+        RETAINED_SYNC_OBJ.store(sender as usize, Ordering::SeqCst);
+        RETAINED_SYNC_NOTIF.store(objc::arc::retain(notification) as usize, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn retained_notification_from_dealloc_clears_dying_object_after_post() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        RETAINED_SYNC_NOTIF.store(0, Ordering::SeqCst);
+        RETAINED_SYNC_OBJ.store(0, Ordering::SeqCst);
+
+        let obs_class = corefoundation::base::register(
+            c"RosemaryRetainedDeallocObserver",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        methods!(obs_class, {
+            "heard:" => retain_dealloc_notification, c"v24@0:8@16";
+        });
+        let obs = objc::object::create_instance(obs_class, 0);
+        let name_obj = crate::string::from_str(RETAINED_DEALLOC_NAME);
+        // SAFETY: `-addObserver:selector:name:object:` is `void (id, SEL, id, SEL, id, id)`.
+        unsafe {
+            add_observer(
+                default_center_object(),
+                objc::sel::get("addObserver:selector:name:object:"),
+                obs,
+                objc::sel::get("heard:"),
+                name_obj,
+                std::ptr::null_mut(),
+            );
+        }
+        objc::arc::release(name_obj);
+
+        let sender_class = corefoundation::base::register(
+            c"RosemaryRetainedDeallocSender",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        methods!(sender_class, {
+            "dealloc" => dealloc_posting_retained, c"v16@0:8";
+        });
+        let sender = objc::object::create_instance(sender_class, 0);
+        let sender_addr = sender as usize;
+        objc::arc::release(sender);
+
+        let retained = RETAINED_SYNC_NOTIF.load(Ordering::SeqCst) as Id;
+        assert!(!retained.is_null());
+        assert_eq!(RETAINED_SYNC_OBJ.load(Ordering::SeqCst), sender_addr);
+        // SAFETY: `retained` is owned by this test until released below.
+        assert!(unsafe { object_of(retained) }.is_null());
+        objc::arc::release(retained);
+        // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
+        unsafe {
+            remove_observer(
+                default_center_object(),
+                objc::sel::get("removeObserver:"),
+                obs,
+            );
+        }
+        objc::arc::release(obs);
+    }
+
+    const DEALLOC_COALESCE_NAME: &str = "RosemaryDeallocCoalesceNotification";
+    static COALESCE_QUEUE: AtomicUsize = AtomicUsize::new(0);
+    static COALESCE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static COALESCE_LEN_BEFORE_DEQUEUE: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn dealloc_posting_coalesce(receiver: Id, _sel: Sel) {
+        post(DEALLOC_COALESCE_NAME, receiver, std::ptr::null_mut());
+        objc::arc::finalize(receiver);
+    }
+
+    unsafe extern "C" fn enqueue_and_dequeue_second(_receiver: Id, _sel: Sel, notification: Id) {
+        let queue = COALESCE_QUEUE.load(Ordering::SeqCst) as Id;
+        // SAFETY: `queue` and `notification` are live objects.
+        unsafe {
+            enqueue_with_coalescing(
+                queue,
+                objc::sel::get("enqueueNotification:postingStyle:coalesceMask:forModes:"),
+                notification,
+                POST_ASAP,
+                COALESCE_ON_SENDER,
+                std::ptr::null_mut(),
+            );
+            let call = COALESCE_CALLS.fetch_add(1, Ordering::SeqCst);
+            if call == 1 {
+                let len = queue_of(queue).expect("the queue").entries.len();
+                COALESCE_LEN_BEFORE_DEQUEUE.store(len, Ordering::SeqCst);
+                dequeue_notifications_matching(
+                    queue,
+                    objc::sel::get("dequeueNotificationsMatching:coalesceMask:"),
+                    notification,
+                    COALESCE_ON_SENDER,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dying_senders_do_not_coalesce_and_dequeue_matches_original_sender() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        COALESCE_CALLS.store(0, Ordering::SeqCst);
+        COALESCE_LEN_BEFORE_DEQUEUE.store(0, Ordering::SeqCst);
+        // SAFETY: private queue/center and live test objects.
+        unsafe {
+            let (queue, center) = queue_on_private_center();
+            COALESCE_QUEUE.store(queue as usize, Ordering::SeqCst);
+            let obs_class = corefoundation::base::register(
+                c"RosemaryDeallocCoalesceObserver",
+                None,
+                size_of::<usize>(),
+                false,
+            );
+            methods!(obs_class, {
+                "heard:" => enqueue_and_dequeue_second, c"v24@0:8@16";
+            });
+            let obs = objc::object::create_instance(obs_class, 0);
+            let name_obj = crate::string::from_str(DEALLOC_COALESCE_NAME);
+            add_observer(
+                default_center_object(),
+                objc::sel::get("addObserver:selector:name:object:"),
+                obs,
+                objc::sel::get("heard:"),
+                name_obj,
+                std::ptr::null_mut(),
+            );
+            objc::arc::release(name_obj);
+            let sender_class = corefoundation::base::register(
+                c"RosemaryDeallocCoalesceSender",
+                None,
+                size_of::<usize>(),
+                false,
+            );
+            methods!(sender_class, {
+                "dealloc" => dealloc_posting_coalesce, c"v16@0:8";
+            });
+            let sender_a = objc::object::create_instance(sender_class, 0);
+            let sender_b = objc::object::create_instance(sender_class, 0);
+            let addr_a = sender_a as usize;
+            assert_ne!(addr_a, sender_b as usize);
+            objc::arc::release(sender_a);
+            objc::arc::release(sender_b);
+            assert_eq!(COALESCE_CALLS.load(Ordering::SeqCst), 2);
+            assert_eq!(COALESCE_LEN_BEFORE_DEQUEUE.load(Ordering::SeqCst), 2);
+            let state = queue_of(queue).expect("the queue");
+            assert_eq!(state.entries.len(), 1);
+            assert!(matches!(state.entries[0].sender, SenderKey::Dying(_)));
+            assert!(object_of(state.entries[0].notification).is_null());
+            remove_observer(
+                default_center_object(),
+                objc::sel::get("removeObserver:"),
+                obs,
+            );
+            objc::arc::release(obs);
+            objc::arc::release(queue);
+            objc::arc::release(center);
+        }
+    }
+
+    const DEQUEUE_AFTER_CLEAR_NAME: &str = "RosemaryDequeueAfterClearNotification";
+    static DEQUEUE_AFTER_CLEAR_QUEUE: AtomicUsize = AtomicUsize::new(0);
+    static DEQUEUE_AFTER_CLEAR_RETAINED: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn dealloc_enqueue_for_dequeue(receiver: Id, _sel: Sel) {
+        let queue = DEQUEUE_AFTER_CLEAR_QUEUE.load(Ordering::SeqCst) as Id;
+        // Post a scoped notification for the dying sender, queue it on a sender
+        // coalescing mask, and keep it so the test can dequeue it later.
+        sending(
+            DEQUEUE_AFTER_CLEAR_NAME,
+            receiver,
+            std::ptr::null_mut(),
+            |notification| {
+                // SAFETY: live queue and notification this test owns.
+                unsafe {
+                    enqueue_with_coalescing(
+                        queue,
+                        objc::sel::get("enqueueNotification:postingStyle:coalesceMask:forModes:"),
+                        notification,
+                        POST_ASAP,
+                        COALESCE_ON_SENDER,
+                        std::ptr::null_mut(),
+                    );
+                }
+                DEQUEUE_AFTER_CLEAR_RETAINED
+                    .store(objc::arc::retain(notification) as usize, Ordering::SeqCst);
+            },
+        );
+        objc::arc::finalize(receiver);
+    }
+
+    /// A notification queued while its sender deallocates still dequeues by the
+    /// same retained notification once `ClearUnretained` has run, because the
+    /// sender key outlives the zeroed pointer; an unrelated nil-sender entry is
+    /// left alone.
+    #[test]
+    fn queued_dealloc_sender_dequeues_after_object_cleared() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        DEQUEUE_AFTER_CLEAR_RETAINED.store(0, Ordering::SeqCst);
+        // SAFETY: a private queue/center and live test objects.
+        unsafe {
+            let (queue, center) = queue_on_private_center();
+            DEQUEUE_AFTER_CLEAR_QUEUE.store(queue as usize, Ordering::SeqCst);
+
+            // The unrelated nil-sender entry must survive the dequeue.
+            let nil_sender = make(
+                DEQUEUE_AFTER_CLEAR_NAME,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            enqueue_with_coalescing(
+                queue,
+                objc::sel::get("enqueueNotification:postingStyle:coalesceMask:forModes:"),
+                nil_sender,
+                POST_ASAP,
+                COALESCE_ON_SENDER,
+                std::ptr::null_mut(),
+            );
+
+            let sender_class = corefoundation::base::register(
+                c"RosemaryDequeueAfterClearSender",
+                None,
+                size_of::<usize>(),
+                false,
+            );
+            methods!(sender_class, {
+                "dealloc" => dealloc_enqueue_for_dequeue, c"v16@0:8";
+            });
+            let sender = objc::object::create_instance(sender_class, 0);
+            objc::arc::release(sender);
+
+            assert_eq!(
+                queue_of(queue).expect("the queue").entries.len(),
+                2,
+                "the dying-sender entry and the nil entry are distinct"
+            );
+
+            let retained = DEQUEUE_AFTER_CLEAR_RETAINED.load(Ordering::SeqCst) as Id;
+            assert!(!retained.is_null());
+            let on_object: Id = objc::msg_send!(retained, objc::sel::get("object"); Id);
+            assert!(on_object.is_null(), "ClearUnretained zeroed the raw object");
+
+            dequeue_notifications_matching(
+                queue,
+                objc::sel::get("dequeueNotificationsMatching:coalesceMask:"),
+                retained,
+                COALESCE_ON_SENDER,
+            );
+
+            let state = queue_of(queue).expect("the queue");
+            assert_eq!(
+                state.entries.len(),
+                1,
+                "only the dying-sender entry matched"
+            );
+            assert_eq!(
+                state.entries[0].sender,
+                SenderKey::Nil,
+                "the unrelated nil-sender entry must survive"
+            );
+
+            objc::arc::release(retained);
+            objc::arc::release(queue);
+            objc::arc::release(center);
+        }
+    }
+
+    const ONE_SENDER_COALESCE_NAME: &str = "RosemaryOneSenderDyingCoalesce";
+    static ONE_SENDER_QUEUE: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn dealloc_enqueue_two_from_one_sender(receiver: Id, _sel: Sel) {
+        let queue = ONE_SENDER_QUEUE.load(Ordering::SeqCst) as Id;
+        // Two sends from one sender during its single `-dealloc`: one dying
+        // identity, so sender coalescing merges them into one queued entry.
+        for _ in 0..2 {
+            sending(
+                ONE_SENDER_COALESCE_NAME,
+                receiver,
+                std::ptr::null_mut(),
+                |notification| {
+                    // SAFETY: live queue and notification this test owns.
+                    unsafe {
+                        enqueue_with_coalescing(
+                            queue,
+                            objc::sel::get(
+                                "enqueueNotification:postingStyle:coalesceMask:forModes:",
+                            ),
+                            notification,
+                            POST_ASAP,
+                            COALESCE_ON_SENDER,
+                            std::ptr::null_mut(),
+                        );
+                    }
+                },
+            );
+        }
+        objc::arc::finalize(receiver);
+    }
+
+    /// Two notifications posted by ONE dying sender during its single `-dealloc`
+    /// share one `SenderKey::Dying(id)` and coalesce under `COALESCE_ON_SENDER`.
+    #[test]
+    fn notifications_from_one_dying_sender_coalesce() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        // SAFETY: a private queue/center and live test objects.
+        unsafe {
+            let (queue, center) = queue_on_private_center();
+            ONE_SENDER_QUEUE.store(queue as usize, Ordering::SeqCst);
+            let sender_class = corefoundation::base::register(
+                c"RosemaryOneSenderDyingCoalesceSender",
+                None,
+                size_of::<usize>(),
+                false,
+            );
+            methods!(sender_class, {
+                "dealloc" => dealloc_enqueue_two_from_one_sender, c"v16@0:8";
+            });
+            let sender = objc::object::create_instance(sender_class, 0);
+            objc::arc::release(sender);
+
+            let state = queue_of(queue).expect("the queue");
+            assert_eq!(
+                state.entries.len(),
+                1,
+                "one dying sender's sends must coalesce"
+            );
+            assert!(matches!(state.entries[0].sender, SenderKey::Dying(_)));
+
+            objc::arc::release(queue);
+            objc::arc::release(center);
+        }
+    }
+
+    const REUSED_ADDR_NAME: &str = "RosemaryReusedAddressDyingNotification";
+    static REUSED_ADDR_QUEUE: AtomicUsize = AtomicUsize::new(0);
+    static REUSED_ADDR_IDS: std::sync::Mutex<Vec<(usize, u64)>> = std::sync::Mutex::new(Vec::new());
+
+    unsafe extern "C" fn dealloc_enqueue_reused_address(receiver: Id, _sel: Sel) {
+        let queue = REUSED_ADDR_QUEUE.load(Ordering::SeqCst) as Id;
+        sending(
+            REUSED_ADDR_NAME,
+            receiver,
+            std::ptr::null_mut(),
+            |notification| {
+                // SAFETY: live queue and notification this test owns.
+                unsafe {
+                    enqueue_with_coalescing(
+                        queue,
+                        objc::sel::get("enqueueNotification:postingStyle:coalesceMask:forModes:"),
+                        notification,
+                        POST_ASAP,
+                        COALESCE_ON_SENDER,
+                        std::ptr::null_mut(),
+                    );
+                }
+            },
+        );
+        REUSED_ADDR_IDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((receiver as usize, objc::arc::dying_id(receiver)));
+        objc::arc::finalize(receiver);
+    }
+
+    /// Two separate `-dealloc` lifetimes get two `Dying` keys, so their queued
+    /// notifications never coalesce. When the allocator happens to hand the same
+    /// address back (glibc, jemalloc) this is also the reused-address case, but
+    /// the assertions below do not depend on that: a distinct lifetime always
+    /// gets a fresh identity, so two addresses and one reused address both leave
+    /// two entries.
+    #[test]
+    fn reused_address_dying_senders_do_not_coalesce() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        REUSED_ADDR_IDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // SAFETY: a private queue/center and live test objects.
+        unsafe {
+            let (queue, center) = queue_on_private_center();
+            REUSED_ADDR_QUEUE.store(queue as usize, Ordering::SeqCst);
+            let sender_class = corefoundation::base::register(
+                c"RosemaryReusedAddressSender",
+                None,
+                size_of::<usize>(),
+                false,
+            );
+            methods!(sender_class, {
+                "dealloc" => dealloc_enqueue_reused_address, c"v16@0:8";
+            });
+            let first_sender = objc::object::create_instance(sender_class, 0);
+            objc::arc::release(first_sender);
+            let second_sender = objc::object::create_instance(sender_class, 0);
+            objc::arc::release(second_sender);
+
+            let ids = REUSED_ADDR_IDS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(ids.len(), 2, "both senders deallocated");
+            // A fresh dying id per dealloc lifetime, whether or not the address
+            // is reused - so this never depends on allocator behaviour.
+            let (first, second) = (ids[0].1, ids[1].1);
+            assert_ne!(first, second, "a fresh dying id per dealloc lifetime");
+            drop(ids);
+
+            let state = queue_of(queue).expect("the queue");
+            assert_eq!(
+                state.entries.len(),
+                2,
+                "distinct dying senders never coalesce"
+            );
+            assert_eq!(state.entries[0].sender, SenderKey::Dying(first));
+            assert_eq!(state.entries[1].sender, SenderKey::Dying(second));
+
+            objc::arc::release(queue);
+            objc::arc::release(center);
+        }
+    }
+
+    /// A notification whose raw sender is `address` and whose dying identity is
+    /// `dying`, built directly so a test need not make the allocator hand the
+    /// same address back twice. The fake pointer is never dereferenced: the
+    /// sender is unretained and the queue snapshots it on enqueue.
+    ///
+    /// # Safety
+    ///
+    /// `name` must be readable text and the returned notification released once.
+    unsafe fn dying_notification(name: &str, address: usize, dying: u64) -> Id {
+        // SAFETY: `Notification` is the layout `notification_class` registered,
+        // and every field is written before the object is used.
+        unsafe {
+            let n = corefoundation::base::allocate::<Notification>(notification_class());
+            (*n).name = crate::string::from_str(name);
+            (*n).object = std::sync::atomic::AtomicPtr::new(address as *mut c_void);
+            (*n).user_info = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+            (*n).object_retained = false;
+            (*n).user_info_retained = false;
+            (*n).owner_thread = None;
+            (*n).sender_key = SenderKey::Dying(dying);
+            n as Id
+        }
+    }
+
+    /// Distinct dying identities at the SAME raw sender address never coalesce,
+    /// whatever the allocator does. The third enqueue reuses the first identity,
+    /// so its coalescing into the first proves the mask compares the `SenderKey`
+    /// (identity), not the raw address.
+    #[test]
+    fn same_address_with_distinct_dying_identities_does_not_coalesce() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        // SAFETY: a private queue/center and notifications this test builds.
+        unsafe {
+            let (queue, center) = queue_on_private_center();
+            let address = 0x5A5A_0000usize;
+            let first = dying_notification(REUSED_ADDR_NAME, address, 1);
+            let second = dying_notification(REUSED_ADDR_NAME, address, 2);
+            let first_again = dying_notification(REUSED_ADDR_NAME, address, 1);
+            for notification in [first, second, first_again] {
+                enqueue_with_coalescing(
+                    queue,
+                    objc::sel::get("enqueueNotification:postingStyle:coalesceMask:forModes:"),
+                    notification,
+                    POST_ASAP,
+                    COALESCE_ON_SENDER,
+                    std::ptr::null_mut(),
+                );
+            }
+
+            let state = queue_of(queue).expect("the queue");
+            assert_eq!(
+                state.entries.len(),
+                2,
+                "two distinct dying identities stayed apart while the repeated one coalesced"
+            );
+            assert_eq!(state.entries[0].sender, SenderKey::Dying(2));
+            assert_eq!(state.entries[1].sender, SenderKey::Dying(1));
+
+            objc::arc::release(first);
+            objc::arc::release(second);
+            objc::arc::release(first_again);
+            objc::arc::release(queue);
+            objc::arc::release(center);
+        }
+    }
+
+    const NON_OWNER_SNAPSHOT_NAME: &str = "RosemaryNonOwnerSnapshotNotification";
+    static NON_OWNER_SNAPSHOT_OBJECT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    unsafe extern "C" fn dealloc_snapshot_from_other_thread(receiver: Id, _sel: Sel) {
+        sending(
+            NON_OWNER_SNAPSHOT_NAME,
+            receiver,
+            std::ptr::null_mut(),
+            |notification| {
+                let held = objc::arc::retain(notification) as usize;
+                let owned = std::thread::spawn(move || {
+                    let held = held as Id;
+                    // A non-owner thread must still snapshot the scoped
+                    // notification instead of retaining it.
+                    let snapshot = own_for_deferred(held);
+                    objc::arc::release(held);
+                    snapshot as usize
+                })
+                .join()
+                .expect("snapshot thread must not panic") as Id;
+                // Inspect the snapshot back on the owner thread, before
+                // `sending` clears the original.
+                let object = unsafe { object_of(owned) };
+                NON_OWNER_SNAPSHOT_OBJECT.store(object as usize, Ordering::SeqCst);
+                objc::arc::release(owned);
+            },
+        );
+        objc::arc::finalize(receiver);
+    }
+
+    /// Deferred sanitization reads ownership metadata, not the thread-filtered
+    /// accessors: a non-owner thread still snapshots a scoped `-dealloc`
+    /// notification, whose `-object` stays null when read on the owner thread.
+    #[test]
+    fn non_owner_thread_snapshots_a_scoped_dealloc_notification() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        NON_OWNER_SNAPSHOT_OBJECT.store(usize::MAX, Ordering::SeqCst);
+        let sender_class = corefoundation::base::register(
+            c"RosemaryNonOwnerSnapshotSender",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        methods!(sender_class, {
+            "dealloc" => dealloc_snapshot_from_other_thread, c"v16@0:8";
+        });
+        let sender = objc::object::create_instance(sender_class, 0);
+        objc::arc::release(sender);
+        assert_eq!(
+            NON_OWNER_SNAPSHOT_OBJECT.load(Ordering::SeqCst),
+            0,
+            "a non-owner thread must snapshot a scoped notification, not retain it"
+        );
+    }
+
+    const CROSS_THREAD_DEALLOC_NAME: &str = "RosemaryCrossThreadDeallocNotification";
+    static CROSS_THREAD_POSTER_OBJECT: AtomicUsize = AtomicUsize::new(0);
+    static CROSS_THREAD_OTHER_OBJECT: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static CROSS_THREAD_RETAINED: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn dealloc_posting_cross_thread(receiver: Id, _sel: Sel) {
+        post(CROSS_THREAD_DEALLOC_NAME, receiver, std::ptr::null_mut());
+        objc::arc::finalize(receiver);
+    }
+
+    unsafe extern "C" fn observe_cross_thread_dealloc(_receiver: Id, _sel: Sel, notification: Id) {
+        // SAFETY: `notification` is a live `NSNotification`; `-object` is `id (id, SEL)`.
+        let on_poster: Id = unsafe { objc::msg_send!(notification, objc::sel::get("object"); Id) };
+        CROSS_THREAD_POSTER_OBJECT.store(on_poster as usize, Ordering::SeqCst);
+        CROSS_THREAD_RETAINED.store(objc::arc::retain(notification) as usize, Ordering::SeqCst);
+        let held = objc::arc::retain(notification) as usize;
+        let on_other = std::thread::spawn(move || {
+            // SAFETY: `held` is retained for this thread; `-object` is `id (id, SEL)`.
+            let obj: Id = unsafe { objc::msg_send!(held as Id, objc::sel::get("object"); Id) };
+            objc::arc::release(held as Id);
+            obj as usize
+        })
+        .join()
+        .expect("reader thread must not panic");
+        CROSS_THREAD_OTHER_OBJECT.store(on_other, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn unretained_dealloc_object_is_null_on_other_threads() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        CROSS_THREAD_POSTER_OBJECT.store(0, Ordering::SeqCst);
+        CROSS_THREAD_OTHER_OBJECT.store(usize::MAX, Ordering::SeqCst);
+        CROSS_THREAD_RETAINED.store(0, Ordering::SeqCst);
+
+        let obs_class = corefoundation::base::register(
+            c"RosemaryCrossThreadDeallocObserver",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        methods!(obs_class, {
+            "heard:" => observe_cross_thread_dealloc, c"v24@0:8@16";
+        });
+        let obs = objc::object::create_instance(obs_class, 0);
+        let name_obj = crate::string::from_str(CROSS_THREAD_DEALLOC_NAME);
+        // SAFETY: `-addObserver:selector:name:object:` is `void (id, SEL, id, SEL, id, id)`.
+        unsafe {
+            add_observer(
+                default_center_object(),
+                objc::sel::get("addObserver:selector:name:object:"),
+                obs,
+                objc::sel::get("heard:"),
+                name_obj,
+                std::ptr::null_mut(),
+            );
+        }
+        objc::arc::release(name_obj);
+
+        let sender_class = corefoundation::base::register(
+            c"RosemaryCrossThreadDeallocSender",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        methods!(sender_class, {
+            "dealloc" => dealloc_posting_cross_thread, c"v16@0:8";
+        });
+        let sender = objc::object::create_instance(sender_class, 0);
+        let sender_addr = sender as usize;
+        objc::arc::release(sender);
+
+        assert_eq!(
+            CROSS_THREAD_POSTER_OBJECT.load(Ordering::SeqCst),
+            sender_addr
+        );
+        assert_eq!(CROSS_THREAD_OTHER_OBJECT.load(Ordering::SeqCst), 0);
+        let retained = CROSS_THREAD_RETAINED.load(Ordering::SeqCst) as Id;
+        assert!(!retained.is_null());
+        // SAFETY: `retained` is owned by this test until released below.
+        let after: Id = unsafe { objc::msg_send!(retained, objc::sel::get("object"); Id) };
+        assert!(after.is_null());
+        objc::arc::release(retained);
+        // SAFETY: `-removeObserver:` is `void (id, SEL, id)`.
+        unsafe {
+            remove_observer(
+                default_center_object(),
+                objc::sel::get("removeObserver:"),
+                obs,
+            );
+        }
+        objc::arc::release(obs);
+    }
+
+    const DYING_SUBCLASS_NAME: &str = "RosemaryDyingSubclassNotification";
+    static DYING_SUBCLASS_ADDR: AtomicUsize = AtomicUsize::new(0);
+    static DYING_SUBCLASS_SEEN_ADDR: AtomicUsize = AtomicUsize::new(0);
+    static DYING_SUBCLASS_SEEN_OBJ: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static DYING_SUBCLASS_RAN: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn dying_subclass_name(_receiver: Id, _sel: Sel) -> Id {
+        name_object(DYING_SUBCLASS_NAME) as Id
+    }
+
+    unsafe extern "C" fn dying_subclass_object(receiver: Id, _sel: Sel) -> Id {
+        receiver
+    }
+
+    unsafe extern "C" fn dying_subclass_dealloc(receiver: Id, _sel: Sel) {
+        // SAFETY: `postNotification:` accepts any `NSNotification` subclass.
+        unsafe {
+            post_notification(
+                default_center_object(),
+                objc::sel::get("postNotification:"),
+                receiver,
+            );
+        }
+        objc::arc::finalize(receiver);
+    }
+
+    unsafe extern "C" fn record_dying_subclass(_block: Id, notification: Id) {
+        DYING_SUBCLASS_SEEN_ADDR.store(notification as usize, Ordering::SeqCst);
+        // SAFETY: the deferred snapshot is a live `NSNotification`.
+        let obj: Id = unsafe { objc::msg_send!(notification, objc::sel::get("object"); Id) };
+        DYING_SUBCLASS_SEEN_OBJ.store(obj as usize, Ordering::SeqCst);
+        DYING_SUBCLASS_RAN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// An `NSNotification` subclass posting itself during `-dealloc` cannot be
+    /// retained by deferred delivery; `own_for_deferred` must snapshot it into
+    /// a fresh live notification instead of storing the dying pointer.
+    #[test]
+    fn deallocating_notification_subclass_snapshots_for_deferred_delivery() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        DYING_SUBCLASS_SEEN_ADDR.store(0, Ordering::SeqCst);
+        DYING_SUBCLASS_SEEN_OBJ.store(usize::MAX, Ordering::SeqCst);
+        DYING_SUBCLASS_RAN.store(0, Ordering::SeqCst);
+
+        let queue_cls = objc::class::lookup(c"NSOperationQueue").expect("NSOperationQueue");
+        // SAFETY: `+new` is `id (Class, SEL)`.
+        let queue = unsafe {
+            objc::msg_send!(objc::class::ptr(queue_cls) as Id, objc::sel::get("new"); Id)
+        };
+        // SAFETY: `-setSuspended:` takes a BOOL.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("setSuspended:"), 1u8 => u8 ; ())
+            );
+        }
+
+        let (token, _block) = add_block_observer(
+            DYING_SUBCLASS_NAME,
+            queue,
+            record_dying_subclass as *const c_void,
+        );
+
+        let sub_cls = corefoundation::base::register(
+            c"RosemaryDyingNotificationSubclass",
+            Some(notification_class()),
+            size_of::<usize>(),
+            false,
+        );
+        methods!(sub_cls, {
+            "name" => dying_subclass_name, c"@16@0:8";
+            "object" => dying_subclass_object, c"@16@0:8";
+            "userInfo" => subclass_nil, c"@16@0:8";
+            "dealloc" => dying_subclass_dealloc, c"v16@0:8";
+        });
+
+        let dying = objc::object::create_instance(sub_cls, 0);
+        DYING_SUBCLASS_ADDR.store(dying as usize, Ordering::SeqCst);
+        // Releasing runs `-dealloc`, posting `dying` to the suspended queue and
+        // then freeing `dying` before the queue resumes.
+        objc::arc::release(dying);
+
+        // SAFETY: resume and wait for the deferred delivery to run and drop.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("setSuspended:"), 0u8 => u8 ; ())
+            );
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("waitUntilAllOperationsAreFinished"); ())
+            );
+            remove_observer(
+                default_center_object(),
+                objc::sel::get("removeObserver:"),
+                token,
+            );
+        }
+        objc::arc::release(queue);
+
+        assert_eq!(DYING_SUBCLASS_RAN.load(Ordering::SeqCst), 1);
+        let seen = DYING_SUBCLASS_SEEN_ADDR.load(Ordering::SeqCst);
+        assert_ne!(seen, 0);
+        assert_ne!(
+            seen,
+            DYING_SUBCLASS_ADDR.load(Ordering::SeqCst),
+            "deferred delivery must receive a fresh snapshot, not the dying subclass"
+        );
+        assert_eq!(
+            DYING_SUBCLASS_SEEN_OBJ.load(Ordering::SeqCst),
+            0,
+            "the dying self-object must be cleared to nil in the snapshot"
+        );
+    }
+
+    const DYING_SUBCLASS_KEY_NAME: &str = "RosemaryDyingSubclassKeyNotification";
+    static DYING_SUBCLASS_KEY: std::sync::Mutex<Option<SenderKey>> = std::sync::Mutex::new(None);
+
+    unsafe extern "C" fn subclass_key_name(_receiver: Id, _sel: Sel) -> Id {
+        name_object(DYING_SUBCLASS_KEY_NAME) as Id
+    }
+
+    unsafe extern "C" fn subclass_key_object(receiver: Id, _sel: Sel) -> Id {
+        receiver
+    }
+
+    unsafe extern "C" fn subclass_key_dealloc(receiver: Id, _sel: Sel) {
+        *DYING_SUBCLASS_KEY.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(sender_key_of(receiver));
+        objc::arc::finalize(receiver);
+    }
+
+    /// A dying `NSNotification` subclass that answers `self` from `-object` is a
+    /// dying sender, not a live one, so its key is `Dying(id)` not `Live(addr)`.
+    #[test]
+    fn dying_subclass_sender_gets_a_dying_key_not_live() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        *DYING_SUBCLASS_KEY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let class = corefoundation::base::register(
+            c"RosemaryDyingSubclassKey",
+            Some(notification_class()),
+            size_of::<usize>(),
+            false,
+        );
+        methods!(class, {
+            "name" => subclass_key_name, c"@16@0:8";
+            "object" => subclass_key_object, c"@16@0:8";
+            "userInfo" => subclass_nil, c"@16@0:8";
+            "dealloc" => subclass_key_dealloc, c"v16@0:8";
+        });
+        let dying = objc::object::create_instance(class, 0);
+        let address = dying as usize;
+        objc::arc::release(dying);
+
+        let key = *DYING_SUBCLASS_KEY.lock().unwrap_or_else(|e| e.into_inner());
+        let key = key.expect("the dealloc recorded a sender key");
+        assert!(
+            matches!(key, SenderKey::Dying(_)),
+            "a dying subclass sender is Dying"
+        );
+        assert_ne!(
+            key,
+            SenderKey::Live(address),
+            "never Live for a dying sender"
+        );
+    }
+
+    const KEEPALIVE_NAME: &str = "RosemaryPostKeepAliveNotification";
+    static KEEPALIVE_NOTIFICATION: AtomicUsize = AtomicUsize::new(0);
+    static KEEPALIVE_SECOND_HEARD: AtomicUsize = AtomicUsize::new(0);
+    static KEEPALIVE_BLOCK_HEARD: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn release_notification_first(_receiver: Id, _sel: Sel, _notification: Id) {
+        // The last external strong owner: without the guard `post_notification`
+        // takes, this frees the notification in the middle of delivery.
+        let notification = KEEPALIVE_NOTIFICATION.swap(0, Ordering::SeqCst) as Id;
+        if !notification.is_null() {
+            objc::arc::release(notification);
+        }
+    }
+
+    unsafe extern "C" fn record_keepalive_second(_receiver: Id, _sel: Sel, notification: Id) {
+        // Readable only if the notification survived the first observer.
+        let text = unsafe { text_of(name_of(notification)) };
+        if text == KEEPALIVE_NAME {
+            KEEPALIVE_SECOND_HEARD.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    unsafe extern "C" fn record_keepalive_block(_block: Id, notification: Id) {
+        let text = unsafe { text_of(name_of(notification)) };
+        if text == KEEPALIVE_NAME {
+            KEEPALIVE_BLOCK_HEARD.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The first synchronous observer drops the notification's last external
+    /// owner; a second synchronous observer and a queued block observer must
+    /// still receive it without a use-after-free.
+    #[test]
+    fn post_keeps_a_borrowed_notification_alive_across_observers() {
+        crate::bootstrap();
+        let _pool = TestPool::new();
+        KEEPALIVE_NOTIFICATION.store(0, Ordering::SeqCst);
+        KEEPALIVE_SECOND_HEARD.store(0, Ordering::SeqCst);
+        KEEPALIVE_BLOCK_HEARD.store(0, Ordering::SeqCst);
+
+        let center = default_center_object();
+        let first_class = corefoundation::base::register(
+            c"RosemaryKeepAliveFirst",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        methods!(first_class, {
+            "heard:" => release_notification_first, c"v24@0:8@16";
+        });
+        let first = objc::object::create_instance(first_class, 0);
+        let second_class = corefoundation::base::register(
+            c"RosemaryKeepAliveSecond",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        methods!(second_class, {
+            "heard:" => record_keepalive_second, c"v24@0:8@16";
+        });
+        let second = objc::object::create_instance(second_class, 0);
+        let name_obj = crate::string::from_str(KEEPALIVE_NAME);
+        // SAFETY: `-addObserver:selector:name:object:` is
+        // `void (id, SEL, id, SEL, id, id)`; live center and observers.
+        unsafe {
+            add_observer(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                first,
+                objc::sel::get("heard:"),
+                name_obj,
+                std::ptr::null_mut(),
+            );
+            add_observer(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                second,
+                objc::sel::get("heard:"),
+                name_obj,
+                std::ptr::null_mut(),
+            );
+        }
+        objc::arc::release(name_obj);
+
+        let queue_cls = objc::class::lookup(c"NSOperationQueue").expect("NSOperationQueue");
+        // SAFETY: `+new` is `id (Class, SEL)`.
+        let queue = unsafe {
+            objc::msg_send!(objc::class::ptr(queue_cls) as Id, objc::sel::get("new"); Id)
+        };
+        // SAFETY: `-setSuspended:` takes a BOOL.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("setSuspended:"), 1u8 => u8 ; ())
+            );
+        }
+        let (token, _block) = add_block_observer(
+            KEEPALIVE_NAME,
+            queue,
+            record_keepalive_block as *const c_void,
+        );
+
+        // The notification's sole owner, which the first observer gives up.
+        let notification = build(
+            KEEPALIVE_NAME,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            false,
+        );
+        assert_eq!(objc::arc::retain_count(notification), 1);
+        KEEPALIVE_NOTIFICATION.store(notification as usize, Ordering::SeqCst);
+
+        // SAFETY: a live notification this test owns; it is released by the
+        // first observer during the post.
+        unsafe { post_notification(center, objc::sel::get("postNotification:"), notification) };
+
+        assert_eq!(KEEPALIVE_NOTIFICATION.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            KEEPALIVE_SECOND_HEARD.load(Ordering::SeqCst),
+            1,
+            "the second observer must still be sent a borrowed notification"
+        );
+
+        // SAFETY: resume and drain the queue so the deferred block runs.
+        unsafe {
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("setSuspended:"), 0u8 => u8 ; ())
+            );
+            darwin::call_as_darwin!(
+                objc::msg_send!(queue, objc::sel::get("waitUntilAllOperationsAreFinished"); ())
+            );
+            remove_observer(center, objc::sel::get("removeObserver:"), token);
+            remove_observer(center, objc::sel::get("removeObserver:"), first);
+            remove_observer(center, objc::sel::get("removeObserver:"), second);
+        }
+        objc::arc::release(queue);
+        assert_eq!(
+            KEEPALIVE_BLOCK_HEARD.load(Ordering::SeqCst),
+            1,
+            "the queued block must still be sent a borrowed notification"
+        );
     }
 }
