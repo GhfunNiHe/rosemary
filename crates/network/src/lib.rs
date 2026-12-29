@@ -18,6 +18,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod cfhost;
+pub mod cfhttp;
 
 use std::ffi::{CString, c_char, c_void};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -685,7 +686,7 @@ exports::exports! {
         "nw_retain" => nw_retain,
         "nw_release" => nw_release,
     }
-    groups { cfhost }
+    groups { cfhost, cfhttp }
 }
 
 #[cfg(test)]
