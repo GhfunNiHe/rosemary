@@ -30,6 +30,8 @@ pub mod cgevent;
 pub mod cgfont;
 pub mod cgpaint;
 pub mod cgpath;
+pub mod cgpdf;
+pub mod cgtransform;
 pub mod classes;
 mod collection;
 pub mod color;
@@ -395,9 +397,13 @@ exports::exports! {
         "CGRectOffset" => geometry::CGRectOffset,
         "CGRectIntegral" => geometry::CGRectIntegral,
         "CGRectIsEmpty" => geometry::CGRectIsEmpty,
-        "CGRectIsNull" => geometry::CGRectIsNull,
         "CGDisplayUsesForceToGray" => screen::CGDisplayUsesForceToGray,
         "CGRectIntersection" => geometry::CGRectIntersection,
+        "CGRectUnion" => geometry::CGRectUnion,
+        "CGRectIntersectsRect" => geometry::CGRectIntersectsRect,
+        "CGRectIsNull" => geometry::CGRectIsNull,
+        "CGRectIsInfinite" => geometry::CGRectIsInfinite,
+        "CGRectStandardize" => geometry::CGRectStandardize,
         "CGRectContainsPoint" => geometry::CGRectContainsPoint,
         "CGRectContainsRect" => geometry::CGRectContainsRect,
         "NSContainsRect" => geometry::NSContainsRect,
@@ -466,6 +472,7 @@ exports::exports! {
         launchservices,
         drawing,
         cgpath,
+        cgtransform,
         killring,
     }
 }
@@ -475,7 +482,9 @@ mod drawing {
         exports::exports! {
             functions {
                 "CGDataConsumerCreateWithCFData" => crate::graphics::CGDataConsumerCreateWithCFData,
+                "CGRectMakeWithDictionaryRepresentation" => crate::geometry::CGRectMakeWithDictionaryRepresentation,
             }
+            groups { crate::cgpdf }
         }
     }
 
@@ -517,8 +526,6 @@ pub fn ns_app_cell() -> u64 {
 // CoreGraphics exports these structures themselves, rather than pointers to
 // them. A guest loads their addresses from its GOT and copies the fields.
 static CG_AFFINE_TRANSFORM_IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-/// `{{-CGFLOAT_MAX / 2, -CGFLOAT_MAX / 2}, {CGFLOAT_MAX, CGFLOAT_MAX}}`.
-static CG_RECT_INFINITE: [f64; 4] = [f64::MAX / -2.0, f64::MAX / -2.0, f64::MAX, f64::MAX];
 
 pub fn data_symbols() -> Vec<(String, u64)> {
     bootstrap();
@@ -539,7 +546,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     ));
     out.push((
         "_CGRectInfinite".to_string(),
-        CG_RECT_INFINITE.as_ptr() as usize as u64,
+        geometry::CG_RECT_INFINITE_DATA.as_ptr() as usize as u64,
     ));
     let srgb = foundation::notification::name_object("kCGColorSpaceSRGB");
     out.push((
@@ -842,6 +849,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "UnclampedDelayTime",
     ),
     ("_kCGImagePropertyGIFHasGlobalColorMap", "HasGlobalColorMap"),
+    ("_kCGPDFContextMediaBox", "MediaBox"),
     (
         "_kCGDisplayShowDuplicateLowResolutionModes",
         "kCGDisplayShowDuplicateLowResolutionModes",

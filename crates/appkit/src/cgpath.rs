@@ -821,11 +821,254 @@ const NULL_RECT: NSRect = NSRect {
     },
 };
 
+/// `CGLineCap`.
+#[allow(dead_code, reason = "named for the ABI the default stands for")]
+const BUTT_CAP: i32 = 0;
+const ROUND_CAP: i32 = 1;
+const SQUARE_CAP: i32 = 2;
+
+/// `CGLineJoin`.
+#[allow(dead_code, reason = "named for the ABI the default stands for")]
+const MITER_JOIN: i32 = 0;
+const ROUND_JOIN: i32 = 1;
+const BEVEL_JOIN: i32 = 2;
+
+fn line_cap(cap: i32) -> tiny_skia::LineCap {
+    match cap {
+        ROUND_CAP => tiny_skia::LineCap::Round,
+        SQUARE_CAP => tiny_skia::LineCap::Square,
+        _ => tiny_skia::LineCap::Butt,
+    }
+}
+
+fn line_join(join: i32) -> tiny_skia::LineJoin {
+    match join {
+        ROUND_JOIN => tiny_skia::LineJoin::Round,
+        BEVEL_JOIN => tiny_skia::LineJoin::Bevel,
+        _ => tiny_skia::LineJoin::Miter,
+    }
+}
+
+/// `CGPathRef CGPathCreateCopyByStrokingPath(CGPathRef path, const
+/// CGAffineTransform *m, CGFloat lineWidth, CGLineCap cap, CGLineJoin join,
+/// CGFloat miterLimit)`.
+///
+/// The outline a stroke of the transformed path would fill, which is what a
+/// caller converts a stroke into a clip or a filled shape with.
+pub unsafe extern "C" fn CGPathCreateCopyByStrokingPath(
+    path: CFTypeRef,
+    m: *const CGAffineTransform,
+    line_width: f64,
+    cap: i32,
+    join: i32,
+    miter_limit: f64,
+) -> CFTypeRef {
+    let Some(source) = elements_of(path) else {
+        return std::ptr::null();
+    };
+    let mut transformed = Elements::default();
+    transformed.append(transform(m), source);
+    let line = crate::quartz::Line {
+        width: line_width.max(0.0),
+        cap: line_cap(cap),
+        join: line_join(join),
+        miter: miter_limit,
+        dash: None,
+    };
+    let Some(skia) = transformed.to_skia() else {
+        return std::ptr::null();
+    };
+    // SAFETY: a stroke style built here, and a path this call just made.
+    let Some(outline) = skia.stroke(&crate::quartz::stroke_style(&line), 1.0) else {
+        return std::ptr::null();
+    };
+    new_path(Elements::from_skia(&outline, IDENTITY))
+}
+
+/// `CGPathRef CGPathCreateCopyByDashingPath(CGPathRef path, const
+/// CGAffineTransform *m, CGFloat phase, const CGFloat *lengths, size_t count)`.
+///
+/// The transformed path cut into the dashes `lengths` describes, alternating on
+/// and off and starting `phase` into the pattern. Curves are sampled first: a
+/// dash boundary is a position along the path, not a control point.
+pub unsafe extern "C" fn CGPathCreateCopyByDashingPath(
+    path: CFTypeRef,
+    m: *const CGAffineTransform,
+    phase: f64,
+    lengths: *const f64,
+    count: usize,
+) -> CFTypeRef {
+    let Some(source) = elements_of(path) else {
+        return std::ptr::null();
+    };
+    let mut transformed = Elements::default();
+    transformed.append(transform(m), source);
+    // An empty or all-zero pattern is a solid line, which is what Quartz draws.
+    if lengths.is_null() || count == 0 {
+        return new_path(transformed);
+    }
+    // SAFETY: the caller supplies `count` lengths.
+    let pattern: Vec<f64> = unsafe { std::slice::from_raw_parts(lengths, count) }
+        .iter()
+        .map(|length| length.max(0.0))
+        .collect();
+    if pattern.iter().sum::<f64>() <= 0.0 {
+        return new_path(transformed);
+    }
+    let mut out = Elements::default();
+    for polyline in flatten(&transformed) {
+        dash_polyline(&polyline, &pattern, phase, &mut out);
+    }
+    new_path(out)
+}
+
+/// A path's elements as polylines, every curve sampled and every subpath
+/// ended, which is the form a dash pattern walks along.
+fn flatten(elements: &Elements) -> Vec<Vec<Point>> {
+    // A dash boundary is placed along the sampled curve, so this is how far it
+    // can be from the true one: a thousandth of a point at the curve's scale.
+    const SAMPLES: usize = 32;
+    let mut out: Vec<Vec<Point>> = Vec::new();
+    let mut current: Vec<Point> = Vec::new();
+    let mut pen = (0.0, 0.0);
+    let mut start = (0.0, 0.0);
+    for element in &elements.list {
+        match *element {
+            Element::Move(p) => {
+                flush(&mut out, &mut current);
+                current.push(p);
+                pen = p;
+                start = p;
+            }
+            Element::Line(p) => {
+                if current.is_empty() {
+                    current.push(pen);
+                }
+                current.push(p);
+                pen = p;
+            }
+            Element::Quad(c, p) => {
+                if current.is_empty() {
+                    current.push(pen);
+                }
+                for step in 1..=SAMPLES {
+                    current.push(quad_point(pen, c, p, step as f64 / SAMPLES as f64));
+                }
+                pen = p;
+            }
+            Element::Cubic(c1, c2, p) => {
+                if current.is_empty() {
+                    current.push(pen);
+                }
+                for step in 1..=SAMPLES {
+                    current.push(cubic_point(pen, c1, c2, p, step as f64 / SAMPLES as f64));
+                }
+                pen = p;
+            }
+            Element::Close => {
+                if !current.is_empty() {
+                    current.push(start);
+                    flush(&mut out, &mut current);
+                }
+                pen = start;
+            }
+        }
+    }
+    flush(&mut out, &mut current);
+    out
+}
+
+fn flush(out: &mut Vec<Vec<Point>>, current: &mut Vec<Point>) {
+    if current.len() > 1 {
+        out.push(std::mem::take(current));
+    } else {
+        current.clear();
+    }
+}
+
+fn quad_point(a: Point, c: Point, b: Point, t: f64) -> Point {
+    let u = 1.0 - t;
+    (
+        u * u * a.0 + 2.0 * u * t * c.0 + t * t * b.0,
+        u * u * a.1 + 2.0 * u * t * c.1 + t * t * b.1,
+    )
+}
+
+fn cubic_point(a: Point, c1: Point, c2: Point, b: Point, t: f64) -> Point {
+    let u = 1.0 - t;
+    let (u2, t2) = (u * u, t * t);
+    (
+        u2 * u * a.0 + 3.0 * u2 * t * c1.0 + 3.0 * u * t2 * c2.0 + t2 * t * b.0,
+        u2 * u * a.1 + 3.0 * u2 * t * c1.1 + 3.0 * u * t2 * c2.1 + t2 * t * b.1,
+    )
+}
+
+/// Cut one polyline into dashes, each subpath starting `phase` into the
+/// pattern as Quartz does, and append the on-parts to `out`.
+fn dash_polyline(points: &[Point], pattern: &[f64], phase: f64, out: &mut Elements) {
+    const EPSILON: f64 = 1e-9;
+    let total: f64 = pattern.iter().sum();
+    let mut phase = phase.rem_euclid(total);
+    let mut index = 0usize;
+    while pattern[index] > 0.0 && phase >= pattern[index] {
+        phase -= pattern[index];
+        index = (index + 1) % pattern.len();
+    }
+    let mut remaining = pattern[index] - phase;
+    let mut on = index.is_multiple_of(2);
+    let mut started = false;
+    for segment in points.windows(2) {
+        let (a, b) = (segment[0], segment[1]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length = dx.hypot(dy);
+        if length <= EPSILON {
+            continue;
+        }
+        let mut travelled = 0.0;
+        // A pattern of zero-length entries toggles without consuming, so the
+        // number of steps is bounded by the entries rather than by length.
+        let mut steps = 0usize;
+        while travelled < length - EPSILON && steps < pattern.len() * 1024 {
+            steps += 1;
+            let step = remaining.min(length - travelled);
+            let (from, to) = (travelled / length, (travelled + step) / length);
+            if on && step > EPSILON {
+                let begin = (a.0 + dx * from, a.1 + dy * from);
+                let end = (a.0 + dx * to, a.1 + dy * to);
+                if !started {
+                    out.move_to(IDENTITY, begin.0, begin.1);
+                    started = true;
+                }
+                out.line_to(IDENTITY, end.0, end.1);
+            }
+            travelled += step;
+            remaining -= step;
+            if remaining <= EPSILON {
+                let mut advanced = 0usize;
+                loop {
+                    index = (index + 1) % pattern.len();
+                    on = !on;
+                    advanced += 1;
+                    if pattern[index] > EPSILON || advanced >= pattern.len() {
+                        break;
+                    }
+                }
+                remaining = pattern[index];
+                if !on {
+                    started = false;
+                }
+            }
+        }
+    }
+}
+
 exports::exports! {
     functions {
         "CGPathCreateMutable" => CGPathCreateMutable,
         "CGPathCreateCopy" | "CGPathCreateMutableCopy" => CGPathCreateCopy,
         "CGPathCreateCopyByTransformingPath" | "CGPathCreateMutableCopyByTransformingPath" => CGPathCreateCopyByTransformingPath,
+        "CGPathCreateCopyByDashingPath" => CGPathCreateCopyByDashingPath,
+        "CGPathCreateCopyByStrokingPath" => CGPathCreateCopyByStrokingPath,
         "CGPathCreateWithRect" => CGPathCreateWithRect,
         "CGPathCreateWithEllipseInRect" => CGPathCreateWithEllipseInRect,
         "CGPathCreateWithRoundedRect" => CGPathCreateWithRoundedRect,
@@ -958,5 +1201,109 @@ mod tests {
         );
         let end = e.current.expect("a current point");
         assert!((end.0).abs() < 1e-9 && (end.1 - 10.0).abs() < 1e-9);
+    }
+
+    /// A dash pattern cuts a line into the on-parts, each a subpath of its own,
+    /// and the pattern starts where the phase says.
+    #[test]
+    fn a_dash_pattern_cuts_a_line_into_its_on_parts() {
+        crate::bootstrap();
+        // SAFETY: paths this test makes and releases.
+        unsafe {
+            let line = CGPathCreateMutable();
+            CGPathMoveToPoint(line, std::ptr::null(), 0.0, 0.0);
+            CGPathAddLineToPoint(line, std::ptr::null(), 10.0, 0.0);
+            let lengths = [2.0, 2.0];
+            let dashed = CGPathCreateCopyByDashingPath(
+                line,
+                std::ptr::null(),
+                0.0,
+                lengths.as_ptr(),
+                lengths.len(),
+            );
+            let ends: Vec<f64> = elements_of(dashed)
+                .expect("a path")
+                .list
+                .iter()
+                .filter_map(|element| match element {
+                    Element::Line(p) => Some(p.0),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ends.len(), 3, "{ends:?}");
+            assert!((ends[0] - 2.0).abs() < 1e-9);
+            assert!((ends[1] - 6.0).abs() < 1e-9);
+            assert!((ends[2] - 10.0).abs() < 1e-9);
+
+            let shifted = CGPathCreateCopyByDashingPath(
+                line,
+                std::ptr::null(),
+                1.0,
+                lengths.as_ptr(),
+                lengths.len(),
+            );
+            let shifted_ends: Vec<f64> = elements_of(shifted)
+                .expect("a path")
+                .list
+                .iter()
+                .filter_map(|element| match element {
+                    Element::Line(p) => Some(p.0),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(shifted_ends.len(), 3, "{shifted_ends:?}");
+            assert!((shifted_ends[0] - 1.0).abs() < 1e-9);
+            assert!((shifted_ends[1] - 5.0).abs() < 1e-9);
+            assert!((shifted_ends[2] - 9.0).abs() < 1e-9);
+            CGPathRelease(shifted);
+            CGPathRelease(dashed);
+            CGPathRelease(line);
+        }
+    }
+
+    /// An empty pattern is a solid line, not an empty path.
+    #[test]
+    fn an_empty_dash_pattern_leaves_the_line_whole() {
+        crate::bootstrap();
+        // SAFETY: paths this test makes and releases.
+        unsafe {
+            let line = CGPathCreateMutable();
+            CGPathMoveToPoint(line, std::ptr::null(), 0.0, 0.0);
+            CGPathAddLineToPoint(line, std::ptr::null(), 10.0, 0.0);
+            let solid =
+                CGPathCreateCopyByDashingPath(line, std::ptr::null(), 0.0, std::ptr::null(), 0);
+            let bounds = CGPathGetPathBoundingBox(solid);
+            assert!((bounds.size.width - 10.0).abs() < 1e-9);
+            assert!((bounds.size.height).abs() < 1e-9);
+            CGPathRelease(solid);
+            CGPathRelease(line);
+        }
+    }
+
+    /// Stroking a line gives the rectangle its width and caps describe.
+    #[test]
+    fn stroking_a_line_is_as_wide_as_the_line() {
+        crate::bootstrap();
+        // SAFETY: paths this test makes and releases.
+        unsafe {
+            let line = CGPathCreateMutable();
+            CGPathMoveToPoint(line, std::ptr::null(), 0.0, 0.0);
+            CGPathAddLineToPoint(line, std::ptr::null(), 10.0, 0.0);
+            let outline = CGPathCreateCopyByStrokingPath(
+                line,
+                std::ptr::null(),
+                2.0,
+                BUTT_CAP,
+                MITER_JOIN,
+                10.0,
+            );
+            assert!(!outline.is_null());
+            let bounds = CGPathGetPathBoundingBox(outline);
+            assert!((bounds.origin.x).abs() < 0.01);
+            assert!((bounds.size.width - 10.0).abs() < 0.01, "{bounds:?}");
+            assert!((bounds.size.height - 2.0).abs() < 0.01, "{bounds:?}");
+            CGPathRelease(outline);
+            CGPathRelease(line);
+        }
     }
 }
