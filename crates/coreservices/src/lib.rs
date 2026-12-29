@@ -9,6 +9,7 @@ pub mod events;
 pub mod files;
 pub mod fixmath;
 pub mod icons;
+pub mod identity;
 pub mod launch;
 pub mod multiprocessing;
 pub mod process;
@@ -23,6 +24,7 @@ exports::group! {
     files,
     fixmath,
     icons,
+    identity,
     launch,
     multiprocessing,
     process,
