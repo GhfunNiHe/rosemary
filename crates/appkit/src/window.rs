@@ -125,12 +125,47 @@ pub struct Window {
     close_button: Option<(NSPoint, CGFloat)>,
     /// `-titlebarAccessoryViewControllers`, an owned mutable array or null.
     accessories: Id,
+    /// Incremented whenever `accessories` changes so an outer `layout_titlebar`
+    /// abandons stale layout state after a reentrant add/remove.
+    accessories_epoch: u64,
+    /// Incremented on every `layout_titlebar` entry so a reentrant resize
+    /// supersedes an outer layout pass before it writes stale frames.
+    layout_epoch: u64,
+    /// Active nesting depth and pending target size for `layout_titlebar` so
+    /// reentrant resizes reconcile cleanly after outer `-setFrame:` unwinds.
+    layout_depth: usize,
+    layout_active_size: Option<NSSize>,
+    layout_active_accessories_epoch: u64,
+    layout_active_content_view: Id,
+    layout_pending_size: Option<NSSize>,
+    layout_retry_scheduled: bool,
+    layout_retry_count: usize,
+    deferred_fullscreen_layout: DeferredFullscreenLayout,
+    /// Incremented on every `recalculateKeyViewLoop` entry so a nested pass
+    /// supersedes an outer pass before it overwrites newer links.
+    key_loop_epoch: u64,
+    /// Active nesting depth of `recalculateKeyViewLoop`, used to run one
+    /// reconciling pass after a nested `-setNextKeyView:` override unwinds.
+    key_loop_depth: usize,
+    key_loop_dirty: bool,
+    /// Responder currently inside `-resignFirstResponder` for this window,
+    /// preventing recursive resignation when an override redirects via
+    /// `-makeFirstResponder:`.
+    resigning_first_responder: Id,
     /// `-frameAutosaveName`, an owned copy, or null for none.
     autosave_name: Id,
     restoring_frame: bool,
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Window>();
+
+#[derive(Clone, Copy, Default)]
+struct DeferredFullscreenLayout {
+    pending: bool,
+    post_resize: bool,
+    post_move: bool,
+    completion_notice: Option<&'static str>,
+}
 
 /// The notification names a window posts.
 ///
@@ -268,54 +303,198 @@ fn takes_key(receiver: Id, want: Presentation) -> bool {
     want != Presentation::Tooltip && crate::event::answers(receiver, "canBecomeKeyWindow")
 }
 
+/// Holds one reference to a live object across guest callbacks.
+struct Retained(Id);
+
+impl Retained {
+    fn new(object: Id) -> Option<Self> {
+        if object.is_null() {
+            return None;
+        }
+        // SAFETY: `object` is a live or deallocating object from this crate.
+        unsafe { objc::arc::retain_if_alive(object) }.map(Self)
+    }
+
+    /// Adopt an already-retained (`+1`) reference, such as from `load_weak_retained`.
+    fn adopt(object: Id) -> Option<Self> {
+        (!object.is_null()).then_some(Self(object))
+    }
+
+    fn id(&self) -> Id {
+        self.0
+    }
+
+    fn into_raw(self) -> Id {
+        let id = self.0;
+        std::mem::forget(self);
+        id
+    }
+}
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        objc::arc::release(self.0);
+    }
+}
+
+fn load_first_responder(receiver: Id) -> Option<Retained> {
+    Retained::adopt(objc::arc::load_weak_retained(
+        &mut window_of(receiver).first_responder,
+    ))
+}
+
+fn load_initial_first_responder(receiver: Id) -> Option<Retained> {
+    Retained::adopt(objc::arc::load_weak_retained(
+        &mut window_of(receiver).initial_first_responder,
+    ))
+}
+
+fn still_key_valid(window: Id, leaving: &[Id]) -> bool {
+    !leaving.contains(&window)
+        && is_shown(window)
+        && !window_of(window).sdl.is_null()
+        && presentation(window_of(window)) != Presentation::Tooltip
+}
+
+fn key_eligible_held(held: &Retained, leaving: &[Id]) -> bool {
+    let window = held.id();
+    if leaving.contains(&window) || !is_shown(window) {
+        return false;
+    }
+    let want = presentation(window_of(window));
+    if !takes_key(window, want) {
+        return false;
+    }
+    // Revalidate after overridable `-canBecomeKeyWindow`, including
+    // presentation changes that turn the window into a tooltip.
+    still_key_valid(window, leaving)
+}
+
 /// The window AppKit makes key when the key window goes: the main window,
 /// else the frontmost one that can become key.
-fn key_after(leaving: &[Id]) -> Id {
-    let eligible = |window: Id| {
-        !window.is_null()
-            && !leaving.contains(&window)
-            && is_shown(window)
-            && takes_key(window, presentation(window_of(window)))
-    };
-    let main = crate::event::main_window();
-    if eligible(main) {
-        return main;
+fn key_after(leaving: &[Id]) -> Option<Retained> {
+    // Snapshot and retain every live window under the registry lock before
+    // invoking any overridable callback, and pick the main window from that
+    // protected snapshot so `retain_if_alive` never runs outside the lock.
+    let mut candidates: Vec<Retained> = all_retained().into_iter().map(|(w, _)| w).collect();
+    let main_id = crate::event::main_window();
+    if let Some(pos) = candidates.iter().position(|w| w.id() == main_id) {
+        let main = candidates.swap_remove(pos);
+        if key_eligible_held(&main, leaving) {
+            return Some(main);
+        }
     }
-    all()
+    // Keep all approved candidates retained and compare their live stacking
+    // orders on every step so cyclic reordering inside `-canBecomeKeyWindow`
+    // (e.g. A raises B, B raises C, C raises A) still selects the frontmost
+    // eligible window.
+    let mut approved: Vec<Retained> = Vec::new();
+    while !candidates.is_empty() {
+        let best = candidates
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, w)| window_of(w.id()).ordered)
+            .map(|(idx, _)| idx)
+            .unwrap();
+        let best_ordered = window_of(candidates[best].id()).ordered;
+        if let Some(best_approved) = approved
+            .iter()
+            .filter(|w| still_key_valid(w.id(), leaving))
+            .map(|w| window_of(w.id()).ordered)
+            .max()
+            && best_ordered <= best_approved
+        {
+            break;
+        }
+        let candidate = candidates.swap_remove(best);
+        if key_eligible_held(&candidate, leaving) {
+            approved.push(candidate);
+        }
+    }
+    approved
         .into_iter()
-        .filter(|window| eligible(*window))
-        .max_by_key(|window| window_of(*window).ordered)
-        .unwrap_or(std::ptr::null_mut())
+        .filter(|w| still_key_valid(w.id(), leaving))
+        .max_by_key(|w| window_of(w.id()).ordered)
 }
 
 /// Make the window after `leaving` key, once a key popup among them is gone.
 // FIXME (ACCURACY): AppKit does this for every key window. When a toplevel
 // goes, the host picks the window it focuses next.
 fn hand_key_on(leaving: &[Id]) {
-    let next = key_after(leaving);
-    if next.is_null() {
+    // Skip automatic handoff if a resignation callback already established a
+    // replacement key window.
+    if !key_window().is_null() || !crate::event::announced_key().is_null() {
         return;
     }
-    let _held = objc::arc::Held::new(next);
+    let key_epoch = crate::event::key_epoch();
+    let main_epoch = crate::event::main_epoch();
+    let focus_epoch = crate::event::focus_epoch();
+    let Some(next) = key_after(leaving) else {
+        return;
+    };
+    // A candidate's `-canBecomeKeyWindow` callback (or another candidate's
+    // deallocation when `key_after` drops non-winners) may have changed key,
+    // processed a host focus transition, or ordered out the selected winner.
+    if crate::event::key_epoch() != key_epoch
+        || crate::event::focus_epoch() != focus_epoch
+        || !still_key_valid(next.id(), leaving)
+    {
+        return;
+    }
+    let next_id = next.id();
     // An inactive program's key window is announced once it is active again,
     // and raising one then would take the focus from another program.
     if !has_host_focus() {
-        store_key(next);
+        store_key(next_id);
         return;
     }
-    become_key(next);
+    become_key_verified(next_id, key_epoch, main_epoch, focus_epoch);
     // The host's keyboard has to follow, or keys keep arriving at the
-    // toplevel under the popup that went.
-    let host = toplevel_under(window_of(next).sdl);
-    if sdl3::video::window_flags(host) & sdl3::video::flags::INPUT_FOCUS == 0 {
+    // toplevel under the popup that went; recheck state after callbacks.
+    if key_window() != next_id || !is_shown(next_id) {
+        return;
+    }
+    let sdl = window_of(next_id).sdl;
+    if sdl.is_null() {
+        return;
+    }
+    let host = toplevel_under(sdl);
+    if !host.is_null() && sdl3::video::window_flags(host) & sdl3::video::flags::INPUT_FOCUS == 0 {
         sdl3::video::raise_window(host);
     }
 }
 
-/// `receiver` becomes the key window, and is announced as it.
-fn become_key(receiver: Id) {
+/// `receiver` becomes the key window after its caller already checked
+/// `takes_key`, without running `-canBecomeKeyWindow` a second time.
+///
+/// Publishing `KEY` is deferred until `event::announce_key_verified` finishes
+/// eligibility callbacks and commits `ANNOUNCED`, so `KEY` and `ANNOUNCED`
+/// cannot diverge during reentrant `-canBecomeMainWindow` overrides.
+fn become_key_verified(receiver: Id, key_epoch: u64, main_epoch: u64, focus_epoch: u64) {
+    if crate::event::key_epoch() != key_epoch
+        || crate::event::focus_epoch() != focus_epoch
+        || presentation(window_of(receiver)) == Presentation::Tooltip
+    {
+        return;
+    }
+    crate::event::announce_key_verified(receiver, key_epoch, main_epoch, focus_epoch);
+}
+
+/// Whether `receiver` currently presents as a non-activating tooltip.
+pub(crate) fn is_tooltip(receiver: Id) -> bool {
+    !receiver.is_null() && presentation(window_of(receiver)) == Presentation::Tooltip
+}
+
+/// Clear `KEY` only if it still names `receiver`.
+pub(crate) fn clear_key_if(receiver: Id) {
+    if !receiver.is_null() && crate::event::forget(&KEY, receiver) {
+        follow_keys_with_text_input(receiver);
+    }
+}
+
+/// Publish `receiver` as the recorded key window when `event` commits it.
+pub(crate) fn commit_key(receiver: Id) {
     store_key(receiver);
-    crate::event::announce_key(receiver);
 }
 
 /// Record `receiver` as the key window. The host input method of a toplevel
@@ -363,20 +542,46 @@ pub fn has_host_focus() -> bool {
 /// toplevel by focusing it; a popup it never focuses, and a toplevel already
 /// focused under a key popup it does not focus again.
 pub fn mouse_down(receiver: Id, view: Id) {
-    let window = window_of(receiver);
-    if window.sdl.is_null()
+    let Some(_held_window) = Retained::new(receiver) else {
+        return;
+    };
+    let _held_view = Retained::new(view);
+    let (sdl, want) = {
+        let window = window_of(receiver);
+        (window.sdl, presentation(window))
+    };
+    if sdl.is_null()
         || key_window() == receiver
-        || (presentation_of_sdl(window.sdl) == Presentation::Toplevel
-            && key_target(receiver) == receiver)
-        || !takes_key(receiver, presentation(window))
+        || (presentation_of_sdl(sdl) == Presentation::Toplevel && key_target(receiver) == receiver)
     {
         return;
     }
-    let needed = !view.is_null() && crate::event::answers(view, "needsPanelToBecomeKey");
-    if window.becomes_key_only_if_needed != 0 && !needed {
+    let key_epoch = crate::event::key_epoch();
+    let main_epoch = crate::event::main_epoch();
+    let focus_epoch = crate::event::focus_epoch();
+    if !takes_key(receiver, want)
+        || crate::event::key_epoch() != key_epoch
+        || crate::event::focus_epoch() != focus_epoch
+    {
         return;
     }
-    become_key(receiver);
+    let needed = _held_view
+        .as_ref()
+        .is_some_and(|held| crate::event::answers(held.id(), "needsPanelToBecomeKey"));
+    if crate::event::key_epoch() != key_epoch || crate::event::focus_epoch() != focus_epoch {
+        return;
+    }
+    {
+        let window = window_of(receiver);
+        if window.sdl.is_null()
+            || window.shown == 0
+            || key_window() == receiver
+            || (window.becomes_key_only_if_needed != 0 && !needed)
+        {
+            return;
+        }
+    }
+    become_key_verified(receiver, key_epoch, main_epoch, focus_epoch);
 }
 
 /// The toplevel a popup hangs off, through any popups between.
@@ -745,8 +950,13 @@ pub fn sdl_windows() -> Vec<sdl3::Window> {
         .collect()
 }
 
-/// The last value handed to [`Window::ordered`].
-static ORDERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The last front-most and back-most values handed to [`Window::ordered`].
+/// Starting at `1 << 32` lets `orderFront:` climb upward and `orderBack:`
+/// descend downward without colliding or wrapping.
+const ORDER_MIDPOINT: u64 = 1 << 32;
+static ORDERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(ORDER_MIDPOINT);
+static ORDERED_BACK: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(ORDER_MIDPOINT);
 
 /// Every shown window, frontmost first.
 pub(crate) fn front_to_back() -> Vec<Id> {
@@ -778,6 +988,20 @@ pub fn all() -> Vec<Id> {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(_, object)| *object as Id)
+        .collect()
+}
+
+/// Snapshot and retain every live window under the registry lock so concurrent
+/// deallocation cannot retire a candidate's storage before `retain_if_alive`.
+fn all_retained() -> Vec<(Retained, u64)> {
+    let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    windows
+        .iter()
+        .filter_map(|(_, object)| {
+            let held = Retained::new(*object as Id)?;
+            let ordered = window_of(held.id()).ordered;
+            Some((held, ordered))
+        })
         .collect()
 }
 
@@ -820,17 +1044,17 @@ pub fn content_view_of(object: Id) -> Id {
 
 fn send_view(receiver: Id, sel: &str, argument: Id) {
     // SAFETY: `void (id, SEL, id)`, which every selector this is used with is.
-    unsafe {
+    darwin::call_as_darwin!(unsafe {
         objc::msg_send!(receiver, objc::sel::get(sel), argument => Id; ());
-    }
+    });
 }
 
 fn send_frame(receiver: Id, frame: NSRect) {
     // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
-    unsafe {
+    darwin::call_as_darwin!(unsafe {
         let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
         f(receiver, objc::sel::get("setFrame:"), frame);
-    }
+    });
 }
 
 /// The accessory controllers of a window, in order.
@@ -845,30 +1069,36 @@ fn accessories_of(object: Id) -> Vec<Id> {
 /// The controller's view, loading it if need be.
 fn accessory_view(controller: Id) -> Id {
     // SAFETY: an `NSViewController`, sent `-view`.
-    unsafe { objc::msg_send!(controller, objc::sel::get("view"); Id) }
+    darwin::call_as_darwin!(unsafe { objc::msg_send!(controller, objc::sel::get("view"); Id) })
 }
 
 /// Give the window its frame view, of the class `+frameViewClassForStyleMask:`
 /// names: a toolkit overrides that to swizzle the class's titlebar methods,
 /// as Gecko does to move the window buttons.
 fn install_frame_view(receiver: Id) {
-    let window = window_of(receiver);
-    if !window.frame_view.is_null() {
+    let Some(_held_window) = Retained::new(receiver) else {
         return;
-    }
+    };
+    let style_mask = {
+        let window = window_of(receiver);
+        if !window.frame_view.is_null() {
+            return;
+        }
+        window.style_mask
+    };
     // SAFETY: an object this runtime allocated.
     let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
         return;
     };
     // SAFETY: `+frameViewClassForStyleMask:` is `Class (Class, SEL, NSUInteger)`
     // and `-initWithFrame:` is `id (id, SEL, NSRect)`.
-    let frame_view = unsafe {
+    let frame_view = darwin::call_as_darwin!(unsafe {
         let class_for: unsafe extern "C" fn(Id, Sel, usize) -> *const objc::class::Class =
             std::mem::transmute(objc::msg::entry());
         let view_class = class_for(
             class as *const objc::class::Class as Id,
             objc::sel::get("frameViewClassForStyleMask:"),
-            window.style_mask,
+            style_mask,
         );
         let Some(view_class) = view_class.as_ref() else {
             return;
@@ -880,16 +1110,26 @@ fn install_frame_view(receiver: Id) {
             objc::sel::get("initWithFrame:"),
             NSRect::default(),
         )
-    };
+    });
     if frame_view.is_null() {
         return;
     }
-    window.frame_view = frame_view;
-    if !window.content_view.is_null() {
-        send_view(frame_view, "addSubview:", window.content_view);
+    let content_view = {
+        let window = window_of(receiver);
+        if !window.frame_view.is_null() {
+            objc::arc::release(frame_view);
+            return;
+        }
+        window.frame_view = frame_view;
+        Retained::new(window.content_view)
+    };
+    if let Some(content_view) = content_view {
+        send_view(frame_view, "addSubview:", content_view.id());
     }
-    // SAFETY: a view of this crate's, now this window's root.
-    unsafe { crate::view::set_window(frame_view, receiver) };
+    if window_of(receiver).frame_view == frame_view {
+        // SAFETY: a view of this crate's, now this window's root.
+        unsafe { crate::view::set_window(frame_view, receiver) };
+    }
 }
 
 /// `+[NSWindow frameViewClassForStyleMask:]`.
@@ -997,32 +1237,68 @@ unsafe extern "C" fn tile_titlebar(receiver: Id, _sel: Sel, _redisplay: u8) {
 /// FIXME (ACCURACY): an accessory placed at the titlebar's leading or
 /// trailing edge goes under it with the rest, since the titlebar here is not
 /// made of views it could join.
-fn layout_titlebar(object: Id, size: NSSize) {
-    let window = window_of(object);
-    if window.frame_view.is_null() {
-        return;
+struct LayoutDepthGuard(Id);
+
+impl Drop for LayoutDepthGuard {
+    fn drop(&mut self) {
+        let window = window_of(self.0);
+        window.layout_depth = window.layout_depth.saturating_sub(1);
+        if window.layout_depth == 0 {
+            window.layout_active_size = None;
+            window.layout_active_content_view = std::ptr::null_mut();
+        }
     }
+}
+
+fn layout_titlebar_once(object: Id, size: NSSize, layout_epoch: u64, accessories_epoch: u64) {
+    let Some(frame_view) = Retained::new(window_of(object).frame_view) else {
+        return;
+    };
+    let stale = || {
+        let window = window_of(object);
+        window.layout_epoch != layout_epoch || window.accessories_epoch != accessories_epoch
+    };
     send_frame(
-        window.frame_view,
+        frame_view.id(),
         NSRect {
             origin: NSPoint::default(),
             size,
         },
     );
+    if stale() {
+        return;
+    }
     let mut top = size.height;
-    for controller in accessories_of(object) {
-        let view = accessory_view(controller);
-        if view.is_null() || crate::props::integer(controller, "hidden") != 0 {
+    // Retain every controller up front before invoking any `-view` or
+    // `-setFrame:` callback that could remove and free a later controller.
+    let controllers: Vec<Retained> = accessories_of(object)
+        .into_iter()
+        .filter_map(Retained::new)
+        .collect();
+    for controller in controllers {
+        if stale() {
+            return;
+        }
+        let pool = objc::arc::pool_push();
+        let view = Retained::new(accessory_view(controller.id()));
+        objc::arc::pool_pop(pool);
+        if stale() {
+            return;
+        }
+        let Some(view) = view else {
+            continue;
+        };
+        if crate::props::integer(controller.id(), "hidden") != 0 {
             continue;
         }
-        let height = match crate::layout::own_size(view)[1] {
+        let height = match crate::layout::own_size(view.id())[1] {
             (Some(exact), _) => exact,
-            (None, Some(least)) => least.max(crate::view::frame_of(view).size.height),
-            (None, None) => crate::view::frame_of(view).size.height,
+            (None, Some(least)) => least.max(crate::view::frame_of(view.id()).size.height),
+            (None, None) => crate::view::frame_of(view.id()).size.height,
         };
         top -= height;
         send_frame(
-            view,
+            view.id(),
             NSRect {
                 origin: NSPoint { x: 0.0, y: top },
                 size: NSSize {
@@ -1031,10 +1307,16 @@ fn layout_titlebar(object: Id, size: NSSize) {
                 },
             },
         );
+        if stale() {
+            return;
+        }
     }
-    if !window.content_view.is_null() {
+    if stale() {
+        return;
+    }
+    if let Some(content_view) = Retained::new(window_of(object).content_view) {
         send_frame(
-            window.content_view,
+            content_view.id(),
             NSRect {
                 origin: NSPoint::default(),
                 size: NSSize {
@@ -1044,6 +1326,187 @@ fn layout_titlebar(object: Id, size: NSSize) {
             },
         );
     }
+}
+
+unsafe extern "C" fn resume_pending_titlebar_layout(ctx: *mut c_void) {
+    let pool = objc::arc::pool_push();
+    let object = ctx as Id;
+    let pending = {
+        let window = window_of(object);
+        window.layout_retry_scheduled = false;
+        window.layout_pending_size
+    };
+    if let Some(size) = pending {
+        layout_titlebar_inner(object, size, true);
+    }
+    objc::arc::release(object);
+    objc::arc::pool_pop(pool);
+}
+
+/// Called when an accessory's `-setHidden:` changes so an in-progress titlebar
+/// layout pass cannot coalesce away the visibility update.
+pub(crate) fn accessory_visibility_changed(receiver: Id) {
+    if receiver.is_null() {
+        return;
+    }
+    let window = window_of(receiver);
+    window.accessories_epoch = window.accessories_epoch.wrapping_add(1);
+    fit_content_view(receiver);
+}
+
+fn layout_titlebar(object: Id, size: NSSize) {
+    layout_titlebar_inner(object, size, false);
+}
+
+fn layout_titlebar_inner(object: Id, size: NSSize, is_retry: bool) {
+    const MAX_LAYOUT_PASSES: usize = 32;
+    const MAX_LAYOUT_RETRIES: usize = 4;
+    let Some(_held) = Retained::new(object) else {
+        return;
+    };
+    {
+        let window = window_of(object);
+        if window.layout_depth > 0 {
+            // Coalesce redundant same-size requests while the active pass is
+            // already laying out this exact size, accessory list, and content
+            // view so a nested callback cannot starve `content_view` layout.
+            if window.layout_active_size == Some(size)
+                && window.accessories_epoch == window.layout_active_accessories_epoch
+                && window.content_view == window.layout_active_content_view
+                && window.layout_pending_size.is_none()
+            {
+                return;
+            }
+            // Defer nested layout requests until the outer `-setFrame:`
+            // unwinds so stale `super` forwarding cannot overwrite the newer
+            // size and deep recursion cannot occur.
+            window.layout_pending_size = Some(size);
+            window.layout_epoch = window.layout_epoch.wrapping_add(1);
+            return;
+        }
+        window.layout_depth = 1;
+        if !is_retry {
+            window.layout_retry_count = 0;
+        }
+    }
+    let mut converged = false;
+    let mut schedule_retry = false;
+    {
+        let _depth_guard = LayoutDepthGuard(object);
+        let mut target_size = size;
+        for _ in 0..MAX_LAYOUT_PASSES {
+            let (layout_epoch, accessories_epoch, content_view_before) = {
+                let window = window_of(object);
+                window.layout_epoch = window.layout_epoch.wrapping_add(1);
+                window.layout_active_size = Some(target_size);
+                window.layout_active_accessories_epoch = window.accessories_epoch;
+                window.layout_active_content_view = window.content_view;
+                window.layout_pending_size = None;
+                (
+                    window.layout_epoch,
+                    window.accessories_epoch,
+                    window.content_view,
+                )
+            };
+            layout_titlebar_once(object, target_size, layout_epoch, accessories_epoch);
+            let next = {
+                let window = window_of(object);
+                if let Some(pending) = window.layout_pending_size {
+                    Some(pending)
+                } else if window.accessories_epoch != accessories_epoch
+                    || window.layout_epoch != layout_epoch
+                    || window.content_view != content_view_before
+                {
+                    Some(target_size)
+                } else {
+                    None
+                }
+            };
+            match next {
+                Some(next_size) => target_size = next_size,
+                None => {
+                    converged = true;
+                    break;
+                }
+            }
+        }
+        if converged {
+            window_of(object).layout_retry_count = 0;
+        } else {
+            // Preserve the outstanding target size at the pass cap and schedule
+            // a bounded main-queue continuation unless superseded.
+            let window = window_of(object);
+            if window.layout_pending_size.is_none() {
+                window.layout_pending_size = Some(target_size);
+            }
+            if !window.layout_retry_scheduled && window.layout_retry_count < MAX_LAYOUT_RETRIES {
+                window.layout_retry_scheduled = true;
+                window.layout_retry_count += 1;
+                schedule_retry = true;
+            }
+        }
+    }
+    if schedule_retry {
+        let context = objc::arc::retain(object) as u64;
+        let function = resume_pending_titlebar_layout as *const () as u64;
+        // SAFETY: `context` is released inside `resume_pending_titlebar_layout`.
+        unsafe {
+            darwin::dispatch::queue::async_f(
+                darwin::dispatch::queue::main_queue(),
+                context,
+                function,
+            );
+        }
+    }
+    if converged {
+        let deferred = std::mem::take(&mut window_of(object).deferred_fullscreen_layout);
+        if deferred.pending {
+            finish_fullscreen_frame_notifications(object, deferred.post_resize, deferred.post_move);
+            if let Some(notice) = deferred.completion_notice {
+                crate::event::post_for(object, notice);
+            }
+        }
+    }
+}
+
+/// Check whether `view` is currently owned by any active titlebar accessory of
+/// `receiver` (excluding `skip_controller`). Retries up to 16 times if an
+/// unrelated accessory mutation happens mid-scan. Returns `None` if the list
+/// never stabilized.
+fn view_owned_by_any_accessory(
+    receiver: Id,
+    view: Id,
+    skip_controller: Option<Id>,
+) -> Option<bool> {
+    for _ in 0..16 {
+        let scan_epoch = window_of(receiver).accessories_epoch;
+        let others: Vec<Retained> = accessories_of(receiver)
+            .into_iter()
+            .filter(|&other| Some(other) != skip_controller)
+            .filter_map(Retained::new)
+            .collect();
+        let mut mutated = false;
+        for other in others {
+            if window_of(receiver).accessories_epoch != scan_epoch {
+                mutated = true;
+                break;
+            }
+            let p = objc::arc::pool_push();
+            let other_view = accessory_view(other.id());
+            objc::arc::pool_pop(p);
+            if window_of(receiver).accessories_epoch != scan_epoch {
+                mutated = true;
+                break;
+            }
+            if other_view == view {
+                return Some(true);
+            }
+        }
+        if !mutated && window_of(receiver).accessories_epoch == scan_epoch {
+            return Some(false);
+        }
+    }
+    None
 }
 
 /// `-addTitlebarAccessoryViewController:`.
@@ -1059,65 +1522,207 @@ unsafe extern "C" fn insert_titlebar_accessory(
     controller: Id,
     index: usize,
 ) {
-    if controller.is_null() {
+    let Some(_held_window) = Retained::new(receiver) else {
         return;
-    }
-    let window = window_of(receiver);
-    if window.accessories.is_null() {
-        window.accessories = corefoundation::collections::new_array(
-            &[],
-            corefoundation::callbacks::Policy::from_type_callbacks(),
-            true,
-        ) as Id;
-    }
-    install_frame_view(receiver);
-    // SAFETY: the array made above, and an object to put in it.
-    if let Some(array) = unsafe {
-        corefoundation::collections::array(window.accessories as corefoundation::base::CFTypeRef)
-    } {
-        let at = index.min(array.values.len());
-        array.values.insert(
-            at,
-            objc::arc::retain(controller) as corefoundation::base::CFTypeRef,
-        );
-    }
-    crate::view_controller::set_accessory_window(controller, receiver);
-    let view = accessory_view(controller);
-    if !view.is_null() {
-        send_view(window.frame_view, "addSubview:", view);
-        if crate::props::integer(controller, "hidden") != 0 {
-            // SAFETY: `-setHidden:` is `void (id, SEL, BOOL)`.
-            unsafe {
-                let f: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
-                f(view, objc::sel::get("setHidden:"), 1);
-            }
+    };
+    let Some(_held_controller) = Retained::new(controller) else {
+        return;
+    };
+    {
+        let window = window_of(receiver);
+        if window.accessories.is_null() {
+            window.accessories = corefoundation::collections::new_array(
+                &[],
+                corefoundation::callbacks::Policy::from_type_callbacks(),
+                true,
+            ) as Id;
         }
     }
-    fit_content_view(receiver);
+    install_frame_view(receiver);
+    {
+        let window = window_of(receiver);
+        // SAFETY: the array made above, and an object to put in it.
+        if let Some(array) = unsafe {
+            corefoundation::collections::array(
+                window.accessories as corefoundation::base::CFTypeRef,
+            )
+        } {
+            let at = index.min(array.values.len());
+            array.values.insert(
+                at,
+                objc::arc::retain(controller) as corefoundation::base::CFTypeRef,
+            );
+            window.accessories_epoch = window.accessories_epoch.wrapping_add(1);
+        }
+    }
+    let epoch_after_insert = window_of(receiver).accessories_epoch;
+    crate::view_controller::set_accessory_window(controller, receiver);
+    let pool = objc::arc::pool_push();
+    let view = Retained::new(accessory_view(controller));
+    objc::arc::pool_pop(pool);
+    // Revalidate both controller membership and view identity after `-view`:
+    // an override may have removed the controller or reinserted it with a
+    // replacement view while returning an outdated view.
+    if !accessories_of(receiver).contains(&controller) {
+        return;
+    }
+    if let Some(view) = view {
+        if window_of(receiver).accessories_epoch != epoch_after_insert {
+            let p = objc::arc::pool_push();
+            let current_view = accessory_view(controller);
+            objc::arc::pool_pop(p);
+            if !accessories_of(receiver).contains(&controller) || current_view != view.id() {
+                return;
+            }
+        }
+        // Repeat attachment, identity validation, and obsolete-view cleanup in
+        // a bounded loop so repeated `-view` swaps inside `-addSubview:` never
+        // leave an obsolete view attached or the final view unattached.
+        let mut active_view = view;
+        let mut settled = false;
+        for _ in 0..8 {
+            let attached_frame = Retained::new(window_of(receiver).frame_view);
+            if let Some(ref frame_view) = attached_frame
+                // SAFETY: `active_view` is retained alive.
+                && unsafe { crate::view::superview_of(active_view.id()) != frame_view.id() }
+            {
+                send_view(frame_view.id(), "addSubview:", active_view.id());
+            }
+            let still_attached = accessories_of(receiver).contains(&controller);
+            let replacement_view = if still_attached {
+                let p = objc::arc::pool_push();
+                let current_view = Retained::new(accessory_view(controller));
+                objc::arc::pool_pop(p);
+                current_view
+            } else {
+                None
+            };
+            let still_owns_view = accessories_of(receiver).contains(&controller)
+                && replacement_view
+                    .as_ref()
+                    .is_some_and(|cur| cur.id() == active_view.id())
+                && attached_frame.as_ref().is_none_or(|frame| {
+                    // SAFETY: `active_view` is retained alive.
+                    unsafe { crate::view::superview_of(active_view.id()) == frame.id() }
+                });
+            if still_owns_view {
+                settled = true;
+                break;
+            }
+            let owned_by_other = view_owned_by_any_accessory(receiver, active_view.id(), None);
+            if owned_by_other == Some(false)
+                && window_of(receiver).content_view != active_view.id()
+                && attached_frame.as_ref().is_some_and(|frame| {
+                    // SAFETY: `active_view` is retained alive.
+                    unsafe { crate::view::superview_of(active_view.id()) == frame.id() }
+                })
+            {
+                // SAFETY: `-removeFromSuperview` is `void (id, SEL)`.
+                darwin::call_as_darwin!(unsafe {
+                    let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
+                    f(active_view.id(), objc::sel::get("removeFromSuperview"));
+                });
+            }
+            if !accessories_of(receiver).contains(&controller) {
+                return;
+            }
+            let Some(new_view) = replacement_view else {
+                fit_content_view(receiver);
+                return;
+            };
+            active_view = new_view;
+        }
+        if !settled {
+            if accessories_of(receiver).contains(&controller)
+                && let Some(current_frame) = Retained::new(window_of(receiver).frame_view)
+                // SAFETY: `active_view` is retained alive.
+                && unsafe { crate::view::superview_of(active_view.id()) != current_frame.id() }
+            {
+                send_view(current_frame.id(), "addSubview:", active_view.id());
+            }
+            if !accessories_of(receiver).contains(&controller) {
+                return;
+            }
+        }
+        if crate::props::integer(controller, "hidden") != 0 {
+            // SAFETY: `-setHidden:` is `void (id, SEL, BOOL)`.
+            darwin::call_as_darwin!(unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
+                f(active_view.id(), objc::sel::get("setHidden:"), 1);
+            });
+        }
+    }
+    if accessories_of(receiver).contains(&controller) {
+        fit_content_view(receiver);
+    }
 }
 
 /// `-removeTitlebarAccessoryViewControllerAtIndex:`.
 unsafe extern "C" fn remove_titlebar_accessory(receiver: Id, _sel: Sel, index: usize) {
-    let window = window_of(receiver);
-    // SAFETY: null or the array `insert_titlebar_accessory` made.
-    let Some(array) = (unsafe {
-        corefoundation::collections::array(window.accessories as corefoundation::base::CFTypeRef)
-    }) else {
+    let Some(_held_window) = Retained::new(receiver) else {
         return;
     };
-    if index >= array.values.len() {
-        return;
-    }
-    let controller = array.values.remove(index) as Id;
-    let view = accessory_view(controller);
-    if !view.is_null() {
+    let controller = {
+        let window = window_of(receiver);
+        // SAFETY: null or the array `insert_titlebar_accessory` made.
+        let Some(array) = (unsafe {
+            corefoundation::collections::array(
+                window.accessories as corefoundation::base::CFTypeRef,
+            )
+        }) else {
+            return;
+        };
+        if index >= array.values.len() {
+            return;
+        }
+        window.accessories_epoch = window.accessories_epoch.wrapping_add(1);
+        array.values.remove(index) as Id
+    };
+    let original_frame = Retained::new(window_of(receiver).frame_view);
+    let pool = objc::arc::pool_push();
+    let view = Retained::new(accessory_view(controller));
+    objc::arc::pool_pop(pool);
+    // Revalidate ownership after `-view`: a guest override may have reinserted
+    // the controller (with the same or a replacement view) or transferred it
+    // to another window. Detach `view` from `original_frame` whenever it is no
+    // longer owned by any active accessory or content view of this window, and
+    // clear `accessory_window` only if this window still owns the removed slot.
+    if let Some(view) = view
+        && view_owned_by_any_accessory(receiver, view.id(), None) == Some(false)
+        && window_of(receiver).content_view != view.id()
+        && original_frame.as_ref().is_some_and(|frame| {
+            // SAFETY: `view` is retained alive by `view`.
+            unsafe { crate::view::superview_of(view.id()) == frame.id() }
+        })
+    {
         // SAFETY: `-removeFromSuperview` is `void (id, SEL)`.
-        unsafe {
+        darwin::call_as_darwin!(unsafe {
             let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
-            f(view, objc::sel::get("removeFromSuperview"));
+            f(view.id(), objc::sel::get("removeFromSuperview"));
+        });
+        // If a `-removeFromSuperview` override promoted `view` to content view
+        // or an active accessory before forwarding to `super`, restore its
+        // attachment to the current frame view; otherwise clear any explicit
+        // window link carried over from an earlier content-view role.
+        if window_of(receiver).content_view == view.id()
+            || view_owned_by_any_accessory(receiver, view.id(), None) == Some(true)
+        {
+            if let Some(current_frame) = Retained::new(window_of(receiver).frame_view)
+                // SAFETY: `view` is retained alive.
+                && unsafe { crate::view::superview_of(view.id()) != current_frame.id() }
+            {
+                send_view(current_frame.id(), "addSubview:", view.id());
+            }
+        } else {
+            // SAFETY: `view` is retained alive.
+            unsafe { crate::view::detach_window(view.id(), receiver) };
         }
     }
-    crate::view_controller::set_accessory_window(controller, std::ptr::null_mut());
+    if !accessories_of(receiver).contains(&controller)
+        && crate::view_controller::accessory_window(controller) == receiver
+    {
+        crate::view_controller::set_accessory_window(controller, std::ptr::null_mut());
+    }
     objc::arc::release(controller);
     fit_content_view(receiver);
 }
@@ -1533,8 +2138,29 @@ pub(crate) fn refresh_idle_opengl_clip(sdl: sdl3::Window) {
     }
 }
 
+fn finish_fullscreen_frame_notifications(object: Id, post_resize: bool, post_move: bool) {
+    if let Some(held_content) = Retained::new(window_of(object).content_view) {
+        let content = held_content.id();
+        // SAFETY: `content` is retained alive by `held_content`.
+        unsafe { crate::view::update_tracking_areas(content) };
+        if window_of(object).content_view == content {
+            // SAFETY: `content` is retained and still this window's content view.
+            unsafe { crate::cursor::reset_rects_in_tree(content) };
+        }
+    }
+    // Native AppKit posts resize synchronously, after fitting the content.
+    if post_resize {
+        crate::event::post_for(object, DID_RESIZE);
+    }
+    if post_move {
+        crate::event::post_for(object, DID_MOVE);
+    }
+}
+
 fn set_fullscreen_frame(object: Id, rect: NSRect) {
-    let _held = objc::arc::Held::new(object);
+    let Some(_held) = Retained::new(object) else {
+        return;
+    };
     let Some(host) = host_frame(object) else {
         return;
     };
@@ -1546,10 +2172,22 @@ fn set_fullscreen_frame(object: Id, rect: NSRect) {
     } else {
         rect
     };
-    let window = window_of(object);
-    window.fullscreen_frame = rect;
-    window.requested = rect;
-    window.size_pending = 0;
+    let post_resize = before.size != rect.size;
+    let post_move = before.origin.x != rect.origin.x
+        || before.origin.y + before.size.height != rect.origin.y + rect.size.height;
+    let deferred = {
+        let window = window_of(object);
+        window.fullscreen_frame = rect;
+        window.requested = rect;
+        window.size_pending = 0;
+        let defer = window.layout_depth > 0 && !window.frame_view.is_null();
+        if defer {
+            window.deferred_fullscreen_layout.pending = true;
+            window.deferred_fullscreen_layout.post_resize |= post_resize;
+            window.deferred_fullscreen_layout.post_move |= post_move;
+        }
+        defer
+    };
     trace!("{object:p} fullscreen logical frame {rect:?}; host {host:?}");
     // Refresh the backing even when SDL's physical fullscreen extent stays
     // unchanged; background and view clips may have changed in place.
@@ -1558,19 +2196,24 @@ fn set_fullscreen_frame(object: Id, rect: NSRect) {
     fit_content_view(object);
     crate::screen::confine_pointer(object);
     apply_mouse_confinement(object);
-    let content = window_of(object).content_view;
-    unsafe {
-        crate::view::update_tracking_areas(content);
-        crate::cursor::reset_rects_in_tree(content);
-    }
-    // Native AppKit posts resize synchronously, after fitting the content.
-    if before.size != rect.size {
-        crate::event::post_for(object, DID_RESIZE);
-    }
-    if before.origin.x != rect.origin.x
-        || before.origin.y + before.size.height != rect.origin.y + rect.size.height
-    {
-        crate::event::post_for(object, DID_MOVE);
+    // If an outer `fit_content_view` hit its pass cap without converging,
+    // defer fullscreen geometry notifications until the scheduled continuation
+    // converges instead of posting against unsettled geometry.
+    let still_pending = if !deferred {
+        let window = window_of(object);
+        if window.layout_pending_size.is_some() {
+            window.deferred_fullscreen_layout.pending = true;
+            window.deferred_fullscreen_layout.post_resize |= post_resize;
+            window.deferred_fullscreen_layout.post_move |= post_move;
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+    if !still_pending {
+        finish_fullscreen_frame_notifications(object, post_resize, post_move);
     }
 }
 
@@ -1622,16 +2265,26 @@ pub(crate) fn facts(object: Id) -> Option<crate::decor::Facts> {
 /// Give the content view the part of the window below the chrome, after the
 /// window or its chrome changed size.
 pub(crate) fn fit_content_view(object: Id) {
-    let window = window_of(object);
-    if window.sdl.is_null() || window.content_view.is_null() {
+    let Some(_held) = Retained::new(object) else {
+        return;
+    };
+    let (sdl, has_content, pending_size) = {
+        let window = window_of(object);
+        let pending = (window.size_pending != 0).then_some(window.requested.size);
+        (window.sdl, !window.content_view.is_null(), pending)
+    };
+    if sdl.is_null() || !has_content {
         return;
     }
-    let size = fullscreen_frame(object).map(|rect| rect.size).or_else(|| {
-        sdl3::video::window_size(window.sdl).map(|(width, height)| NSSize {
-            width: f64::from(width),
-            height: f64::from(height),
-        })
-    });
+    let size = fullscreen_frame(object)
+        .map(|rect| rect.size)
+        .or(pending_size)
+        .or_else(|| {
+            sdl3::video::window_size(sdl).map(|(width, height)| NSSize {
+                width: f64::from(width),
+                height: f64::from(height),
+            })
+        });
     let Some(size) = size else {
         return;
     };
@@ -1647,10 +2300,19 @@ pub(crate) fn size_settled(object: Id) {
 
 /// The content view sized to a window `width` by `height`, titlebar included.
 fn fit_content_view_to(object: Id, size: NSSize) {
-    let window = window_of(object);
-    if window.content_view.is_null() {
+    let Some(_held) = Retained::new(object) else {
         return;
-    }
+    };
+    let (content_view, has_frame_view) = {
+        let window = window_of(object);
+        (
+            Retained::new(window.content_view),
+            !window.frame_view.is_null(),
+        )
+    };
+    let Some(content_view) = content_view else {
+        return;
+    };
     let frame = NSRect {
         origin: NSPoint::default(),
         size: NSSize {
@@ -1658,26 +2320,28 @@ fn fit_content_view_to(object: Id, size: NSSize) {
             height: (size.height - content_inset(object)).max(0.0),
         },
     };
-    if !window.frame_view.is_null() {
+    if has_frame_view {
         layout_titlebar(object, frame.size);
         return;
     }
     // Sent rather than written, so a view that tracks its own size hears
     // about it.
-    // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
-    unsafe {
+    // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`; `content_view` is retained.
+    darwin::call_as_darwin!(unsafe {
         let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
-        f(window.content_view, objc::sel::get("setFrame:"), frame);
-    }
+        f(content_view.id(), objc::sel::get("setFrame:"), frame);
+    });
 }
 
 /// A window's own first responder, nil when it has none - not the window
 /// itself, which is what `-firstResponder` answers then.
 pub fn first_responder_of(object: Id) -> Id {
-    match object.is_null() {
-        true => std::ptr::null_mut(),
-        false => window_of(object).first_responder,
+    if object.is_null() {
+        return std::ptr::null_mut();
     }
+    load_first_responder(object).map_or(std::ptr::null_mut(), |held| {
+        objc::arc::autorelease(held.into_raw())
+    })
 }
 
 /// Whether `-mouseMoved:` should be delivered to this window, for the event
@@ -1715,15 +2379,15 @@ unsafe extern "C" fn init_with_content_rect(
 ) -> Id {
     // Whether the desktop shows the menus decides how tall the chrome is.
     crate::globalmenu::prepare();
-    let window = window_of(receiver);
-    window.style_mask = style_mask;
-    // The content rectangle grows upwards by the chrome, as a Mac's frame
-    // rectangle does: the SDL window is the whole frame.
     let inset = inset_of(receiver, style_mask, false);
-    window.inset = inset;
     let content_size = rect.size;
     let rect = frame_for_content(rect, inset);
-    window.requested = rect;
+    {
+        let window = window_of(receiver);
+        window.style_mask = style_mask;
+        window.inset = inset;
+        window.requested = rect;
+    }
 
     let flags = creation_flags(style_mask, false, Api::Undecided);
     let (x, y, width, height) = crate::geometry::rect_to_sdl(rect);
@@ -1746,7 +2410,7 @@ unsafe extern "C" fn init_with_content_rect(
     };
     sdl3::video::set_window_position(sdl, x, y);
     crate::icon::apply(sdl);
-    window.sdl = sdl;
+    window_of(receiver).sdl = sdl;
     trace!(
         "{receiver:p} created: style {style_mask:#x} frame ({:.0},{:.0} {:.0}x{:.0}) sdl \
          ({x},{y} {width}x{height}) id {}",
@@ -1763,7 +2427,7 @@ unsafe extern "C" fn init_with_content_rect(
     // AppKit gives every window a plain content view, and a toolkit adds its
     // own view to it rather than replacing it - Gecko does.
     install_frame_view(receiver);
-    if window.content_view.is_null() {
+    if window_of(receiver).content_view.is_null() {
         install_default_content_view(receiver, content_size);
     }
     receiver
@@ -1993,12 +2657,17 @@ pub fn rebuild_for_opengl(receiver: Id) -> bool {
 
 /// A direct GL window has no backing store for compositing partial views.
 pub(crate) fn rebuild_for_compositing(receiver: Id) -> bool {
-    let window = window_of(receiver);
+    // Evaluate before borrowing `Window`: `suits` queries the window's SDL
+    // handle and content view on Linux/FreeBSD.
     let api = match crate::opengl::compositor::suits(receiver) {
         true => Api::Composited,
         false => Api::Undecided,
     };
-    api_of(window.sdl) == api || remake(receiver, api, presentation(window))
+    let (sdl, want) = {
+        let window = window_of(receiver);
+        (window.sdl, presentation(window))
+    };
+    api_of(sdl) == api || remake(receiver, api, want)
 }
 
 /// Replace `receiver`'s SDL window with one made for `api` and `want`, keeping
@@ -2014,21 +2683,27 @@ pub(crate) fn rebuild_for_compositing(receiver: Id) -> bool {
 /// window behind it does, so everything keyed on that - the event table, the
 /// backing store, the object's own handle - is moved over or dropped.
 fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
-    let window = window_of(receiver);
-    let old = window.sdl;
-    if old.is_null() {
-        return false;
-    }
+    let (old, shown, requested, flags) = {
+        let window = window_of(receiver);
+        let old = window.sdl;
+        if old.is_null() {
+            return false;
+        }
+        (
+            old,
+            window.shown != 0,
+            window.requested,
+            flags_for(window, api),
+        )
+    };
     // What the replacement has to come back as. The size is asked of SDL - a
     // user may have resized the window since it was made - but the position is
     // the one the guest asked for, because a compositor that places toplevels
     // itself never gave the guest's request effect in the first place.
     let (width, height) = sdl3::video::window_size(old).unwrap_or((1, 1));
     let title = sdl3::video::window_title(old);
-    let shown = window.shown != 0;
-    let (x, y, _, _) = crate::geometry::rect_to_sdl(window.requested);
+    let (x, y, _, _) = crate::geometry::rect_to_sdl(requested);
 
-    let flags = flags_for(window, api);
     if api == Api::Composited {
         // Whatever a guest's format asked for, only its own surface needs.
         sdl3::video::gl_reset_attributes();
@@ -2065,8 +2740,8 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
         sdl3::video::set_window_position(new, x, y);
         crate::icon::apply(new);
     }
-    window.sdl = new;
-    sdl3::video::set_animation_behavior(new, window.animation_behavior);
+    window_of(receiver).sdl = new;
+    sdl3::video::set_animation_behavior(new, window_of(receiver).animation_behavior);
     note_api(new, api);
     {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2255,7 +2930,13 @@ pub(crate) fn frontmost_at(point: NSPoint) -> Id {
     all()
         .into_iter()
         .filter(|window| {
-            is_shown(*window) && presentation(window_of(*window)) != Presentation::Tooltip
+            // Call `is_shown` before borrowing `window_of(*window)` to avoid
+            // overlapping mutable references to the same `Window`.
+            if !is_shown(*window) {
+                return false;
+            }
+            let body = window_of(*window);
+            body.miniaturized == 0 && presentation(body) != Presentation::Tooltip
         })
         .filter(|window| {
             // SAFETY: a window of this crate's.
@@ -2429,36 +3110,43 @@ unsafe extern "C" fn frame_rect_for_content_style(
 }
 
 unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
     if is_fullscreen(window_of(receiver).sdl) {
         set_fullscreen_frame(receiver, rect);
         return;
     }
     let rect = host_for_frame(receiver, rect);
-    let window = window_of(receiver);
-    window.requested = rect;
-    let sdl = window.sdl;
-    if sdl.is_null() {
-        return;
-    }
-    let (x, y, width, height) = crate::geometry::rect_to_sdl(rect);
-    let (local_x, local_y) = local_position(sdl, x, y);
-    trace!(
-        "{receiver:p} frame ({:.0},{:.0} {:.0}x{:.0}) -> sdl ({local_x},{local_y} \
-         {width}x{height})",
-        rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
-    );
-    sdl3::video::set_window_size(sdl, width.max(1), height.max(1));
-    sdl3::video::set_window_position(sdl, local_x, local_y);
-    // A hidden window takes the size at once and reports no resize, and a
-    // shown one reports it later: the content view follows now either way.
-    if sdl3::video::window_size(sdl) != Some((width.max(1), height.max(1))) {
-        window.size_pending = 1;
-    }
+    let (sdl, width, height) = {
+        let window = window_of(receiver);
+        window.requested = rect;
+        let sdl = window.sdl;
+        if sdl.is_null() {
+            return;
+        }
+        let (x, y, width, height) = crate::geometry::rect_to_sdl(rect);
+        let (local_x, local_y) = local_position(sdl, x, y);
+        trace!(
+            "{receiver:p} frame ({:.0},{:.0} {:.0}x{:.0}) -> sdl ({local_x},{local_y} \
+             {width}x{height})",
+            rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
+        );
+        sdl3::video::set_window_size(sdl, width.max(1), height.max(1));
+        sdl3::video::set_window_position(sdl, local_x, local_y);
+        // A hidden window takes the size at once and reports no resize, and a
+        // shown one reports it later: the content view follows now either way.
+        if sdl3::video::window_size(sdl) != Some((width.max(1), height.max(1))) {
+            window.size_pending = 1;
+        }
+        (sdl, width.max(1), height.max(1))
+    };
+    let _ = sdl;
     fit_content_view_to(
         receiver,
         NSSize {
-            width: f64::from(width.max(1)),
-            height: f64::from(height.max(1)),
+            width: f64::from(width),
+            height: f64::from(height),
         },
     );
     autosave_frame(receiver);
@@ -2496,20 +3184,25 @@ unsafe extern "C" fn set_frame_origin(
         }
         return;
     }
-    let window = window_of(receiver);
-    let sdl = window.sdl;
-    if sdl.is_null() {
-        return;
-    }
-    let (w, h) = sdl3::video::window_size(sdl).unwrap_or((0, 0));
-    let rect = NSRect {
-        origin,
-        size: NSSize {
-            width: w as f64,
-            height: h as f64,
-        },
+    let (sdl, size) = {
+        let window = window_of(receiver);
+        let sdl = window.sdl;
+        if sdl.is_null() {
+            return;
+        }
+        let size = if window.size_pending != 0 {
+            window.requested.size
+        } else {
+            let (w, h) = sdl3::video::window_size(sdl).unwrap_or((0, 0));
+            NSSize {
+                width: w as f64,
+                height: h as f64,
+            }
+        };
+        (sdl, size)
     };
-    window.requested = rect;
+    let rect = NSRect { origin, size };
+    window_of(receiver).requested = rect;
     let (x, y, _, _) = crate::geometry::rect_to_sdl(rect);
     let (local_x, local_y) = local_position(sdl, x, y);
     trace!(
@@ -2521,6 +3214,9 @@ unsafe extern "C" fn set_frame_origin(
 }
 
 unsafe extern "C" fn set_content_size(receiver: Id, _sel: Sel, size: NSSize) {
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
     let inset = content_inset(receiver);
     if is_fullscreen(window_of(receiver).sdl) {
         // Native content-size changes keep the top edge, unlike assigning
@@ -2534,19 +3230,26 @@ unsafe extern "C" fn set_content_size(receiver: Id, _sel: Sel, size: NSSize) {
         set_fullscreen_frame(receiver, rect);
         return;
     }
-    let window = window_of(receiver);
     let size = NSSize {
         width: size.width,
         height: size.height + inset,
     };
-    window.requested.size = size;
-    let sdl = window.sdl;
-    if !sdl.is_null() {
-        let (width, height) = ((size.width as i32).max(1), (size.height as i32).max(1));
-        sdl3::video::set_window_size(sdl, width, height);
-        if sdl3::video::window_size(sdl) != Some((width, height)) {
-            window.size_pending = 1;
+    let has_sdl = {
+        let window = window_of(receiver);
+        window.requested.size = size;
+        let sdl = window.sdl;
+        if !sdl.is_null() {
+            let (width, height) = ((size.width as i32).max(1), (size.height as i32).max(1));
+            sdl3::video::set_window_size(sdl, width, height);
+            if sdl3::video::window_size(sdl) != Some((width, height)) {
+                window.size_pending = 1;
+            }
+            true
+        } else {
+            false
         }
+    };
+    if has_sdl {
         fit_content_view_to(receiver, size);
         autosave_frame(receiver);
     }
@@ -2564,6 +3267,17 @@ unsafe extern "C" fn content_view(receiver: Id, _sel: Sel) -> Id {
 /// draws into a fraction of the window and reports a backing store that does not
 /// match it.
 unsafe extern "C" fn set_content_view(receiver: Id, _sel: Sel, view: Id) {
+    let Some(_held_window) = Retained::new(receiver) else {
+        return;
+    };
+    let _held_view = if view.is_null() {
+        None
+    } else {
+        let Some(held) = Retained::new(view) else {
+            return;
+        };
+        Some(held)
+    };
     if tracing() {
         // SAFETY: null or an object this runtime allocated.
         let class = unsafe { objc::object::class_of(view) }.map_or(c"nil".into(), |class| {
@@ -2576,49 +3290,191 @@ unsafe extern "C" fn set_content_view(receiver: Id, _sel: Sel, view: Id) {
         );
     }
     let previous = window_of(receiver).content_view;
-    if previous != view {
-        crate::view::will_move_to_window(previous, receiver, std::ptr::null_mut());
-        // SAFETY: null or a view of this crate's.
-        let from = unsafe { crate::view::window_of(view) };
-        crate::view::will_move_to_window(view, from, receiver);
+    let _held_previous = Retained::new(previous);
+    if previous != view && !crate::keyloop::take_syncing_content_view_controller(receiver, view) {
+        // Direct `-setContentView:` replaces any view previously installed by a
+        // contentViewController, so clear the stale controller link.
+        // SAFETY: `props::set_retained` updates the backing property directly
+        // without reentering `-setContentViewController:`.
+        unsafe {
+            crate::props::set_retained(
+                receiver,
+                objc::sel::get("setContentViewController:"),
+                std::ptr::null_mut(),
+            );
+        }
     }
-    let window = window_of(receiver);
-    let old = std::mem::replace(&mut window.content_view, objc::arc::retain(view));
+    let mut standalone_view_from = std::ptr::null_mut();
+    if previous != view {
+        // Only send standalone will-move when `previous` is not attached to
+        // `frame_view`; when it is, `removeFromSuperview` delivers the will/did
+        // pair once without duplicating window notifications.
+        let prev_in_frame = !previous.is_null()
+            && !window_of(receiver).frame_view.is_null()
+            // SAFETY: `previous` is retained alive by `_held_previous`.
+            && unsafe { crate::view::superview_of(previous) == window_of(receiver).frame_view };
+        if !prev_in_frame {
+            crate::view::will_move_to_window(previous, receiver, std::ptr::null_mut());
+            // If `previous`'s callback reentrantly replaced the content view, do
+            // not overwrite that newer replacement.
+            if window_of(receiver).content_view != previous {
+                return;
+            }
+        }
+        // Only send standalone will-move for `view` when there is no frame
+        // view; when a frame view exists, `addSubview:` sends the will/did pair
+        // once without duplicating window notifications.
+        if window_of(receiver).frame_view.is_null() {
+            // SAFETY: null or a view of this crate's.
+            standalone_view_from = unsafe { crate::view::window_of(view) };
+            crate::view::will_move_to_window(view, standalone_view_from, receiver);
+            // Same check after `view`'s callback.
+            if window_of(receiver).content_view != previous {
+                return;
+            }
+        }
+    }
+    let (old, frame_view) = {
+        let window = window_of(receiver);
+        let old = std::mem::replace(&mut window.content_view, objc::arc::retain(view));
+        if old != view && window.layout_depth > 0 {
+            window.layout_epoch = window.layout_epoch.wrapping_add(1);
+        }
+        (old, window.frame_view)
+    };
+    let old_owned_by_accessory = !old.is_null()
+        && old != view
+        && view_owned_by_any_accessory(receiver, old, None) != Some(false);
     // The view being replaced may outlive this window: Qt keeps its own reference
     // and moves the view elsewhere, and a stale link would answer `-window` with
-    // this object after it is freed.
-    if old != view {
+    // this object after it is freed. If `old` was adopted as an active titlebar
+    // accessory that sits inside `frame_view`, clear its explicit window pointer
+    // so `-window` resolves through `frame_view` and detaches automatically when
+    // the accessory is later removed.
+    let detached_old =
+        old != view && !old_owned_by_accessory && window_of(receiver).content_view != old;
+    if detached_old
+        || (old_owned_by_accessory
+            && !frame_view.is_null()
+            // SAFETY: `old` is retained alive by `_held_previous` / `old`.
+            && unsafe { crate::view::superview_of(old) == frame_view })
+    {
         // SAFETY: null or an object this runtime allocated.
         unsafe { crate::view::detach_window(old, receiver) };
     }
-    if !window.frame_view.is_null() && old != view {
-        if !old.is_null() {
+    let mut attached_frame = None;
+    let mut removed_old_from_frame = false;
+    let held_frame = Retained::new(frame_view);
+    if !frame_view.is_null() && old != view {
+        // Do not detach `old` if a callback installed it as an active titlebar
+        // accessory or already moved it away from `frame_view`.
+        if detached_old
+            && !old.is_null()
+            && held_frame.as_ref().is_some_and(|frame| {
+                // SAFETY: `old` is retained alive by `_held_previous` / `old`.
+                unsafe { crate::view::superview_of(old) == frame.id() }
+            })
+        {
+            removed_old_from_frame = true;
             // SAFETY: `-removeFromSuperview` is `void (id, SEL)`.
-            unsafe {
+            darwin::call_as_darwin!(unsafe {
                 let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
                 f(old, objc::sel::get("removeFromSuperview"));
+            });
+            // If `old`'s `-removeFromSuperview` override reinstalled itself as
+            // the content view or an active accessory before forwarding to
+            // `super`, restore its attachment to the current frame view.
+            if (window_of(receiver).content_view == old
+                || view_owned_by_any_accessory(receiver, old, None) == Some(true))
+                && let Some(current_frame) = Retained::new(window_of(receiver).frame_view)
+                // SAFETY: `old` is retained alive by `_held_previous`.
+                && unsafe { crate::view::superview_of(old) != current_frame.id() }
+            {
+                send_view(current_frame.id(), "addSubview:", old);
             }
         }
-        if !view.is_null() {
-            send_view(window.frame_view, "addSubview:", view);
+        // Recheck ownership after `old`'s `-removeFromSuperview` callback: a
+        // reentrant `-setContentView:` may already have replaced `view`.
+        if !view.is_null()
+            && window_of(receiver).content_view == view
+            && let Some(current_frame) = Retained::new(window_of(receiver).frame_view)
+        {
+            send_view(current_frame.id(), "addSubview:", view);
+            attached_frame = Some(current_frame);
         }
     }
     let moved = old != view;
-    if moved {
+    if detached_old && !removed_old_from_frame && unsafe { crate::view::window_of(old) } != receiver
+    {
         crate::view::did_move_to_window(old, receiver, std::ptr::null_mut());
     }
     objc::arc::release(old);
-    // SAFETY: `view` is null or an object this runtime allocated.
+    // Revalidate ownership after hierarchy callbacks (`-removeFromSuperview`,
+    // `-addSubview:`, `-viewDidMoveToWindow`): a reentrant `-setContentView:`
+    // may already have replaced `view` with a newer content view. If `view`
+    // remained attached to the frame view from the superseded addition, detach
+    // it so two content views do not remain attached together.
+    if window_of(receiver).content_view != view {
+        if !view.is_null()
+            && view_owned_by_any_accessory(receiver, view, None) == Some(false)
+            && window_of(receiver).content_view != view
+            && attached_frame.as_ref().is_some_and(|frame| {
+                // SAFETY: `view` is retained alive by `_held_view`.
+                unsafe { crate::view::superview_of(view) == frame.id() }
+            })
+        {
+            // SAFETY: `-removeFromSuperview` is `void (id, SEL)`.
+            darwin::call_as_darwin!(unsafe {
+                let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
+                f(view, objc::sel::get("removeFromSuperview"));
+            });
+        }
+        return;
+    }
+    // If `addSubview:` or standalone will-move was intercepted (for example a
+    // callback moved `view` into another window), do not stamp `receiver` onto it.
+    let reparented_away = if !view.is_null() {
+        if let Some(ref frame) = attached_frame {
+            // SAFETY: `view` is retained alive by `_held_view`.
+            unsafe { crate::view::superview_of(view) != frame.id() }
+        } else {
+            // SAFETY: `view` is retained alive by `_held_view`.
+            let cur_window = unsafe { crate::view::window_of(view) };
+            let cur_superview = unsafe { crate::view::superview_of(view) };
+            !cur_superview.is_null()
+                || (!cur_window.is_null()
+                    && cur_window != receiver
+                    && cur_window != standalone_view_from)
+        }
+    } else {
+        false
+    };
+    if reparented_away {
+        if window_of(receiver).content_view == view {
+            let dropped =
+                std::mem::replace(&mut window_of(receiver).content_view, std::ptr::null_mut());
+            objc::arc::release(dropped);
+        }
+        return;
+    }
+    // SAFETY: `view` is null or an object retained by `_held_view`.
     unsafe { crate::view::set_window(view, receiver) };
-    if moved {
+    if moved && attached_frame.is_none() {
         crate::view::did_move_to_window(view, std::ptr::null_mut(), receiver);
     }
-    if view.is_null() || window.sdl.is_null() {
+    if view.is_null()
+        || window_of(receiver).content_view != view
+        || window_of(receiver).sdl.is_null()
+    {
         return;
     }
     fit_content_view(receiver);
-    // SAFETY: a view this crate made, now this window's.
-    unsafe { crate::view::update_tracking_areas(view) };
+    // Revalidate that `view` is still this window's content view after
+    // `-setFrame:` callbacks before updating its tracking areas.
+    if window_of(receiver).content_view == view && !window_of(receiver).sdl.is_null() {
+        // SAFETY: a view retained by `_held_view` and still this window's.
+        unsafe { crate::view::update_tracking_areas(view) };
+    }
 }
 
 /// `-init`: a titled window with an empty content rectangle, through the
@@ -2726,18 +3582,27 @@ unsafe extern "C" fn frame_autosave_name(receiver: Id, _sel: Sel) -> Id {
 }
 
 pub(crate) fn autosave_frame(receiver: Id) {
-    if receiver.is_null() {
+    let Some(_held) = Retained::new(receiver) else {
         return;
-    }
-    let window = window_of(receiver);
-    let name = window.autosave_name;
-    if name.is_null() || window.sdl.is_null() || window.fullscreen != 0 || window.restoring_frame {
+    };
+    let (name, sdl) = {
+        let window = window_of(receiver);
+        if window.autosave_name.is_null()
+            || window.sdl.is_null()
+            || window.fullscreen != 0
+            || window.restoring_frame
+        {
+            return;
+        }
+        (window.autosave_name, window.sdl)
+    };
+    let Some(_held_name) = Retained::new(name) else {
         return;
-    }
+    };
     // These modes report temporary host geometry. Zoom changes the saved frame.
     let temporary = sdl3::video::flags::FULLSCREEN | sdl3::video::flags::MINIMIZED;
-    if sdl3::video::window_flags(window.sdl) & temporary == 0 {
-        // SAFETY: an NSWindow and its owned autosave name.
+    if sdl3::video::window_flags(sdl) & temporary == 0 {
+        // SAFETY: an NSWindow and its retained autosave name.
         unsafe { save_frame_using_name(receiver, objc::sel::get("saveFrameUsingName:"), name) };
     }
 }
@@ -2802,61 +3667,129 @@ unsafe extern "C" fn display_window(receiver: Id, _sel: Sel) {
 ///
 /// FIXME (ACCURACY): the key view loop is only the one a program wired;
 /// AppKit's automatic loop over every subview is not computed.
-fn set_up_first_responder(receiver: Id) {
-    let window = window_of(receiver);
-    if !window.first_responder.is_null() {
-        return;
+fn view_in_window(receiver: Id, view: Id) -> bool {
+    if view.is_null() {
+        return false;
     }
-    let initial = match window.initial_first_responder {
-        initial if !initial.is_null() => initial,
-        _ => default_first_responder(receiver),
-    };
-    if !initial.is_null() {
-        // SAFETY: this window, and a responder in it.
-        unsafe { make_first_responder(receiver, objc::sel::get("makeFirstResponder:"), initial) };
+    // SAFETY: `view` is a live retained object; `view::window_of` returns null for non-views.
+    unsafe { crate::view::window_of(view) == receiver }
+}
+
+/// Whether `responder` is nil, a non-view responder, or a view in `receiver`.
+fn responder_in_window(receiver: Id, responder: Id) -> bool {
+    responder.is_null() || !crate::view::is_view(responder) || view_in_window(receiver, responder)
+}
+
+/// Whether `responder` is not a view owned by a different window.
+fn responder_not_in_other_window(receiver: Id, responder: Id) -> bool {
+    if responder.is_null() || !crate::view::is_view(responder) {
+        return true;
+    }
+    // SAFETY: `responder` is a live retained `NSView`.
+    let owner = unsafe { crate::view::window_of(responder) };
+    owner.is_null() || owner == receiver
+}
+
+/// Revalidate responder membership after a guest callback: a view that started
+/// inside `receiver` must still belong to `receiver` (not detached or
+/// reparented), and any view must not belong to a different window.
+fn responder_still_valid(receiver: Id, responder: Id, started_in_window: bool) -> bool {
+    if started_in_window {
+        view_in_window(receiver, responder)
+    } else {
+        responder_not_in_other_window(receiver, responder)
     }
 }
 
-fn default_first_responder(receiver: Id) -> Id {
+fn set_up_first_responder(receiver: Id) {
+    if load_first_responder(receiver).is_some() {
+        return;
+    }
+    let explicit = load_initial_first_responder(receiver)
+        .filter(|candidate| responder_in_window(receiver, candidate.id()));
+    let initial = match explicit {
+        Some(initial) => Some(initial),
+        None => default_first_responder(receiver),
+    };
+    let Some(initial) = initial else {
+        return;
+    };
+    if load_first_responder(receiver).is_some() || !responder_in_window(receiver, initial.id()) {
+        return;
+    }
+    // SAFETY: `receiver` and `initial` remain retained across installation.
+    unsafe {
+        make_first_responder(
+            receiver,
+            objc::sel::get("makeFirstResponder:"),
+            initial.id(),
+        )
+    };
+}
+
+fn default_first_responder(receiver: Id) -> Option<Retained> {
     // Not the frame view above it, which never takes keys.
-    let content = window_of(receiver).content_view;
-    if content.is_null() || crate::event::accepts_first_responder(content) {
-        return content;
+    let content = Retained::new(window_of(receiver).content_view)?;
+    if crate::event::accepts_first_responder(content.id()) {
+        return view_in_window(receiver, content.id()).then_some(content);
     }
-    // SAFETY: `-nextValidKeyView` is `NSView *(id, SEL)`.
-    let next = unsafe { objc::msg_send!(content, objc::sel::get("nextValidKeyView"); Id) };
-    match crate::event::accepts_first_responder(next) {
-        true => next,
-        false => std::ptr::null_mut(),
+    if !view_in_window(receiver, content.id()) {
+        return None;
     }
+    // Pool guarantees an autoreleased `-nextValidKeyView` return stays alive
+    // until `Retained::new` takes our own reference.
+    let pool = objc::arc::pool_push();
+    // SAFETY: `-nextValidKeyView` is `NSView *(id, SEL)`; `content` stays retained.
+    let next = Retained::new(darwin::call_as_darwin!(unsafe {
+        objc::msg_send!(content.id(), objc::sel::get("nextValidKeyView"); Id)
+    }));
+    objc::arc::pool_pop(pool);
+    let next = next?;
+    if !view_in_window(receiver, next.id()) {
+        return None;
+    }
+    (crate::event::accepts_first_responder(next.id()) && view_in_window(receiver, next.id()))
+        .then_some(next)
 }
 
 thread_local! {
-    /// The window whose ordering in progress also makes it key: the message
-    /// which orders it has no argument to say so.
-    static KEY_WHEN_ORDERED: std::cell::Cell<Id> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    /// The `(window, mode)` whose ordering in progress also makes it key: the
+    /// message which orders it has no argument to say so.
+    static KEY_WHEN_ORDERED: std::cell::Cell<(Id, isize)> =
+        const { std::cell::Cell::new((std::ptr::null_mut(), 0)) };
+}
+
+struct KeyWhenOrderedGuard {
+    previous: (Id, isize),
+}
+
+impl Drop for KeyWhenOrderedGuard {
+    fn drop(&mut self) {
+        KEY_WHEN_ORDERED.set(self.previous);
+    }
 }
 
 /// Send `-orderWindow:relativeTo:`, which is how AppKit's other ordering
 /// methods order a window and so the one a subclass overrides to learn of it.
 fn send_order(receiver: Id, mode: isize, other: isize, make_key: bool) {
     let _held = objc::arc::Held::new(receiver);
-    let key = if make_key {
-        receiver
+    let entry = if make_key {
+        (receiver, mode)
     } else {
-        std::ptr::null_mut()
+        (std::ptr::null_mut(), 0)
     };
-    let outer = KEY_WHEN_ORDERED.replace(key);
+    let _guard = KeyWhenOrderedGuard {
+        previous: KEY_WHEN_ORDERED.replace(entry),
+    };
     // SAFETY: `-orderWindow:relativeTo:` is `void (id, SEL, NSInteger, NSInteger)`.
-    unsafe {
+    darwin::call_as_darwin!(unsafe {
         objc::msg_send!(
             receiver,
             objc::sel::get("orderWindow:relativeTo:"),
             mode => isize,
             other => isize; ()
         );
-    }
-    KEY_WHEN_ORDERED.set(outer);
+    });
 }
 
 unsafe extern "C" fn make_key_and_order_front(receiver: Id, _sel: Sel, _sender: Id) {
@@ -2881,19 +3814,43 @@ unsafe extern "C" fn order_front_selector(receiver: Id, _sel: Sel, _sender: Id) 
 /// `-makeKeyWindow`: `-orderFront:` no longer does this for a window already on
 /// screen, so a toolkit that activates one with the pair needs it done here.
 unsafe extern "C" fn make_key_window(receiver: Id, _sel: Sel) {
-    let window = window_of(receiver);
-    if window.sdl.is_null()
-        || window.shown == 0
-        || key_window() == receiver
-        || !takes_key(receiver, presentation(window))
-    {
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
+    let want = {
+        let window = window_of(receiver);
+        if window.sdl.is_null() || window.shown == 0 || key_window() == receiver {
+            return;
+        }
+        presentation(window)
+    };
+    let key_epoch = crate::event::key_epoch();
+    let main_epoch = crate::event::main_epoch();
+    let focus_epoch = crate::event::focus_epoch();
+    if !takes_key(receiver, want) {
         return;
     }
-    let _held = objc::arc::Held::new(receiver);
-    become_key(receiver);
-    // A popup is already above its parent, and SDL refuses to raise one.
-    if presentation(window) == Presentation::Toplevel {
+    // Revalidate after overridable `-canBecomeKeyWindow`, and preserve any
+    // reentrant key-window announcement or focus change made inside that override.
+    if crate::event::key_epoch() != key_epoch || crate::event::focus_epoch() != focus_epoch {
+        return;
+    }
+    {
+        let window = window_of(receiver);
+        if window.sdl.is_null() || window.shown == 0 || key_window() == receiver {
+            return;
+        }
+    }
+    become_key_verified(receiver, key_epoch, main_epoch, focus_epoch);
+    // A popup is already above its parent, and SDL refuses to raise one;
+    // recheck key/visibility after `become_key_verified` notifications.
+    if key_window() != receiver || !is_shown(receiver) {
+        return;
+    }
+    let window = window_of(receiver);
+    if !window.sdl.is_null() && presentation(window) == Presentation::Toplevel {
         sdl3::video::raise_window(window.sdl);
+        window.ordered = ORDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     }
 }
 
@@ -2902,49 +3859,80 @@ unsafe extern "C" fn order_front_regardless(receiver: Id, _sel: Sel) {
 }
 
 fn order_front(receiver: Id, make_key: bool) {
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
+    let key_epoch = crate::event::key_epoch();
+    let main_epoch = crate::event::main_epoch();
+    let focus_epoch = crate::event::focus_epoch();
     // Its views are owed their first `-updateConstraints` before it draws.
     crate::layout::note_tree_changed();
     ask_appearance(receiver);
-    let window = window_of(receiver);
-    if window.sdl.is_null() {
-        return;
-    }
-    let want = presentation(window);
-    let coming_on_screen = window.shown == 0;
-    let before = window.sdl;
-    trace!(
-        "{receiver:p} ordered front as {want:?}: style {:#x} level {}",
-        window.style_mask, window.level,
-    );
-    // What a window is, is decided here and not at creation: a toolkit gives a
-    // window its style mask and its level after making it, and reuses one
-    // window as a dialog, then as a tooltip. A popup's parent has to be on the
-    // screen, so a popup with nothing to hang off stays a toplevel.
-    let api = api_of(window.sdl);
-    let transparency_changed = (flags_for(window, api) ^ sdl3::video::window_flags(window.sdl))
-        & sdl3::video::flags::TRANSPARENT
-        != 0;
-    if (want != presentation_of_sdl(window.sdl) || transparency_changed)
+    let (want, coming_on_screen, before, api, transparency_changed, presentation_mismatch) = {
+        let window = window_of(receiver);
+        if window.sdl.is_null() {
+            return;
+        }
+        let want = presentation(window);
+        let coming_on_screen = window.shown == 0;
+        let before = window.sdl;
+        trace!(
+            "{receiver:p} ordered front as {want:?}: style {:#x} level {}",
+            window.style_mask, window.level,
+        );
+        // What a window is, is decided here and not at creation: a toolkit gives a
+        // window its style mask and its level after making it, and reuses one
+        // window as a dialog, then as a tooltip. A popup's parent has to be on the
+        // screen, so a popup with nothing to hang off stays a toplevel.
+        let api = api_of(window.sdl);
+        let transparency_changed = (flags_for(window, api) ^ sdl3::video::window_flags(window.sdl))
+            & sdl3::video::flags::TRANSPARENT
+            != 0;
+        let presentation_mismatch = want != presentation_of_sdl(window.sdl);
+        (
+            want,
+            coming_on_screen,
+            before,
+            api,
+            transparency_changed,
+            presentation_mismatch,
+        )
+    };
+    if (presentation_mismatch || transparency_changed)
         && !(want != Presentation::Toplevel && popup_parent(receiver).is_null())
     {
         remake(receiver, api, want);
     }
-    let window = window_of(receiver);
-    let sdl = window.sdl;
     apply_style(receiver);
+    let sdl = window_of(receiver).sdl;
+    if sdl.is_null() {
+        return;
+    }
     // Before it is shown, because a compositor decides whether to float a
     // toplevel when it maps it. Not for a window already on screen, which
     // `-orderFront:` only restacks - unless it was remade above, as a new
     // toplevel the compositor has never mapped.
     if want == Presentation::Toplevel && (coming_on_screen || sdl != before) {
-        sdl3::video::set_window_transient_for(sdl, dialog_owner(receiver));
+        let owner = dialog_owner(receiver);
+        sdl3::video::set_window_transient_for(sdl, owner);
     }
     // Told again here: a window remade above has a new SDL window.
-    tell_desktop_level(window);
+    let requested = {
+        let window = window_of(receiver);
+        if window.sdl.is_null() {
+            return;
+        }
+        tell_desktop_level(window);
+        window.requested
+    };
+    let sdl = window_of(receiver).sdl;
+    if sdl.is_null() {
+        return;
+    }
     // The frame again, now that the window is the kind it is going to be: a
     // popup made a moment ago was placed against whatever its parent's position
     // was then, and a toplevel remade as a popup was never placed at all.
-    let (x, y, width, height) = crate::geometry::rect_to_sdl(window.requested);
+    let (x, y, width, height) = crate::geometry::rect_to_sdl(requested);
     if width > 0 && height > 0 {
         let (local_x, local_y) = local_position(sdl, x, y);
         sdl3::video::set_window_size(sdl, width.max(1), height.max(1));
@@ -2972,10 +3960,19 @@ fn order_front(receiver: Id, make_key: bool) {
         sdl3::video::window_position(sdl),
         sdl3::video::window_size(sdl),
     );
-    let _held = objc::arc::Held::new(receiver);
     set_up_first_responder(receiver);
-    if make_key && takes_key(receiver, want) {
-        become_key(receiver);
+    if make_key
+        && crate::event::key_epoch() == key_epoch
+        && crate::event::focus_epoch() == focus_epoch
+        && !window_of(receiver).sdl.is_null()
+        && window_of(receiver).shown != 0
+        && takes_key(receiver, want)
+        && crate::event::key_epoch() == key_epoch
+        && crate::event::focus_epoch() == focus_epoch
+        && !window_of(receiver).sdl.is_null()
+        && window_of(receiver).shown != 0
+    {
+        become_key_verified(receiver, key_epoch, main_epoch, focus_epoch);
     }
     // Where the window actually ended up. On a Mac a window is placed exactly
     // where it was asked to be, so a toolkit has no reason to look again; here
@@ -2984,8 +3981,10 @@ fn order_front(receiver: Id, make_key: bool) {
     // is also the pair of notifications a window gets when it is ordered onto
     // the screen for real, and Qt does not treat its window as exposed - or act
     // on any of the input it is sent - until they arrive.
-    crate::event::window_geometry_changed(receiver);
-    if want == Presentation::Toplevel {
+    if !window_of(receiver).sdl.is_null() {
+        crate::event::window_geometry_changed(receiver);
+    }
+    if want == Presentation::Toplevel && !window_of(receiver).sdl.is_null() {
         relink_dialogs(receiver);
     }
 }
@@ -3027,11 +4026,29 @@ mod ordering {
 /// so above any window is the top, and below one leaves a window that is
 /// already on the screen where it is.
 unsafe extern "C" fn order_window_relative_to(receiver: Id, _sel: Sel, mode: isize, _other: isize) {
-    let make_key = KEY_WHEN_ORDERED.replace(std::ptr::null_mut()) == receiver;
+    let Some(_held_receiver) = Retained::new(receiver) else {
+        return;
+    };
+    let make_key = KEY_WHEN_ORDERED.with(|cell| {
+        if cell.get() == (receiver, mode) {
+            cell.set((std::ptr::null_mut(), 0));
+            true
+        } else {
+            false
+        }
+    });
     match mode {
         ordering::OUT => take_off_screen(receiver),
         ordering::ABOVE => order_front(receiver, make_key),
-        ordering::BELOW if window_of(receiver).shown == 0 => order_front(receiver, false),
+        ordering::BELOW => {
+            if window_of(receiver).shown == 0 {
+                order_front(receiver, false);
+            }
+            if window_of(receiver).shown != 0 {
+                window_of(receiver).ordered =
+                    ORDERED_BACK.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1;
+            }
+        }
         _ => {}
     }
 }
@@ -3138,56 +4155,63 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(p, c)| *p != receiver as usize && *c != receiver as usize);
-    let window = window_of(receiver);
-    if !window.sdl.is_null() {
-        crate::view::forget_metal_scene(window.sdl);
+    let (
+        initial_sdl,
+        appearance,
+        content,
+        background,
+        answered_background,
+        represented_url,
+        autosave_name,
+        buttons,
+        frame_view,
+        accessories,
+    ) = {
+        let window = window_of(receiver);
+        (
+            window.sdl,
+            std::mem::replace(&mut window.appearance, std::ptr::null_mut()),
+            std::mem::replace(&mut window.content_view, std::ptr::null_mut()),
+            std::mem::replace(&mut window.background, std::ptr::null_mut()),
+            std::mem::replace(&mut window.answered_background, std::ptr::null_mut()),
+            std::mem::replace(&mut window.represented_url, std::ptr::null_mut()),
+            std::mem::replace(&mut window.autosave_name, std::ptr::null_mut()),
+            std::mem::take(&mut window.buttons),
+            std::mem::replace(&mut window.frame_view, std::ptr::null_mut()),
+            std::mem::replace(&mut window.accessories, std::ptr::null_mut()),
+        )
+    };
+    if !initial_sdl.is_null() {
+        crate::view::forget_metal_scene(initial_sdl);
     }
-    objc::arc::release(std::mem::replace(
-        &mut window.appearance,
-        std::ptr::null_mut(),
-    ));
-    let content = std::mem::replace(&mut window.content_view, std::ptr::null_mut());
+    objc::arc::release(appearance);
     // SAFETY: null or an object this runtime allocated.
     unsafe { crate::view::detach_window(content, receiver) };
     objc::arc::release(content);
-    objc::arc::release(std::mem::replace(
-        &mut window.background,
-        std::ptr::null_mut(),
-    ));
-    objc::arc::release(std::mem::replace(
-        &mut window.answered_background,
-        std::ptr::null_mut(),
-    ));
-    objc::arc::release(std::mem::replace(
-        &mut window.represented_url,
-        std::ptr::null_mut(),
-    ));
-    objc::arc::release(std::mem::replace(
-        &mut window.autosave_name,
-        std::ptr::null_mut(),
-    ));
-    for button in std::mem::take(&mut window.buttons) {
+    objc::arc::release(background);
+    objc::arc::release(answered_background);
+    objc::arc::release(represented_url);
+    objc::arc::release(autosave_name);
+    for button in buttons {
         objc::arc::release(button);
     }
-    let frame_view = std::mem::replace(&mut window.frame_view, std::ptr::null_mut());
     // SAFETY: null or an object this runtime allocated.
     unsafe { crate::view::detach_window(frame_view, receiver) };
     objc::arc::release(frame_view);
-    objc::arc::release(std::mem::replace(
-        &mut window.accessories,
-        std::ptr::null_mut(),
-    ));
-    // Not sent: a subclass must not hear of a window being freed. It also gives
-    // up key status.
+    objc::arc::release(accessories);
+    // Bypass ordering overrides while the window is being freed.
     take_off_screen(receiver);
-    let sdl = window.sdl;
+    let sdl = window_of(receiver).sdl;
     if !sdl.is_null() && !parents_live_window(sdl) {
         crate::opengl::protect_remade_family(sdl);
         destroy_sdl_window(sdl);
-        window.sdl = std::ptr::null_mut();
+        window_of(receiver).sdl = std::ptr::null_mut();
     }
-    objc::arc::destroy_weak(&mut window.first_responder);
-    objc::arc::destroy_weak(&mut window.initial_first_responder);
+    {
+        let window = window_of(receiver);
+        objc::arc::destroy_weak(&mut window.first_responder);
+        objc::arc::destroy_weak(&mut window.initial_first_responder);
+    }
     WINDOWS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3368,15 +4392,23 @@ unsafe extern "C" fn resize_direction_for_mouse_location(
     point: NSPoint,
 ) -> i64 {
     use resize_direction::*;
-    let window = window_of(receiver);
-    if window.style_mask & style::RESIZABLE == 0 || is_fullscreen(window.sdl) {
+    let (style_mask, sdl, minimum, maximum) = {
+        let window = window_of(receiver);
+        (
+            window.style_mask,
+            window.sdl,
+            window.minimum,
+            window.maximum,
+        )
+    };
+    if style_mask & style::RESIZABLE == 0 || is_fullscreen(sdl) {
         return NONE;
     }
-    // SAFETY: the receiver is a window.
+    // SAFETY: the receiver is a window; no `&mut Window` borrow is live across `frame`.
     let size = unsafe { frame(receiver, sel) }.size;
-    let titled = window.style_mask & style::TITLED != 0;
+    let titled = style_mask & style::TITLED != 0;
     let direction = resize_direction(point, size, titled);
-    direction_within(direction, window.minimum, window.maximum)
+    direction_within(direction, minimum, maximum)
 }
 
 /// `direction`, unless a window of these size limits cannot resize that way:
@@ -3644,9 +4676,12 @@ unsafe extern "C" fn animator(receiver: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn set_background_color(receiver: Id, _sel: Sel, color: Id) {
-    let window = window_of(receiver);
-    objc::arc::release(window.background);
-    window.background = objc::arc::retain(color);
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
+    let retained = objc::arc::retain(color);
+    let old = std::mem::replace(&mut window_of(receiver).background, retained);
+    objc::arc::release(old);
     ask_appearance(receiver);
     crate::backing::window_background_changed(receiver);
 }
@@ -3735,14 +4770,19 @@ unsafe extern "C" fn style_mask(receiver: Id, _sel: Sel) -> usize {
 }
 
 unsafe extern "C" fn set_style_mask(receiver: Id, _sel: Sel, mask: usize) {
-    let window = window_of(receiver);
-    // A program that edits the mask it read back hands the full-screen bit
-    // along with it; that bit is the window's state, not a style to keep.
-    let mask = mask & !style::FULL_SCREEN;
-    if window.style_mask != mask {
-        trace!("{receiver:p} style {:#x} -> {mask:#x}", window.style_mask);
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
+    {
+        let window = window_of(receiver);
+        // A program that edits the mask it read back hands the full-screen bit
+        // along with it; that bit is the window's state, not a style to keep.
+        let mask = mask & !style::FULL_SCREEN;
+        if window.style_mask != mask {
+            trace!("{receiver:p} style {:#x} -> {mask:#x}", window.style_mask);
+        }
+        window.style_mask = mask;
     }
-    window.style_mask = mask;
     apply_style(receiver);
 }
 
@@ -3763,14 +4803,23 @@ pub(crate) fn requested_size(receiver: Id) -> Option<(i32, i32)> {
 /// user may resize it, and whether it floats above ordinary windows. A popup has
 /// none of them - it is undecorated, sized by its parent and already on top.
 fn apply_style(receiver: Id) {
-    let window = window_of(receiver);
-    let sdl = window.sdl;
-    if sdl.is_null() || presentation_of_sdl(sdl) != Presentation::Toplevel {
+    let Some(_held) = Retained::new(receiver) else {
         return;
-    }
-    let titled = window.style_mask & style::TITLED != 0;
+    };
+    let (sdl, titled, floating) = {
+        let window = window_of(receiver);
+        let sdl = window.sdl;
+        if sdl.is_null() || presentation_of_sdl(sdl) != Presentation::Toplevel {
+            return;
+        }
+        (
+            sdl,
+            window.style_mask & style::TITLED != 0,
+            window.level >= window_level::FLOATING,
+        )
+    };
     sdl3::video::set_window_bordered(sdl, titled && !draws_own_titlebar());
-    sdl3::video::set_window_always_on_top(sdl, window.level >= window_level::FLOATING);
+    sdl3::video::set_window_always_on_top(sdl, floating);
     refit_inset(receiver);
     // The resizable bit is the one that is not simply followed once the
     // window is on the screen. Qt clears it on a window for as long as a popup
@@ -3783,8 +4832,16 @@ fn apply_style(receiver: Id) {
     // bit reaches the window system while the window is off the screen, which
     // is where a program that means it sets it, and a visible window keeps the
     // decorations it has. `-styleMask` still answers with whatever was set.
-    if window.shown == 0 {
-        sdl3::video::set_window_resizable(sdl, window.style_mask & style::RESIZABLE != 0);
+    let (sdl, shown, resizable) = {
+        let window = window_of(receiver);
+        (
+            window.sdl,
+            window.shown,
+            window.style_mask & style::RESIZABLE != 0,
+        )
+    };
+    if !sdl.is_null() && presentation_of_sdl(sdl) == Presentation::Toplevel && shown == 0 {
+        sdl3::video::set_window_resizable(sdl, resizable);
     }
 }
 
@@ -3792,20 +4849,43 @@ fn apply_style(receiver: Id) {
 /// - a window that gains or loses its titlebar, or goes full screen - by
 /// growing or shrinking the frame.
 pub(crate) fn refit_inset(receiver: Id) {
-    let inset = content_inset(receiver);
-    let window = window_of(receiver);
-    let (sdl, before) = (window.sdl, window.inset);
-    if sdl.is_null() || inset == before {
+    let Some(_held) = Retained::new(receiver) else {
         return;
-    }
-    window.inset = inset;
-    // A full-screen window's size is the screen's: nothing to keep.
-    if !is_fullscreen(sdl)
-        && let Some((width, height)) = sdl3::video::window_size(sdl)
-    {
-        let height = (f64::from(height) + inset - before).round() as i32;
-        window.requested.size.height += inset - before;
-        sdl3::video::set_window_size(sdl, width, height.max(1));
+    };
+    let inset = content_inset(receiver);
+    let resized = {
+        let window = window_of(receiver);
+        let (sdl, before) = (window.sdl, window.inset);
+        if sdl.is_null() || inset == before {
+            return;
+        }
+        window.inset = inset;
+        // A full-screen window's size is the screen's: nothing to keep.
+        if !is_fullscreen(sdl) {
+            let base = if window.size_pending != 0 {
+                let (_, _, w, h) = crate::geometry::rect_to_sdl(window.requested);
+                Some((w, h))
+            } else {
+                sdl3::video::window_size(sdl)
+            };
+            if let Some((width, height)) = base {
+                let width = width.max(1);
+                let height = ((f64::from(height) + inset - before).round() as i32).max(1);
+                window.requested.size.width = f64::from(width);
+                window.requested.size.height = f64::from(height);
+                Some((sdl, width, height))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((sdl, width, height)) = resized {
+        sdl3::video::set_window_size(sdl, width, height);
+        if sdl3::video::window_size(sdl) != Some((width, height)) {
+            window_of(receiver).size_pending = 1;
+        }
     }
     fit_content_view(receiver);
 }
@@ -3833,12 +4913,11 @@ unsafe extern "C" fn set_animation_behavior(receiver: Id, _sel: Sel, behavior: i
 }
 
 unsafe extern "C" fn first_responder(receiver: Id, _sel: Sel) -> Id {
-    let window = window_of(receiver);
-    match window.first_responder.is_null() {
+    match load_first_responder(receiver) {
         // A window with no first responder of its own answers with itself, as
         // AppKit's does - it is the end of its own responder chain.
-        true => receiver,
-        false => window.first_responder,
+        None => receiver,
+        Some(held) => objc::arc::autorelease(held.into_raw()),
     }
 }
 
@@ -3862,24 +4941,39 @@ unsafe extern "C" fn set_initial_first_responder(receiver: Id, _sel: Sel, respon
 }
 
 unsafe extern "C" fn initial_first_responder(receiver: Id, _sel: Sel) -> Id {
-    window_of(receiver).initial_first_responder
+    load_initial_first_responder(receiver).map_or(std::ptr::null_mut(), |held| {
+        objc::arc::autorelease(held.into_raw())
+    })
 }
 
 /// `-recalculateKeyViewLoop`: every visible view under the content view that
 /// accepts first responder, linked into a loop in reading order - top to
 /// bottom, then left to right, in the window's coordinates.
-unsafe extern "C" fn recalculate_key_view_loop(receiver: Id, _sel: Sel) {
-    fn collect(view: Id, out: &mut Vec<Id>) {
+struct KeyLoopDepthGuard(Id);
+
+impl Drop for KeyLoopDepthGuard {
+    fn drop(&mut self) {
+        let window = window_of(self.0);
+        window.key_loop_depth = window.key_loop_depth.saturating_sub(1);
+    }
+}
+
+fn recalculate_key_view_loop_once(receiver: Id, key_loop_epoch: u64) -> (bool, usize) {
+    fn collect(view: Id, out: &mut Vec<Retained>) {
         for child in crate::view::subviews_of(view) {
             if crate::view::is_hidden_itself(child) {
                 continue;
             }
-            out.push(child);
-            collect(child, out);
+            if let Some(held) = Retained::new(child) {
+                let child_id = held.id();
+                out.push(held);
+                collect(child_id, out);
+            }
         }
     }
-    let mut views = Vec::new();
-    collect(content_view_of(receiver), &mut views);
+    let mut candidates = Vec::new();
+    collect(content_view_of(receiver), &mut candidates);
+    let candidate_count = candidates.len();
     // SAFETY: `-acceptsFirstResponder` is `BOOL (id, SEL)`, and
     // `-setNextKeyView:` is `void (id, SEL, id)`, on any view.
     let (accepts, set_next): (
@@ -3892,10 +4986,36 @@ unsafe extern "C" fn recalculate_key_view_loop(receiver: Id, _sel: Sel) {
         )
     };
     let accepts_sel = objc::sel::get("acceptsFirstResponder");
-    // SAFETY: live views of this window.
-    views.retain(|view| unsafe { accepts(*view, accepts_sel) } != 0);
-    let top_then_left = |view: &Id| {
-        let rect = crate::view::rect_in_window(*view);
+    let is_eligible = |view: &Retained| {
+        view_in_window(receiver, view.id())
+            && !crate::view::is_hidden_or_has_hidden_ancestor(view.id())
+    };
+    let mut views = Vec::new();
+    for view in candidates {
+        if window_of(receiver).key_loop_epoch != key_loop_epoch {
+            return (false, candidate_count);
+        }
+        if !is_eligible(&view) {
+            continue;
+        }
+        // SAFETY: `view` is retained alive for this callback.
+        let ok = darwin::call_as_darwin!(unsafe { accepts(view.id(), accepts_sel) != 0 });
+        if window_of(receiver).key_loop_epoch != key_loop_epoch {
+            return (false, candidate_count);
+        }
+        if ok && is_eligible(&view) {
+            views.push(view);
+        }
+    }
+    if window_of(receiver).key_loop_epoch != key_loop_epoch {
+        return (false, candidate_count);
+    }
+    // Revalidate membership and visibility once all `-acceptsFirstResponder`
+    // callbacks finish.
+    views.retain(is_eligible);
+    let view_count = views.len();
+    let top_then_left = |view: &Retained| {
+        let rect = crate::view::rect_in_window(view.id());
         (-(rect.origin.y + rect.size.height), rect.origin.x)
     };
     views.sort_by(|a, b| {
@@ -3904,14 +5024,130 @@ unsafe extern "C" fn recalculate_key_view_loop(receiver: Id, _sel: Sel) {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let set_next_sel = objc::sel::get("setNextKeyView:");
-    for (i, view) in views.iter().enumerate() {
-        let next = views[(i + 1) % views.len()];
-        // SAFETY: as above.
-        unsafe { set_next(*view, set_next_sel, next) };
+    let next_key_sel = objc::sel::get("nextKeyView");
+    let all_views = views;
+    let max_passes = all_views.len().saturating_add(2);
+    for _ in 0..max_passes {
+        if window_of(receiver).key_loop_epoch != key_loop_epoch {
+            return (false, view_count);
+        }
+        let active: Vec<&Retained> = all_views.iter().filter(|v| is_eligible(v)).collect();
+        if active.is_empty() {
+            break;
+        }
+        let mut invalidated = false;
+        for i in 0..active.len() {
+            if window_of(receiver).key_loop_epoch != key_loop_epoch {
+                return (false, view_count);
+            }
+            let before_len = active.len();
+            if active.iter().any(|v| !is_eligible(v)) {
+                invalidated = true;
+                break;
+            }
+            let view = active[i].id();
+            let next = active[(i + 1) % before_len].id();
+            // Skip invoking `-setNextKeyView:` when the view already points at
+            // `next` so overrides that unconditionally request recalculation
+            // on every setter invocation still converge across all views.
+            // SAFETY: `-nextKeyView` is `id (id, SEL)` on a retained live view.
+            let current_next =
+                darwin::call_as_darwin!(unsafe { objc::msg_send!(view, next_key_sel; Id) });
+            if window_of(receiver).key_loop_epoch != key_loop_epoch {
+                return (false, view_count);
+            }
+            // Revalidate both endpoints after overridable `-nextKeyView`: an
+            // override may reparent either view out of this window without
+            // requesting recalculation.
+            if !is_eligible(active[i]) || !is_eligible(active[(i + 1) % before_len]) {
+                invalidated = true;
+                break;
+            }
+            if current_next == next {
+                continue;
+            }
+            // SAFETY: both views are retained by `all_views` across this callback.
+            darwin::call_as_darwin!(unsafe { set_next(view, set_next_sel, next) });
+            if window_of(receiver).key_loop_epoch != key_loop_epoch {
+                return (false, view_count);
+            }
+        }
+        let next_active_count = all_views.iter().filter(|v| is_eligible(v)).count();
+        if !invalidated
+            && next_active_count == active.len()
+            && active.iter().all(|v| is_eligible(v))
+        {
+            break;
+        }
+    }
+    (
+        window_of(receiver).key_loop_epoch == key_loop_epoch,
+        view_count,
+    )
+}
+
+unsafe extern "C" fn recalculate_key_view_loop(receiver: Id, _sel: Sel) {
+    const MAX_KEY_LOOP_RESTARTS: usize = 4096;
+    let Some(_held_window) = Retained::new(receiver) else {
+        return;
+    };
+    {
+        let window = window_of(receiver);
+        if window.key_loop_depth > 0 {
+            // Defer nested requests until the outer `-setNextKeyView:` unwinds
+            // so overrides that unconditionally recalculate before calling
+            // `super` cannot recurse unboundedly.
+            window.key_loop_dirty = true;
+            window.key_loop_epoch = window.key_loop_epoch.wrapping_add(1);
+            return;
+        }
+        window.key_loop_depth = 1;
+    }
+    let _depth_guard = KeyLoopDepthGuard(receiver);
+    let mut max_restarts = 16usize;
+    let mut restarts = 0usize;
+    while restarts < max_restarts {
+        let key_loop_epoch = {
+            let window = window_of(receiver);
+            window.key_loop_epoch = window.key_loop_epoch.wrapping_add(1);
+            window.key_loop_dirty = false;
+            window.key_loop_epoch
+        };
+        let (completed, view_count) = recalculate_key_view_loop_once(receiver, key_loop_epoch);
+        max_restarts = max_restarts
+            .max(view_count.saturating_add(4))
+            .min(MAX_KEY_LOOP_RESTARTS);
+        let window = window_of(receiver);
+        if completed && !window.key_loop_dirty {
+            break;
+        }
+        restarts += 1;
+    }
+}
+
+struct ResigningGuard {
+    window: Id,
+    previous: Id,
+}
+
+impl Drop for ResigningGuard {
+    fn drop(&mut self) {
+        window_of(self.window).resigning_first_responder = self.previous;
     }
 }
 
 unsafe extern "C" fn make_first_responder(receiver: Id, _sel: Sel, responder: Id) -> u8 {
+    let Some(_held_window) = Retained::new(receiver) else {
+        return 0;
+    };
+    let _held_arg = if responder.is_null() {
+        None
+    } else {
+        let Some(held) = Retained::new(responder) else {
+            return 0;
+        };
+        Some(held)
+    };
     if crate::event::tracing() {
         // SAFETY: null or a live object this runtime allocated.
         let class = unsafe { objc::object::class_of(responder) };
@@ -3920,24 +5156,114 @@ unsafe extern "C" fn make_first_responder(receiver: Id, _sel: Sel, responder: Id
             class.map_or("nil", |c| c.name_str())
         );
     }
-    let responder = crate::text::editing_responder(receiver, responder);
-    let current = window_of(receiver).first_responder;
+    let original = responder;
+    if !responder_not_in_other_window(receiver, original) {
+        return 0;
+    }
+    let original_started_in_window =
+        !original.is_null() && crate::view::is_view(original) && view_in_window(receiver, original);
+    let responder = crate::text::editing_responder(receiver, original);
+    let _held_responder = if responder.is_null() {
+        None
+    } else {
+        let Some(held) = Retained::new(responder) else {
+            return 0;
+        };
+        Some(held)
+    };
+    if !responder_not_in_other_window(receiver, responder) {
+        return 0;
+    }
+    let started_in_window = !responder.is_null()
+        && crate::view::is_view(responder)
+        && view_in_window(receiver, responder);
+    let current_guard = load_first_responder(receiver);
+    let current = current_guard
+        .as_ref()
+        .map_or(std::ptr::null_mut(), Retained::id);
+    let current_started_in_window =
+        !current.is_null() && crate::view::is_view(current) && view_in_window(receiver, current);
     if current == responder {
         update_text_input(receiver);
         return 1;
     }
-    // SAFETY: null or a live object this runtime allocated.
-    if !unsafe { responder_agrees(current, "resignFirstResponder") } {
+    let clear_detached_current = |window: Id| {
+        if !current.is_null()
+            && load_first_responder(window).map_or(std::ptr::null_mut(), |held| held.id())
+                == current
+            && !responder_still_valid(window, current, current_started_in_window)
+        {
+            objc::arc::store_weak(&mut window_of(window).first_responder, std::ptr::null_mut());
+        }
+    };
+    // Do not invoke `-resignFirstResponder` recursively if a responder's own
+    // resignation override redirects through `-makeFirstResponder:`.
+    let already_resigning =
+        !current.is_null() && window_of(receiver).resigning_first_responder == current;
+    if !already_resigning {
+        let prev = std::mem::replace(&mut window_of(receiver).resigning_first_responder, current);
+        let resigning = ResigningGuard {
+            window: receiver,
+            previous: prev,
+        };
+        // SAFETY: null or a live retained object this runtime allocated.
+        let resigned = unsafe { responder_agrees(current, "resignFirstResponder") };
+        drop(resigning);
+        if !resigned {
+            clear_detached_current(receiver);
+            update_text_input(receiver);
+            return 0;
+        }
+    }
+    // Preserve any reentrant responder change made during `-resignFirstResponder`.
+    let after_resign =
+        load_first_responder(receiver).map_or(std::ptr::null_mut(), |held| held.id());
+    if after_resign != current {
+        if after_resign == responder
+            && (!responder_still_valid(receiver, original, original_started_in_window)
+                || !responder_still_valid(receiver, responder, started_in_window))
+        {
+            objc::arc::store_weak(
+                &mut window_of(receiver).first_responder,
+                std::ptr::null_mut(),
+            );
+            update_text_input(receiver);
+            return 0;
+        }
+        update_text_input(receiver);
+        return u8::from(after_resign == responder);
+    }
+    if !responder_still_valid(receiver, original, original_started_in_window)
+        || !responder_still_valid(receiver, responder, started_in_window)
+    {
+        clear_detached_current(receiver);
+        update_text_input(receiver);
         return 0;
     }
     objc::arc::store_weak(&mut window_of(receiver).first_responder, responder);
     if unsafe { responder_agrees(responder, "becomeFirstResponder") } {
+        // If `-becomeFirstResponder` detached or reparented the view (or the
+        // editable field behind its field editor) without redirecting first
+        // responder elsewhere, clear it back to the window.
+        let installed =
+            load_first_responder(receiver).map_or(std::ptr::null_mut(), |held| held.id());
+        if installed == responder
+            && (!responder_still_valid(receiver, original, original_started_in_window)
+                || !responder_still_valid(receiver, responder, started_in_window))
+        {
+            objc::arc::store_weak(
+                &mut window_of(receiver).first_responder,
+                std::ptr::null_mut(),
+            );
+            update_text_input(receiver);
+            return 0;
+        }
         update_text_input(receiver);
         return 1;
     }
     // A refusal leaves the window itself as the responder, which is the null
     // this file spells it with - unless the refusal already moved it on.
-    if window_of(receiver).first_responder == responder {
+    if load_first_responder(receiver).map_or(std::ptr::null_mut(), |held| held.id()) == responder {
         objc::arc::store_weak(
             &mut window_of(receiver).first_responder,
             std::ptr::null_mut(),
@@ -3956,10 +5282,13 @@ fn update_text_input(receiver: Id) {
     let Some(host) = text_input_host(receiver) else {
         return;
     };
-    let window = window_of(receiver);
-    match crate::text::is_input_client(window.first_responder) {
+    let responder = load_first_responder(receiver);
+    let responder_id = responder
+        .as_ref()
+        .map_or(std::ptr::null_mut(), Retained::id);
+    match crate::text::is_input_client(responder_id) {
         true => {
-            set_text_input_area(window, host);
+            set_text_input_area(responder_id, host);
             sdl3::video::start_text_input(host);
         }
         false => {
@@ -3976,20 +5305,22 @@ fn update_text_input(receiver: Id) {
 /// text view focused and sends game keys around it - and a host input method
 /// left on would keep composing and offering accents for those keys.
 pub(crate) fn follow_key_interpretation(receiver: Id) {
-    let window = window_of(receiver);
     let Some(host) = text_input_host(receiver) else {
         return;
     };
-    if !crate::text::is_input_client(window.first_responder) {
+    let Some(responder) = load_first_responder(receiver) else {
+        return;
+    };
+    if !crate::text::is_input_client(responder.id()) {
         return;
     }
-    let interpreting = crate::text::accepts_host_text(window.first_responder);
+    let interpreting = crate::text::accepts_host_text(responder.id());
     if interpreting == sdl3::video::text_input_active(host) {
         return;
     }
     match interpreting {
         true => {
-            set_text_input_area(window, host);
+            set_text_input_area(responder.id(), host);
             sdl3::video::start_text_input(host);
         }
         false => {
@@ -4003,8 +5334,8 @@ pub(crate) fn host_text_input_active(receiver: Id) -> bool {
     text_input_host(receiver).is_some_and(sdl3::video::text_input_active)
 }
 
-fn set_text_input_area(window: &Window, host: sdl3::Window) {
-    let area = crate::text::input_area(window.first_responder);
+fn set_text_input_area(responder: Id, host: sdl3::Window) {
+    let area = crate::text::input_area(responder);
     // SAFETY: an input client or the text field whose editor it is; both are
     // live views from this runtime.
     let Some((sdl, mut area)) = (unsafe { crate::view::input_frame(area) }) else {
@@ -4032,14 +5363,16 @@ pub(crate) unsafe fn refresh_text_input_area_for(view: Id) {
     if receiver.is_null() {
         return;
     }
-    let window = window_of(receiver);
     let Some(host) = text_input_host(receiver) else {
         return;
     };
-    if crate::text::is_input_client(window.first_responder)
-        && crate::text::input_area(window.first_responder) == view
+    let Some(responder) = load_first_responder(receiver) else {
+        return;
+    };
+    if crate::text::is_input_client(responder.id())
+        && crate::text::input_area(responder.id()) == view
     {
-        set_text_input_area(window, host);
+        set_text_input_area(responder.id(), host);
     }
 }
 
@@ -4062,10 +5395,10 @@ unsafe fn responder_agrees(responder: Id, selector: &str) -> bool {
         return true;
     };
     // SAFETY: both messages are `BOOL (id, SEL)`.
-    unsafe {
+    darwin::call_as_darwin!(unsafe {
         let f: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(method.implementation());
         f(responder, sel) != 0
-    }
+    })
 }
 
 unsafe extern "C" fn accepts_responder_change(_receiver: Id, _sel: Sel) -> u8 {
@@ -4146,19 +5479,39 @@ fn in_fullscreen_transition(receiver: Id) -> bool {
 /// `-toggleFullScreen:` requests an SDL transition. Keep the window alive
 /// across its synchronous AppKit will-notification and handle host rejection.
 unsafe extern "C" fn toggle_full_screen(receiver: Id, _sel: Sel, _sender: Id) {
-    if window_of(receiver).sdl.is_null() || in_fullscreen_transition(receiver) {
+    // Lifecycle observers (including a timeout failure delegate inside
+    // `in_fullscreen_transition`) may release the window or replace its SDL
+    // surface. Retain AppKit ownership before any callback runs.
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
+    if window_of(receiver).sdl.is_null()
+        || in_fullscreen_transition(receiver)
+        || window_of(receiver).sdl.is_null()
+    {
         return;
     }
-    let window = window_of(receiver);
-    let wanted = window.fullscreen == 0;
-    let was_shown = window.shown != 0;
-    if wanted {
-        window.fullscreen_restore = unsafe { frame(receiver, objc::sel::get("frame")) };
+    let (wanted, was_shown) = {
+        let window = window_of(receiver);
+        (window.fullscreen == 0, window.shown != 0)
+    };
+    let restore = if wanted {
+        // SAFETY: `-frame` is `NSRect (id, SEL)` on a live window; called
+        // without holding `&mut Window`.
+        Some(unsafe { frame(receiver, objc::sel::get("frame")) })
+    } else {
+        None
+    };
+    {
+        let window = window_of(receiver);
+        if window.sdl.is_null() || window.fullscreen_transition != 0 {
+            return;
+        }
+        if let Some(rect) = restore {
+            window.fullscreen_restore = rect;
+        }
+        window.fullscreen_transition = transition_stamp();
     }
-    window.fullscreen_transition = transition_stamp();
-    // Lifecycle observers may release the window or replace its SDL surface.
-    // Retain AppKit ownership across callbacks and reacquire the live host handle.
-    objc::arc::retain(receiver);
     crate::event::post_for(
         receiver,
         if wanted {
@@ -4183,7 +5536,6 @@ unsafe extern "C" fn toggle_full_screen(receiver: Id, _sel: Sel, _sender: Id) {
         }
         report_fullscreen_failure(receiver, wanted);
     }
-    objc::arc::release(receiver);
 }
 
 /// The `NSWindowCollectionBehavior` bits that decide full screen.
@@ -4206,24 +5558,36 @@ fn can_go_full_screen(window: &Window) -> bool {
 /// way it would go, and enables it only for a window that can go full screen.
 /// Every other item the window is sent stays enabled.
 unsafe extern "C" fn validate_menu_item(receiver: Id, _sel: Sel, item: Id) -> u8 {
+    let Some(_held) = Retained::new(receiver) else {
+        return 0;
+    };
+    let _held_item = if item.is_null() {
+        None
+    } else {
+        let Some(held) = Retained::new(item) else {
+            return 0;
+        };
+        Some(held)
+    };
     // SAFETY: a menu item answers `-action`, which is `SEL (id, SEL)`.
-    let action = unsafe {
+    let action = darwin::call_as_darwin!(unsafe {
         let f: unsafe extern "C" fn(Id, Sel) -> Sel = std::mem::transmute(objc::msg::entry());
         f(item, objc::sel::get("action"))
-    };
+    });
     if !std::ptr::eq(action, objc::sel::get("toggleFullScreen:")) {
         return 1;
     }
-    let window = window_of(receiver);
-    let title = foundation::string::from_str(match window.fullscreen != 0 {
+    let is_fullscreen_now = window_of(receiver).fullscreen != 0;
+    let title = foundation::string::from_str(match is_fullscreen_now {
         true => "Exit Full Screen",
         false => "Enter Full Screen",
     });
     // SAFETY: `-setTitle:` is `void (id, SEL, id)`.
-    unsafe {
+    darwin::call_as_darwin!(unsafe {
         objc::msg_send!(item, objc::sel::get("setTitle:"), title => Id; ());
-    }
+    });
     objc::arc::release(title);
+    let window = window_of(receiver);
     (window.fullscreen != 0 || can_go_full_screen(window)) as u8
 }
 
@@ -4345,6 +5709,7 @@ pub(crate) fn window_state_changed(receiver: Id) -> Option<&'static str> {
         // request from a will-enter callback must not overwrite the latter.
         unsafe { set_frame(receiver, objc::sel::get("setFrame:"), restore) };
     }
+    let mut deferred_fullscreen_notice = false;
     if entered && !changed {
         // Native AppKit settles geometry before -windowDidEnter/ExitFullScreen:.
         // SDL can deliver its resize/move events only after its state event, so
@@ -4359,12 +5724,35 @@ pub(crate) fn window_state_changed(receiver: Id) -> Option<&'static str> {
         window.fullscreen_announced_resize = 1;
         window.fullscreen_announced_move = 1;
         fit_content_view(receiver);
-        crate::event::post_for(receiver, DID_RESIZE);
-        if !fullscreen {
-            crate::event::post_for(receiver, DID_MOVE);
+        let deferred_layout = {
+            let window = window_of(receiver);
+            if window.layout_pending_size.is_some() {
+                window.deferred_fullscreen_layout.pending = true;
+                window.deferred_fullscreen_layout.post_resize = true;
+                window.deferred_fullscreen_layout.post_move |= !fullscreen;
+                window.deferred_fullscreen_layout.completion_notice = Some(if fullscreen {
+                    DID_ENTER_FULL_SCREEN
+                } else {
+                    DID_EXIT_FULL_SCREEN
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if deferred_layout {
+            deferred_fullscreen_notice = true;
+        } else {
+            crate::event::post_for(receiver, DID_RESIZE);
+            if !fullscreen {
+                crate::event::post_for(receiver, DID_MOVE);
+            }
         }
     }
     autosave_frame(receiver);
+    if deferred_fullscreen_notice {
+        return None;
+    }
     match (changed, minimized, entered, fullscreen) {
         (true, true, ..) => Some(DID_MINIATURIZE),
         (true, false, ..) => Some(DID_DEMINIATURIZE),
@@ -4515,14 +5903,35 @@ unsafe extern "C" fn standard_window_button(receiver: Id, _sel: Sel, which: usiz
             height: CGFloat::from(rect.height),
         },
     };
-    let window = window_of(receiver);
-    let button = &mut window.buttons[which];
-    if button.is_null() {
-        *button = new_window_button(frame);
+    let Some(_held) = Retained::new(receiver) else {
+        return std::ptr::null_mut();
+    };
+    let existing = window_of(receiver).buttons[which];
+    let result = if existing.is_null() {
+        let created = new_window_button(frame);
+        let (winner, drop_created) = {
+            let slot = &mut window_of(receiver).buttons[which];
+            if slot.is_null() {
+                *slot = created;
+                (Retained::new(created), false)
+            } else {
+                (Retained::new(*slot), true)
+            }
+        };
+        if drop_created {
+            objc::arc::release(created);
+        }
+        winner
     } else {
-        send_frame(*button, frame);
-    }
-    *button
+        let Some(held_button) = Retained::new(existing) else {
+            return std::ptr::null_mut();
+        };
+        send_frame(held_button.id(), frame);
+        Retained::new(window_of(receiver).buttons[which]).or(Some(held_button))
+    };
+    result.map_or(std::ptr::null_mut(), |held| {
+        objc::arc::autorelease(held.into_raw())
+    })
 }
 
 /// `-windowNumber`, which is SDL's own window id.
@@ -4668,6 +6077,9 @@ unsafe extern "C" fn is_opaque(receiver: Id, _sel: Sel) -> u8 {
 /// FIXME (ACCURACY): an override whose answer changes is only heard again
 /// when the window is ordered front or its background is set.
 fn ask_appearance(receiver: Id) {
+    let Some(_held) = Retained::new(receiver) else {
+        return;
+    };
     let translucent = !crate::event::answers(receiver, "isOpaque");
     let background = objc::sel::get("backgroundColor");
     // SAFETY: null or a live object.
@@ -4676,7 +6088,13 @@ fn ask_appearance(receiver: Id) {
         .is_some_and(|method| method.implementation() != background_color as *const c_void);
     let answered = match overridden {
         // SAFETY: `-backgroundColor` is `id (id, SEL)`.
-        true => objc::arc::retain(unsafe { objc::msg_send!(receiver, background; Id) }),
+        true => {
+            let pool = objc::arc::pool_push();
+            let raw = darwin::call_as_darwin!(unsafe { objc::msg_send!(receiver, background; Id) });
+            let retained = Retained::new(raw).map_or(std::ptr::null_mut(), Retained::into_raw);
+            objc::arc::pool_pop(pool);
+            retained
+        }
         false => std::ptr::null_mut(),
     };
     let window = window_of(receiver);
@@ -5373,6 +6791,8 @@ mod tests {
         }
         set_key_window(std::ptr::null_mut());
         assert_eq!(crate::dialog::parent(), window_of(second).sdl);
+        objc::arc::release(first);
+        objc::arc::release(second);
     }
 
     #[test]
@@ -5405,6 +6825,73 @@ mod tests {
             make_key_window(second, objc::sel::get("makeKeyWindow"));
             assert_eq!(key_window(), first);
         }
+        objc::arc::release(first);
+        objc::arc::release(second);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn make_key_window_and_order_front_preserve_reentrant_key_override() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        static REDIRECT_TO: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn redirect_on_can_become_key(_receiver: Id, _sel: Sel) -> u8 {
+            let target = REDIRECT_TO.swap(0, Ordering::AcqRel) as Id;
+            if !target.is_null() {
+                unsafe { make_key_window(target, objc::sel::get("makeKeyWindow")) };
+            }
+            1
+        }
+
+        let first = titled_window();
+        let other = titled_window();
+        let base = objc::class::lookup(c"NSWindow").expect("NSWindow");
+        let subclass = objc::class::allocate_pair(Some(base), c"ReentrantKeyOrderWindow", 0)
+            .expect("ReentrantKeyOrderWindow");
+        subclass.add_method(
+            objc::sel::get("canBecomeKeyWindow"),
+            redirect_on_can_become_key as objc::class::Imp,
+            c"c16@0:8",
+        );
+        objc::class::register_pair(subclass);
+        let redirecting = made_window(
+            c"ReentrantKeyOrderWindow",
+            style::TITLED | style::CLOSABLE | style::RESIZABLE,
+        );
+
+        unsafe {
+            order_front_selector(first, objc::sel::get("orderFront:"), std::ptr::null_mut());
+            order_front_selector(other, objc::sel::get("orderFront:"), std::ptr::null_mut());
+            make_key_window(first, objc::sel::get("makeKeyWindow"));
+            assert_eq!(key_window(), first);
+
+            // Reentrant redirect inside `-makeKeyAndOrderFront:` must win.
+            REDIRECT_TO.store(other as usize, Ordering::Release);
+            make_key_and_order_front(
+                redirecting,
+                objc::sel::get("makeKeyAndOrderFront:"),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(key_window(), other);
+            assert_eq!(crate::event::announced_key(), other);
+
+            // Reentrant redirect inside `-makeKeyWindow` must also win.
+            make_key_window(first, objc::sel::get("makeKeyWindow"));
+            assert_eq!(key_window(), first);
+            REDIRECT_TO.store(other as usize, Ordering::Release);
+            make_key_window(redirecting, objc::sel::get("makeKeyWindow"));
+            assert_eq!(key_window(), other);
+            assert_eq!(crate::event::announced_key(), other);
+        }
+        objc::arc::release(first);
+        objc::arc::release(other);
+        objc::arc::release(redirecting);
     }
 
     #[test]
@@ -6912,6 +8399,174 @@ mod tests {
         assert_eq!(window_of(window).first_responder, handler);
     }
 
+    #[test]
+    fn make_first_responder_rejects_foreign_or_detached_view_and_preserves_resign_redirect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::bootstrap();
+        static DETACH_TARGET: AtomicUsize = AtomicUsize::new(0);
+        static REDIRECT_WINDOW: AtomicUsize = AtomicUsize::new(0);
+        static REDIRECT_TARGET: AtomicUsize = AtomicUsize::new(0);
+        static REDIRECT_RESIGN_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn resign_detaches_next(_receiver: Id, _sel: Sel) -> u8 {
+            let target = DETACH_TARGET.swap(0, Ordering::AcqRel) as Id;
+            if !target.is_null() {
+                unsafe {
+                    objc::msg_send!(target, objc::sel::get("removeFromSuperview"); ());
+                }
+            }
+            1
+        }
+
+        unsafe extern "C" fn resign_redirects(_receiver: Id, _sel: Sel) -> u8 {
+            REDIRECT_RESIGN_CALLS.fetch_add(1, Ordering::SeqCst);
+            let window = REDIRECT_WINDOW.swap(0, Ordering::AcqRel) as Id;
+            let target = REDIRECT_TARGET.swap(0, Ordering::AcqRel) as Id;
+            if !window.is_null() && !target.is_null() {
+                // SAFETY: `-makeFirstResponder:` is `BOOL (id, SEL, id)`.
+                unsafe {
+                    let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
+                        std::mem::transmute(objc::msg::entry());
+                    let _ = f(window, objc::sel::get("makeFirstResponder:"), target);
+                }
+            }
+            1
+        }
+
+        let window_class = objc::class::lookup(c"NSWindow").expect("NSWindow");
+        let view_class = objc::class::lookup(c"NSView").expect("NSView");
+        let detaching_class =
+            objc::class::allocate_pair(Some(view_class), c"ResignDetachingView", 0)
+                .expect("ResignDetachingView");
+        detaching_class.add_method(
+            objc::sel::get("resignFirstResponder"),
+            resign_detaches_next as objc::class::Imp,
+            c"c16@0:8",
+        );
+        objc::class::register_pair(detaching_class);
+
+        let redirecting_class =
+            objc::class::allocate_pair(Some(view_class), c"ResignRedirectingView", 0)
+                .expect("ResignRedirectingView");
+        redirecting_class.add_method(
+            objc::sel::get("resignFirstResponder"),
+            resign_redirects as objc::class::Imp,
+            c"c16@0:8",
+        );
+        objc::class::register_pair(redirecting_class);
+
+        let window_a = objc::object::create_instance(window_class, 0);
+        let window_b = objc::object::create_instance(window_class, 0);
+        let content_a = objc::object::create_instance(view_class, 0);
+        let content_b = objc::object::create_instance(view_class, 0);
+        let foreign = objc::object::create_instance(view_class, 0);
+        let child_a = objc::object::create_instance(view_class, 0);
+        let other_a = objc::object::create_instance(view_class, 0);
+        let detacher = objc::object::create_instance(detaching_class, 0);
+        let redirecter = objc::object::create_instance(redirecting_class, 0);
+
+        // SAFETY: windows and views created above.
+        unsafe {
+            set_content_view(window_a, objc::sel::get("setContentView:"), content_a);
+            set_content_view(window_b, objc::sel::get("setContentView:"), content_b);
+            objc::msg_send!(content_b, objc::sel::get("addSubview:"), foreign => Id; ());
+            objc::msg_send!(content_a, objc::sel::get("addSubview:"), child_a => Id; ());
+            objc::msg_send!(content_a, objc::sel::get("addSubview:"), other_a => Id; ());
+            objc::msg_send!(content_a, objc::sel::get("addSubview:"), detacher => Id; ());
+            objc::msg_send!(content_a, objc::sel::get("addSubview:"), redirecter => Id; ());
+
+            // A view owned by another window is refused as initial or explicit first responder.
+            set_initial_first_responder(
+                window_a,
+                objc::sel::get("setInitialFirstResponder:"),
+                foreign,
+            );
+            set_up_first_responder(window_a);
+            assert!(window_of(window_a).first_responder.is_null());
+            assert_eq!(
+                make_first_responder(window_a, objc::sel::get("makeFirstResponder:"), foreign),
+                0
+            );
+            assert!(window_of(window_a).first_responder.is_null());
+
+            // A view detached during `-resignFirstResponder` is not installed.
+            assert_eq!(
+                make_first_responder(window_a, objc::sel::get("makeFirstResponder:"), detacher),
+                1
+            );
+            DETACH_TARGET.store(child_a as usize, Ordering::Release);
+            assert_eq!(
+                make_first_responder(window_a, objc::sel::get("makeFirstResponder:"), child_a),
+                0
+            );
+            assert_ne!(window_of(window_a).first_responder, child_a);
+
+            // A reentrant responder installed during `-resignFirstResponder`
+            // via `-makeFirstResponder:` must not recurse and is preserved.
+            REDIRECT_RESIGN_CALLS.store(0, Ordering::SeqCst);
+            assert_eq!(
+                make_first_responder(window_a, objc::sel::get("makeFirstResponder:"), redirecter),
+                1
+            );
+            REDIRECT_WINDOW.store(window_a as usize, Ordering::Release);
+            REDIRECT_TARGET.store(other_a as usize, Ordering::Release);
+            assert_eq!(
+                make_first_responder(window_a, objc::sel::get("makeFirstResponder:"), content_a),
+                0
+            );
+            assert_eq!(
+                REDIRECT_RESIGN_CALLS.load(Ordering::SeqCst),
+                1,
+                "redirecting via -makeFirstResponder: must not recursively re-enter -resignFirstResponder"
+            );
+            assert_eq!(window_of(window_a).first_responder, other_a);
+
+            // An editable NSTextField in another window or detached during
+            // `-resignFirstResponder` must also be refused before/after editor mapping.
+            let field_class = objc::class::lookup(c"NSTextField").expect("NSTextField");
+            let foreign_field = objc::object::create_instance(field_class, 0);
+            let local_field = objc::object::create_instance(field_class, 0);
+            objc::msg_send!(foreign_field, objc::sel::get("setEditable:"), 1u8 => u8; ());
+            objc::msg_send!(local_field, objc::sel::get("setEditable:"), 1u8 => u8; ());
+            objc::msg_send!(content_b, objc::sel::get("addSubview:"), foreign_field => Id; ());
+            objc::msg_send!(content_a, objc::sel::get("addSubview:"), local_field => Id; ());
+            assert_eq!(
+                make_first_responder(
+                    window_a,
+                    objc::sel::get("makeFirstResponder:"),
+                    foreign_field
+                ),
+                0
+            );
+            assert_eq!(window_of(window_a).first_responder, other_a);
+
+            assert_eq!(
+                make_first_responder(window_a, objc::sel::get("makeFirstResponder:"), detacher),
+                1
+            );
+            DETACH_TARGET.store(local_field as usize, Ordering::Release);
+            assert_eq!(
+                make_first_responder(window_a, objc::sel::get("makeFirstResponder:"), local_field),
+                0
+            );
+            assert_eq!(window_of(window_a).first_responder, detacher);
+
+            objc::arc::release(foreign_field);
+            objc::arc::release(local_field);
+        }
+
+        objc::arc::release(foreign);
+        objc::arc::release(child_a);
+        objc::arc::release(other_a);
+        objc::arc::release(detacher);
+        objc::arc::release(redirecter);
+        objc::arc::release(content_a);
+        objc::arc::release(content_b);
+        objc::arc::release(window_a);
+        objc::arc::release(window_b);
+    }
+
     unsafe extern "C" fn accepts(_receiver: Id, _sel: Sel) -> u8 {
         1
     }
@@ -6949,6 +8604,8 @@ mod tests {
                 std::ptr::null_mut()
             };
             assert_eq!(window_of(window).first_responder, expected);
+            objc::arc::release(content);
+            objc::arc::release(window);
         }
     }
 
@@ -6963,5 +8620,304 @@ mod tests {
         objc::arc::release(view);
         assert!(window_of(window).first_responder.is_null());
         objc::arc::destroy_weak(&mut window_of(window).first_responder);
+    }
+
+    /// Reassigning an accessory view as the content view during removal, or
+    /// adopting a superseded content view into an accessory during
+    /// `-setContentView:`, must not detach the reassigned view from the frame.
+    #[test]
+    fn accessory_and_content_view_role_transfers_stay_attached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static WIN: AtomicUsize = AtomicUsize::new(0);
+        static SHARED_VIEW: AtomicUsize = AtomicUsize::new(0);
+        static ACCESSORY_CTRL: AtomicUsize = AtomicUsize::new(0);
+        static PROMOTE_TO_CONTENT: AtomicUsize = AtomicUsize::new(0);
+        static ADOPT_AS_ACCESSORY: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn on_will_move_to_superview(receiver: Id, _sel: Sel, _superview: Id) {
+            let win = WIN.load(Ordering::SeqCst) as Id;
+            if PROMOTE_TO_CONTENT.swap(0, Ordering::SeqCst) != 0 {
+                // Remove accessory 0 and immediately make `receiver` the
+                // window's content view before outer `insert_titlebar_accessory`
+                // runs orphan cleanup.
+                unsafe {
+                    remove_titlebar_accessory(
+                        win,
+                        objc::sel::get("removeTitlebarAccessoryViewControllerAtIndex:"),
+                        0,
+                    );
+                    set_content_view(win, objc::sel::get("setContentView:"), receiver);
+                }
+            } else if ADOPT_AS_ACCESSORY.swap(0, Ordering::SeqCst) != 0 {
+                // Replace the window's content view with a fresh view and
+                // adopt `receiver` via an accessory controller before outer
+                // `set_content_view` runs orphan cleanup.
+                let replacement = objc::object::create_instance(
+                    objc::class::lookup(c"NSView").expect("NSView"),
+                    0,
+                );
+                let ctrl = ACCESSORY_CTRL.load(Ordering::SeqCst) as Id;
+                unsafe {
+                    set_content_view(win, objc::sel::get("setContentView:"), replacement);
+                    add_titlebar_accessory(
+                        win,
+                        objc::sel::get("addTitlebarAccessoryViewController:"),
+                        ctrl,
+                    );
+                }
+                objc::arc::release(replacement);
+            }
+        }
+
+        unsafe extern "C" fn controller_view(_receiver: Id, _sel: Sel) -> Id {
+            SHARED_VIEW.load(Ordering::SeqCst) as Id
+        }
+
+        crate::bootstrap();
+        let view_base = objc::class::lookup(c"NSView").expect("NSView");
+        let transfer_view_class =
+            objc::class::allocate_pair(Some(view_base), c"RosemaryRoleTransferView", 0)
+                .expect("unique class");
+        assert!(transfer_view_class.add_method(
+            objc::sel::get("viewWillMoveToSuperview:"),
+            on_will_move_to_superview as objc::class::Imp,
+            c"v24@0:8@16",
+        ));
+        objc::class::register_pair(transfer_view_class);
+
+        let vc_base = objc::class::lookup(c"NSTitlebarAccessoryViewController")
+            .or_else(|| objc::class::lookup(c"NSViewController"))
+            .expect("NSViewController");
+        let ctrl_class =
+            objc::class::allocate_pair(Some(vc_base), c"RosemaryRoleTransferAccessory", 0)
+                .expect("unique class");
+        assert!(ctrl_class.add_method(
+            objc::sel::get("view"),
+            controller_view as objc::class::Imp,
+            c"@16@0:8",
+        ));
+        objc::class::register_pair(ctrl_class);
+
+        let window_class = objc::class::lookup(c"NSWindow").expect("NSWindow");
+        let win = objc::object::create_instance(window_class, 0);
+        install_frame_view(win);
+        let frame = window_of(win).frame_view;
+        let v1 = objc::object::create_instance(transfer_view_class, 0);
+        let c1 = objc::object::create_instance(ctrl_class, 0);
+
+        WIN.store(win as usize, Ordering::SeqCst);
+        SHARED_VIEW.store(v1 as usize, Ordering::SeqCst);
+        PROMOTE_TO_CONTENT.store(1, Ordering::SeqCst);
+        // SAFETY: live window and controller.
+        unsafe {
+            add_titlebar_accessory(
+                win,
+                objc::sel::get("addTitlebarAccessoryViewController:"),
+                c1,
+            );
+            assert_eq!(window_of(win).content_view, v1);
+            assert_eq!(
+                crate::view::superview_of(v1),
+                frame,
+                "accessory view promoted to content view must stay attached to frame_view"
+            );
+            assert_eq!(
+                crate::view::window_of(v1),
+                win,
+                "accessory view promoted to content view must retain window association"
+            );
+        }
+
+        let v2 = objc::object::create_instance(transfer_view_class, 0);
+        let c2 = objc::object::create_instance(ctrl_class, 0);
+        SHARED_VIEW.store(v2 as usize, Ordering::SeqCst);
+        ACCESSORY_CTRL.store(c2 as usize, Ordering::SeqCst);
+        ADOPT_AS_ACCESSORY.store(1, Ordering::SeqCst);
+        // SAFETY: live window and views.
+        unsafe {
+            set_content_view(win, objc::sel::get("setContentView:"), v2);
+            assert_ne!(window_of(win).content_view, v2);
+            assert_eq!(
+                crate::view::superview_of(v2),
+                frame,
+                "superseded content view adopted by an active accessory must stay attached"
+            );
+            assert_eq!(
+                crate::view::window_of(v2),
+                win,
+                "superseded content view adopted by an active accessory must retain window association"
+            );
+        }
+
+        objc::arc::release(v1);
+        objc::arc::release(c1);
+        objc::arc::release(v2);
+        objc::arc::release(c2);
+        objc::arc::release(win);
+    }
+
+    /// A `-setNextKeyView:` override that unconditionally requests a nested
+    /// `-recalculateKeyViewLoop` whenever the proposed link differs from its
+    /// current link (before forwarding to `super`) must defer without
+    /// recursing unboundedly and converge to the final key loop.
+    #[test]
+    fn recalculate_key_view_loop_reconciles_after_one_shot_nested_override() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static WIN: AtomicUsize = AtomicUsize::new(0);
+        static CONTENT: AtomicUsize = AtomicUsize::new(0);
+        static EXTRA_VIEW: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn accepts_yes(_receiver: Id, _sel: Sel) -> u8 {
+            1
+        }
+
+        unsafe extern "C" fn nested_set_next_key_view(receiver: Id, sel: Sel, next: Id) {
+            let current: Id =
+                unsafe { objc::msg_send!(receiver, objc::sel::get("nextKeyView"); Id) };
+            if current != next {
+                let win = WIN.load(Ordering::SeqCst) as Id;
+                let extra = EXTRA_VIEW.swap(0, Ordering::SeqCst) as Id;
+                if !extra.is_null() {
+                    let content = CONTENT.load(Ordering::SeqCst) as Id;
+                    unsafe {
+                        objc::msg_send!(content, objc::sel::get("addSubview:"), extra => Id; ());
+                    }
+                }
+                // Unconditionally request recalculation before forwarding to
+                // `super` — must defer rather than recurse to stack overflow.
+                unsafe {
+                    recalculate_key_view_loop(win, objc::sel::get("recalculateKeyViewLoop"));
+                }
+            }
+            // Forward the original (potentially stale) argument to `NSView`'s setter.
+            let view_class = objc::class::lookup(c"NSView").expect("NSView");
+            let imp = view_class
+                .method(sel)
+                .expect("NSView setNextKeyView:")
+                .implementation();
+            // SAFETY: `-setNextKeyView:` is `void (id, SEL, id)`.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(imp);
+                f(receiver, sel, next);
+            }
+        }
+
+        crate::bootstrap();
+        let view_base = objc::class::lookup(c"NSView").expect("NSView");
+        let override_class =
+            objc::class::allocate_pair(Some(view_base), c"RosemaryOneShotKeyLoopView", 0)
+                .expect("unique class");
+        assert!(override_class.add_method(
+            objc::sel::get("acceptsFirstResponder"),
+            accepts_yes as objc::class::Imp,
+            c"c16@0:8",
+        ));
+        assert!(override_class.add_method(
+            objc::sel::get("setNextKeyView:"),
+            nested_set_next_key_view as objc::class::Imp,
+            c"v24@0:8@16",
+        ));
+        objc::class::register_pair(override_class);
+
+        let plain_class =
+            objc::class::allocate_pair(Some(view_base), c"RosemaryPlainKeyLoopView", 0)
+                .expect("unique class");
+        assert!(plain_class.add_method(
+            objc::sel::get("acceptsFirstResponder"),
+            accepts_yes as objc::class::Imp,
+            c"c16@0:8",
+        ));
+        objc::class::register_pair(plain_class);
+
+        let win =
+            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
+        let content = objc::object::create_instance(view_base, 0);
+        let a = objc::object::create_instance(override_class, 0);
+        let b = objc::object::create_instance(plain_class, 0);
+        let c = objc::object::create_instance(plain_class, 0);
+
+        let set_rect = |v: Id, x: f64, y: f64| unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
+            f(
+                v,
+                objc::sel::get("setFrame:"),
+                NSRect {
+                    origin: NSPoint { x, y },
+                    size: NSSize {
+                        width: 40.0,
+                        height: 20.0,
+                    },
+                },
+            );
+        };
+        set_rect(content, 0.0, 0.0);
+        // Vertical top-to-bottom order: a (y=100), c (y=60), b (y=20).
+        set_rect(a, 0.0, 100.0);
+        set_rect(c, 0.0, 60.0);
+        set_rect(b, 0.0, 20.0);
+
+        WIN.store(win as usize, Ordering::SeqCst);
+        CONTENT.store(content as usize, Ordering::SeqCst);
+        EXTRA_VIEW.store(c as usize, Ordering::SeqCst);
+
+        // SAFETY: live window and views.
+        unsafe {
+            set_content_view(win, objc::sel::get("setContentView:"), content);
+            objc::msg_send!(content, objc::sel::get("addSubview:"), a => Id; ());
+            objc::msg_send!(content, objc::sel::get("addSubview:"), b => Id; ());
+            recalculate_key_view_loop(win, objc::sel::get("recalculateKeyViewLoop"));
+
+            let next_of = |v: Id| -> Id { objc::msg_send!(v, objc::sel::get("nextKeyView"); Id) };
+            assert_eq!(
+                next_of(a),
+                c,
+                "stale super forwarding must be reconciled to the final A -> C -> B -> A loop"
+            );
+            assert_eq!(next_of(c), b);
+            assert_eq!(next_of(b), a);
+        }
+
+        objc::arc::release(a);
+        objc::arc::release(b);
+        objc::arc::release(c);
+        objc::arc::release(content);
+        objc::arc::release(win);
+
+        // Verify convergence with more than 8 overriding views (9 views).
+        let win9 =
+            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
+        let content9 = objc::object::create_instance(view_base, 0);
+        set_rect(content9, 0.0, 0.0);
+        WIN.store(win9 as usize, Ordering::SeqCst);
+        CONTENT.store(content9 as usize, Ordering::SeqCst);
+        EXTRA_VIEW.store(0, Ordering::SeqCst);
+        let views: Vec<Id> = (0..9)
+            .map(|i| {
+                let v = objc::object::create_instance(override_class, 0);
+                set_rect(v, 0.0, (900 - i * 50) as f64);
+                v
+            })
+            .collect();
+        // SAFETY: live window and 9 overriding views.
+        unsafe {
+            set_content_view(win9, objc::sel::get("setContentView:"), content9);
+            for &v in &views {
+                objc::msg_send!(content9, objc::sel::get("addSubview:"), v => Id; ());
+            }
+            recalculate_key_view_loop(win9, objc::sel::get("recalculateKeyViewLoop"));
+            let next_of = |v: Id| -> Id { objc::msg_send!(v, objc::sel::get("nextKeyView"); Id) };
+            for i in 0..views.len() {
+                assert_eq!(
+                    next_of(views[i]),
+                    views[(i + 1) % views.len()],
+                    "9-view key loop must converge completely at index {i}"
+                );
+            }
+        }
+        for v in views {
+            objc::arc::release(v);
+        }
+        objc::arc::release(content9);
+        objc::arc::release(win9);
     }
 }

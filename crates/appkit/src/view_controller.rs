@@ -123,6 +123,8 @@ unsafe extern "C" fn accessory_plain_init(receiver: Id, sel: Sel) -> Id {
 
 /// `-setHidden:` on an accessory: its window lays its titlebar out again.
 unsafe extern "C" fn accessory_set_hidden(receiver: Id, sel: Sel, hidden: u8) {
+    let was_hidden = props::integer(receiver, "hidden") != 0;
+    let now_hidden = hidden != 0;
     unsafe { props::set_bool(receiver, sel, hidden) };
     // AppKit collapses the accessory's container, so its view is not drawn
     // either; here the view sits in the frame view directly.
@@ -136,7 +138,11 @@ unsafe extern "C" fn accessory_set_hidden(receiver: Id, sel: Sel, hidden: u8) {
     }
     let window = accessory_window(receiver);
     if !window.is_null() {
-        crate::window::fit_content_view(window);
+        if was_hidden != now_hidden {
+            crate::window::accessory_visibility_changed(window);
+        } else {
+            crate::window::fit_content_view(window);
+        }
     }
 }
 

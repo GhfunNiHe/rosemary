@@ -125,6 +125,7 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSTouchBarItem", None, 0),
     ("NSPopoverTouchBarItem", Some("NSTouchBarItem"), 0),
     ("NSSharingService", None, 0),
+    ("NSAccessibilityElement", None, 0),
     ("NSScrollView", Some("NSView"), 0),
     ("NSScroller", Some("NSControl"), 0),
     ("NSClipView", Some("NSView"), 0),
@@ -207,7 +208,6 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSDraggingItem", None, 0),
     // One tooltip rectangle and its text; see `crate::tooltip`.
     ("NSToolTip", None, crate::tooltip::INSTANCE_SIZE),
-    ("NSAccessibilityElement", None, 0),
     ("NSWorkspace", None, 0),
     ("NSRunningApplication", None, 0),
     ("NSWorkspaceOpenConfiguration", None, 0),

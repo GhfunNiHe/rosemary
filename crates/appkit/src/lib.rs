@@ -304,12 +304,12 @@ exports::exports! {
         "CGGetLastMouseDelta" => cgevent::CGGetLastMouseDelta,
         "CGEventSourceFlagsState" => cgevent::CGEventSourceFlagsState,
         "CGEventSourceCounterForEventType" => cgevent::CGEventSourceCounterForEventType,
+        "CGEventSourceSecondsSinceLastEventType" => cgevent::CGEventSourceSecondsSinceLastEventType,
         "CGEventTapCreate" => cgevent::CGEventTapCreate,
         "CGEventTapEnable" => cgevent::CGEventTapEnable,
         "CGEventCreateNextEvent" => cgevent::CGEventCreateNextEvent,
         "CGEventCreateData" => cgevent::CGEventCreateData,
         "CGEventCreateFromData" => cgevent::CGEventCreateFromData,
-        "CGEventSourceSecondsSinceLastEventType" => cgevent::CGEventSourceSecondsSinceLastEventType,
         "CGDisplayModeCopyPixelEncoding" => screen::CGDisplayModeCopyPixelEncoding,
         "CGColorSpaceCreateWithName" => graphics::CGColorSpaceCreateWithName,
         "CGColorSpaceCreateDeviceRGB" => graphics::CGColorSpaceCreateDeviceRGB,
@@ -492,6 +492,7 @@ exports::exports! {
     }
 }
 
+// Keep each gradient family together and prefer the PDF reader over context stubs.
 mod drawing {
     mod specialized {
         exports::exports! {
@@ -686,7 +687,6 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSMenuWillSendActionNotification",
     "NSViewGlobalFrameDidChangeNotification",
     "NSApplicationDidResignActiveNotification",
-    "NSWorkspaceDidTerminateApplicationNotification",
     "NSTableViewSelectionDidChangeNotification",
     "NSSplitViewDidResizeSubviewsNotification",
     "NSWorkspaceDidMountNotification",
@@ -702,6 +702,10 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSMenuDidEndTrackingNotification",
     "NSWorkspaceDidActivateApplicationNotification",
     "NSWorkspaceDidDeactivateApplicationNotification",
+    "NSWorkspaceDidLaunchApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
+    "NSWorkspaceActiveSpaceDidChangeNotification",
+    "NSWorkspaceWillPowerOffNotification",
     "NSWorkspaceApplicationKey",
     "NSPasteboardURLReadingFileURLsOnlyKey",
     // Observed by Max and CrossOver; nothing hides the application or calls
@@ -805,10 +809,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_kLSSharedFileListSessionLoginItems",
         launchservices::SESSION_LOGIN_ITEMS,
     ),
-    // Dragged files arrive as this type; the guest compares pasteboard types to it.
     ("_kUTTypeFileURL", "public.file-url"),
-    // SDL's clipboard offers text under this type and maps MIME types through
-    // the tag class. Both are CoreServices' but compared only as strings.
     ("_kUTTypeUTF8PlainText", "public.utf8-plain-text"),
     ("_kUTTagClassMIMEType", "public.mime-type"),
     ("_kUTTagClassFilenameExtension", "public.filename-extension"),
@@ -821,12 +822,16 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ),
     // SDL's GPU swapchain table reads it whenever the OS version says it exists.
     ("_kCGColorSpaceITUR_2100_PQ", "kCGColorSpaceITUR_2100_PQ"),
+    // The other colour-space names, whose value is the symbol's own name.
     ("_kCGColorSpaceGenericCMYK", "kCGColorSpaceGenericCMYK"),
     ("_kCGColorSpaceGenericGray", "kCGColorSpaceGenericGray"),
     (
         "_kCGColorSpaceGenericRGBLinear",
         "kCGColorSpaceGenericRGBLinear",
     ),
+    // ImageIO's option keys are spelled with the prefix, unlike the property
+    // keys below: an options dictionary prints as `kCGImageSourceShouldCache`,
+    // a property dictionary as `PixelWidth`.
     ("_kCGImageSourceShouldCache", "kCGImageSourceShouldCache"),
     (
         "_kCGImageSourceShouldCacheImmediately",
@@ -852,6 +857,8 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_kCGImageDestinationLossyCompressionQuality",
         "kCGImageDestinationLossyCompressionQuality",
     ),
+    // Property keys, in the spelling ImageIO puts in the dictionaries it
+    // returns; the GIF dictionary is the one that is not its own name.
     ("_kCGImagePropertyPixelWidth", "PixelWidth"),
     ("_kCGImagePropertyPixelHeight", "PixelHeight"),
     ("_kCGImagePropertyOrientation", "Orientation"),
@@ -866,7 +873,18 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "UnclampedDelayTime",
     ),
     ("_kCGImagePropertyGIFHasGlobalColorMap", "HasGlobalColorMap"),
+    // A PDF context's page media box.
     ("_kCGPDFContextMediaBox", "MediaBox"),
+    // The keys of a window-list entry; their value is the name itself.
+    ("_kCGWindowNumber", "kCGWindowNumber"),
+    ("_kCGWindowOwnerName", "kCGWindowOwnerName"),
+    ("_kCGWindowOwnerPID", "kCGWindowOwnerPID"),
+    ("_kCGWindowBounds", "kCGWindowBounds"),
+    ("_kCGWindowIsOnscreen", "kCGWindowIsOnscreen"),
+    ("_kCGWindowLayer", "kCGWindowLayer"),
+    ("_kCGWindowName", "kCGWindowName"),
+    ("_kCGWindowAlpha", "kCGWindowAlpha"),
+    ("_kCGWindowSharingState", "kCGWindowSharingState"),
     (
         "_kCGDisplayShowDuplicateLowResolutionModes",
         "kCGDisplayShowDuplicateLowResolutionModes",
@@ -1548,14 +1566,6 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_NSTouchBarItemIdentifierFlexibleSpace",
         "NSTouchBarItemIdentifierFlexibleSpace",
     ),
-    (
-        "_NSWorkspaceActiveSpaceDidChangeNotification",
-        "NSWorkspaceActiveSpaceDidChangeNotification",
-    ),
-    (
-        "_NSWorkspaceWillPowerOffNotification",
-        "NSWorkspaceWillPowerOffNotification",
-    ),
     ("_NSWritingDirectionAttributeName", "NSWritingDirection"),
     ("_kCGColorSpaceDisplayP3", "kCGColorSpaceDisplayP3"),
     (
@@ -1577,13 +1587,6 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "kCGDisplayStreamPreserveAspectRatio",
     ),
     ("_kCGDisplayStreamShowCursor", "kCGDisplayStreamShowCursor"),
-    ("_kCGWindowBounds", "kCGWindowBounds"),
-    ("_kCGWindowIsOnscreen", "kCGWindowIsOnscreen"),
-    ("_kCGWindowLayer", "kCGWindowLayer"),
-    ("_kCGWindowName", "kCGWindowName"),
-    ("_kCGWindowNumber", "kCGWindowNumber"),
-    ("_kCGWindowOwnerName", "kCGWindowOwnerName"),
-    ("_kCGWindowOwnerPID", "kCGWindowOwnerPID"),
 ];
 
 /// `NSFontWeight` globals, which are **`CGFloat` variables** and not pointers.
@@ -1668,5 +1671,79 @@ mod tests {
         // SAFETY: the symbol points at the six-double static above.
         let fields = unsafe { std::slice::from_raw_parts(*identity as *const f64, 6) };
         assert_eq!(fields, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    }
+
+    /// Popover and text classes are exported with their metaclasses alongside
+    /// the cursor attribute string.
+    #[test]
+    fn popover_text_and_cursor_attribute_symbols_are_exported() {
+        let symbols = data_symbols();
+        for name in [
+            "NSAccessibilityElement",
+            "NSTextAttachment",
+            "NSTextAttachmentViewProvider",
+            "NSShadow",
+            "NSPopover",
+            "NSTouchBarItem",
+            "NSPopoverTouchBarItem",
+            "NSSharingService",
+            "NSTextStorage",
+            "NSSecureTextField",
+        ] {
+            for prefix in ["_OBJC_CLASS_$_", "_OBJC_METACLASS_$_"] {
+                let symbol = format!("{prefix}{name}");
+                let (_, address) = symbols
+                    .iter()
+                    .find(|(n, _)| *n == symbol)
+                    .unwrap_or_else(|| panic!("{symbol} is exported"));
+                assert_ne!(*address, 0, "{symbol}");
+            }
+        }
+        let (_, cell) = symbols
+            .iter()
+            .find(|(n, _)| n == "_NSCursorAttributeName")
+            .expect("cursor attribute name is published");
+        // SAFETY: the cell is a word this crate leaked.
+        let object = unsafe { *(*cell as *const u64) } as objc::object::Id;
+        assert_eq!(
+            unsafe { foundation::string::bytes(object) },
+            b"NSCursor".to_vec()
+        );
+    }
+
+    /// A data import that resolves to zero faults on the guest's next load;
+    /// these six AppKit keys and roles must each be a cell holding an NSString.
+    #[test]
+    fn missing_appkit_keys_and_roles_are_exported_as_cells() {
+        let symbols = data_symbols();
+        for (symbol, value) in [
+            ("_NSAccessibilityLayoutAreaRole", "AXLayoutArea"),
+            ("_NSPlainTextDocumentType", "NSPlainText"),
+            ("_NSStrokeColorAttributeName", "NSStrokeColor"),
+            ("_NSStrokeWidthAttributeName", "NSStrokeWidth"),
+            (
+                "_NSWorkspaceSessionDidBecomeActiveNotification",
+                "NSWorkspaceSessionDidBecomeActiveNotification",
+            ),
+            (
+                "_NSWorkspaceSessionDidResignActiveNotification",
+                "NSWorkspaceSessionDidResignActiveNotification",
+            ),
+        ] {
+            let matches: Vec<u64> = symbols
+                .iter()
+                .filter(|(name, _)| name == symbol)
+                .map(|(_, address)| *address)
+                .collect();
+            assert_eq!(matches.len(), 1, "{symbol} is exported exactly once");
+            // SAFETY: `string_globals` and `named_string_globals` register each
+            // value as a pointer-sized cell, and the test has its address.
+            let object = unsafe { *(matches[0] as *const objc::object::Id) };
+            assert!(!object.is_null(), "{symbol} must hold an NSString");
+            assert_eq!(
+                unsafe { foundation::string::bytes(object) },
+                value.as_bytes()
+            );
+        }
     }
 }

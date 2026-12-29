@@ -423,24 +423,31 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // old size after a resize would draw into part of the window and
             // report a backing store the window does not have.
             let object = object_for(window);
-            let content = window::content_view_of(object);
-            if !object.is_null() {
-                window::size_settled(object);
-                // SAFETY: object resolves this SDL window's live NSWindow.
-                window::refresh_idle_opengl_clip(unsafe { window::sdl_window(object) });
-                window::fit_content_view(object);
-                crate::screen::confine_pointer(object);
-                crate::screen::refresh_relative_pointer(window);
+            let Some(_held_object) = HeldAlive::new(object) else {
+                return;
+            };
+            window::size_settled(object);
+            // SAFETY: object resolves this SDL window's live NSWindow.
+            window::refresh_idle_opengl_clip(unsafe { window::sdl_window(object) });
+            window::fit_content_view(object);
+            crate::screen::confine_pointer(object);
+            crate::screen::refresh_relative_pointer(window);
+            // Re-read and retain the current content view after `fit_content_view`
+            // callbacks, which may replace or free the previous one.
+            if let Some(held_content) = HeldAlive::new(window::content_view_of(object)) {
+                let content = held_content.0;
+                // A resized view's tracking rectangle is the wrong shape, and
+                // AppKit asks for a new one here rather than resizing the old.
+                // SAFETY: retained live view of this crate.
+                unsafe { crate::view::update_tracking_areas(content) };
+                // Cursor rectangles are in their view's coordinates too. A
+                // reset lets a view rebuild rectangles derived from its old bounds
+                // before the next cursor hit test chooses the wrong cursor.
+                if window::content_view_of(object) == content {
+                    // SAFETY: retained live content view of this window.
+                    unsafe { crate::cursor::reset_rects_in_tree(content) };
+                }
             }
-            // A resized view's tracking rectangle is the wrong shape, and
-            // AppKit asks for a new one here rather than resizing the old.
-            // SAFETY: null or a view this crate made.
-            unsafe { crate::view::update_tracking_areas(content) };
-            // Cursor rectangles are in their view's coordinates too. A
-            // reset lets a view rebuild rectangles derived from its old bounds
-            // before the next cursor hit test chooses the wrong cursor.
-            // SAFETY: null or the content view of a window this crate made.
-            unsafe { crate::cursor::reset_rects_in_tree(content) };
             if !window::fullscreen_state_pending(object)
                 && !window::redundant_fullscreen_geometry(object, Some((width, height)))
             {
@@ -490,29 +497,51 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             }
         }
         Event::WindowFocus { window, gained } => {
+            let entry_focus_epoch = FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             crate::decor::focus_changed(window, gained);
             coreservices::process::set_in_front(window::has_host_focus());
-            // Control may be let go where this pump never hears of it.
+            // Perform local focus-loss input cleanup before `leave_edit_chord`
+            // so a reentrant focus gain inside an event monitor cannot skip
+            // clearing stale capture or pressed-button state.
             if !gained {
-                leave_edit_chord(0);
+                let losing_object = object_for(window);
                 LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
                     captures.remove(&window);
                 });
-            }
-            let object = object_for(window);
-            if !gained {
+                clear_presses_for(losing_object);
                 PRESSED_BUTTONS.store(0, std::sync::atomic::Ordering::Relaxed);
                 crate::screen::forget_recentring();
                 crate::screen::release_relative_pointer(window);
+                // Control may be let go where this pump never hears of it.
+                leave_edit_chord(0);
+                // If an event monitor inside `leave_edit_chord` already
+                // processed a newer host focus transition, abandon this stale
+                // focus-loss event instead of resigning the newer window.
+                if FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) != entry_focus_epoch {
+                    return;
+                }
             }
+            let object = object_for(window);
             // A key popup over this window keeps key across the program
             // losing the host's focus and getting it back.
             let key = window::key_target(object);
-            let _held = [object, key, main_window()].map(objc::arc::Held::new);
-            if !object.is_null() && gained {
-                if key == object {
-                    window::set_key_window(object);
-                }
+            let main_entry = main_window();
+            let held_object = HeldAlive::new(object);
+            if !object.is_null() && held_object.is_none() {
+                forget_announced(object);
+            }
+            let held_key = HeldAlive::new(key);
+            if !key.is_null() && held_key.is_none() {
+                forget_announced(key);
+            }
+            let _held_main_entry = HeldAlive::new(main_entry);
+            if !main_entry.is_null() && _held_main_entry.is_none() {
+                forget_announced(main_entry);
+            }
+            if !object.is_null() && gained && held_object.is_some() {
+                // `window::KEY` is published inside `refocused` -> `announce_key`
+                // only after `-canBecomeKeyWindow` accepts, so a refusing window
+                // is never left recorded as key.
                 // SDL drops relative mouse mode when focus goes, and a window
                 // made while the guest was disassociated never entered it.
                 crate::screen::apply_mouse_association();
@@ -520,29 +549,89 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             }
             match gained {
                 true => {
-                    let resigned = RESIGNED_MAIN.swap(0, std::sync::atomic::Ordering::AcqRel) as Id;
-                    announce_key(key);
-                    // A key window that cannot be main leaves main to the
-                    // window it was focused through, else to the one main
-                    // when the program last lost focus.
-                    if !key.is_null() && !answers(key, "canBecomeMainWindow") {
-                        announce_main(object);
-                        if main_window().is_null() {
-                            announce_main(resigned);
-                        }
+                    // Ignore a delayed focus-gain queued before `-orderOut:`:
+                    // a hidden window must not regain key or main.
+                    if !object.is_null() && !window::is_shown(object) {
+                        return;
                     }
+                    let key = if !key.is_null() && key != object && !window::is_shown(key) {
+                        window::clear_key_if(key);
+                        object
+                    } else {
+                        key
+                    };
+                    let focus_epoch =
+                        FOCUS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    refocused(object, key, focus_epoch);
                 }
                 // A menu opened from this window's chrome took the keyboard,
                 // which a Mac's menu bar does without the window resigning.
                 false if crate::decor::menu_open_over(object) => {}
                 false => {
-                    resign_key(key);
+                    let focus_epoch =
+                        FOCUS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    let key_epoch_before = KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+                    let main_epoch_before = MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+                    let key_resigned = if held_key.is_some() {
+                        resign_key(key)
+                    } else {
+                        false
+                    };
+                    let expected_key_epoch = key_epoch_before + u64::from(key_resigned);
+                    // Skip stale focus-loss handling if a key-resignation
+                    // callback already processed a newer host focus, key, or
+                    // main transition.
+                    if FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) != focus_epoch
+                        || KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+                            != expected_key_epoch
+                        || MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+                            != main_epoch_before
+                    {
+                        return;
+                    }
                     // The main window stays main while focus is on another
                     // window of this program.
                     if !window::has_host_focus() {
+                        // Cancel any in-flight pending key window on complete
+                        // host focus loss so an outer `announce_key_inner`
+                        // cannot later promote it after focus is gone.
+                        let pending =
+                            PENDING_KEY.swap(0, std::sync::atomic::Ordering::AcqRel) as Id;
+                        if !pending.is_null() {
+                            clear_deferred_main(pending);
+                            if forget(&ANNOUNCED, pending) {
+                                KEY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            }
+                        }
                         let main = main_window();
-                        resign_main(main);
-                        RESIGNED_MAIN.store(main as usize, std::sync::atomic::Ordering::Release);
+                        // Hold main from the moment it is taken: resign_main
+                        // posts a notification whose guest callback may drop
+                        // its last other reference, hide the window, or drive
+                        // a nested focus cycle. Publish restoration state
+                        // before dispatching so a nested handler's newer state
+                        // cannot be overwritten on unwind.
+                        let held_main = HeldAlive::new(main);
+                        if held_main.is_none() {
+                            if !main.is_null() {
+                                forget_announced(main);
+                            }
+                        } else {
+                            let main_was_shown = window::is_shown(main);
+                            RESIGNED_MAIN
+                                .store(main as usize, std::sync::atomic::Ordering::Release);
+                            let main_epoch_resign =
+                                MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+                            let main_resigned = resign_main(main);
+                            if main_was_shown
+                                && !window::is_shown(main)
+                                && FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+                                    == focus_epoch
+                                && MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+                                    == main_epoch_resign + u64::from(main_resigned)
+                            {
+                                forget(&RESIGNED_MAIN, main);
+                            }
+                        }
                     }
                 }
             }
@@ -1344,6 +1433,26 @@ fn replace_press(button: Button, press: Option<Press>) -> Option<Press> {
     old
 }
 
+/// Drop pressed-view captures belonging to `window` on focus loss so a missing
+/// release outside that window cannot retain a stale view or route a later drag
+/// to it, while preserving active presses in other windows.
+fn clear_presses_for(window: Id) {
+    if window.is_null() {
+        return;
+    }
+    let mut presses = PRESSES.get();
+    let mut dropped = [None; 3];
+    for (slot, out) in presses.iter_mut().zip(dropped.iter_mut()) {
+        if slot.is_some_and(|press| press.window == window) {
+            *out = slot.take();
+        }
+    }
+    PRESSES.set(presses);
+    for press in dropped.into_iter().flatten() {
+        objc::arc::release(press.view);
+    }
+}
+
 /// Where a positional event goes, and the press it ends, whose view is kept
 /// alive until the event has been delivered.
 struct Target {
@@ -1463,6 +1572,17 @@ pub fn route(window: Id, event: Id) {
         false => Target::to(responder_of(window)),
     };
     let start = target.view;
+    // Retain `start` across mouse-down callbacks through responder lookup: an
+    // `-acceptsFirstResponder` override can detach the view and dispatch a
+    // nested mouse-down that releases its `PRESSES` entry before `chain` runs.
+    let _held_start = if start.is_null() {
+        None
+    } else {
+        let Some(held) = HeldAlive::new(start) else {
+            return;
+        };
+        Some(held)
+    };
     if kind == kind::LEFT_MOUSE_DOWN {
         window::mouse_down(window, start);
         focus_clicked(window, start);
@@ -1502,15 +1622,25 @@ pub(crate) fn accepts_first_responder(view: Id) -> bool {
         return false;
     }
     // SAFETY: `BOOL (id, SEL)`, the class's own implementation.
-    unsafe {
+    darwin::call_as_darwin!(unsafe {
         let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> u8 =
             std::mem::transmute(method.implementation());
         f(view, sel) != 0
-    }
+    })
 }
 
 fn focus_clicked(window: Id, view: Id) {
-    if !accepts_first_responder(view) || responder_of(window) == view {
+    let prev_responder = responder_of(window);
+    if prev_responder == view || !accepts_first_responder(view) || responder_of(window) == view {
+        return;
+    }
+    // Revalidate both that `view` still belongs to `window` and that a nested
+    // click inside `-acceptsFirstResponder` did not already select a newer
+    // first responder.
+    // SAFETY: `view` is retained alive by the caller.
+    if responder_of(window) != prev_responder
+        || (crate::view::is_view(view) && unsafe { crate::view::window_of(view) } != window)
+    {
         return;
     }
     // SAFETY: `-makeFirstResponder:` is `BOOL (id, SEL, NSResponder *)`.
@@ -1891,6 +2021,62 @@ static MAIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::ne
 /// leave one window of the program a pump before it reaches another.
 static RESIGNED_MAIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Monotonic counts of the key and main announcements. Bumped whenever
+/// `ANNOUNCED` or `MAIN` changes, so a guest callback that reentrantly
+/// re-announces a window is not overwritten by the stale outer decision.
+static KEY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAIN_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Windows committed to `ANNOUNCED` / `MAIN` whose `DID_BECOME_*` notification
+/// has not yet been posted; suppresses an unmatched `DID_RESIGN_*` if a nested
+/// transition preempts them before they become key/main.
+static PENDING_KEY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PENDING_KEY_FOCUS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PENDING_MAIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PENDING_MAIN_FOCUS_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Monotonic counter incremented on every host focus gain or loss so
+/// eligibility callbacks cannot commit after an intervening focus change even
+/// when `ANNOUNCED` and `MAIN` were both initially nil.
+static FOCUS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Direct `-makeMainWindow` request deferred while the target window still
+/// owns `PENDING_KEY`, together with focus, main, and key epochs at request time.
+static DEFERRED_MAIN: std::sync::Mutex<Option<(usize, u64, u64, u64)>> =
+    std::sync::Mutex::new(None);
+
+fn record_deferred_main(object: Id, focus_epoch: u64, main_epoch: u64, key_epoch: u64) {
+    *DEFERRED_MAIN.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((object as usize, focus_epoch, main_epoch, key_epoch));
+}
+
+fn take_deferred_main(object: Id) -> Option<(u64, u64, u64)> {
+    let mut slot = DEFERRED_MAIN.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some_and(|(id, _, _, _)| id == object as usize) {
+        slot.take().map(|(_, fe, me, ke)| (fe, me, ke))
+    } else {
+        None
+    }
+}
+
+fn clear_deferred_main(object: Id) {
+    let mut slot = DEFERRED_MAIN.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some_and(|(id, _, _, _)| id == object as usize) {
+        *slot = None;
+    }
+}
+
+pub(crate) fn key_epoch() -> u64 {
+    KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn main_epoch() -> u64 {
+    MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn focus_epoch() -> u64 {
+    FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub(crate) fn main_window() -> Id {
     MAIN.load(std::sync::atomic::Ordering::Acquire) as Id
 }
@@ -1898,54 +2084,439 @@ pub(crate) fn main_window() -> Id {
 pub(crate) fn answers(object: Id, selector: &str) -> bool {
     // SAFETY: a window this crate made; both selectors are `BOOL (id, SEL)`,
     // sent so a subclass's override decides.
-    unsafe {
+    darwin::call_as_darwin!(unsafe {
         let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> u8 =
             std::mem::transmute(objc::msg::entry());
         f(object, objc::sel::get(selector)) != 0
+    })
+}
+
+/// One reference to a live object held across guest callbacks, which may drop
+/// their own. Built with `retain_if_alive`: a dying object is refused rather
+/// than resurrected by an unconditional retain.
+struct HeldAlive(Id);
+
+impl HeldAlive {
+    fn new(object: Id) -> Option<Self> {
+        if object.is_null() {
+            return None;
+        }
+        // SAFETY: `object` is a live or deallocating object from this crate.
+        unsafe { objc::arc::retain_if_alive(object) }.map(Self)
+    }
+}
+
+impl Drop for HeldAlive {
+    fn drop(&mut self) {
+        objc::arc::release(self.0);
+    }
+}
+
+struct KeyAnnouncement {
+    committed_key_epoch: Option<u64>,
+    wants_main: bool,
+    became_main: bool,
+}
+
+/// A window that just regained the host's focus becomes key, then main.
+///
+/// `RESIGNED_MAIN` is retained upfront without consuming the slot until a
+/// current transition succeeds, so a nested focus transfer interrupted during
+/// eligibility still finds the saved main window.
+fn refocused(object: Id, key: Id, focus_epoch: u64) {
+    let resigned = RESIGNED_MAIN.load(std::sync::atomic::Ordering::Acquire) as Id;
+    // Hold every candidate before any guest callback can release its last
+    // external reference.
+    let held_resigned = HeldAlive::new(resigned);
+    let held_object = HeldAlive::new(object);
+    let held_key = HeldAlive::new(key);
+    let object_was_shown = held_object.is_some() && window::is_shown(object);
+    let resigned_was_shown = held_resigned.is_some() && window::is_shown(resigned);
+    let key_epoch_before = KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let main_epoch_before = MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let announcement = if held_key.is_some() {
+        announce_key_inner(
+            key,
+            key_epoch_before,
+            main_epoch_before,
+            Some(focus_epoch),
+            false,
+        )
+    } else {
+        None
+    };
+    let Some(announcement) = announcement else {
+        // If a remembered key popup refused refocus, clear `window::KEY` so
+        // keyboard and text input do not continue routing to it.
+        if FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == focus_epoch
+            && KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) == key_epoch_before
+            && ANNOUNCED.load(std::sync::atomic::Ordering::Acquire) == 0
+        {
+            window::clear_key_if(key);
+        }
+        return;
+    };
+    let expected_key_epoch = announcement.committed_key_epoch.unwrap_or(key_epoch_before);
+    let focus_still_current = || {
+        FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == focus_epoch
+            && KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) == expected_key_epoch
+            && ANNOUNCED.load(std::sync::atomic::Ordering::Acquire) == key as usize
+    };
+    if !focus_still_current() {
+        return;
+    }
+    if announcement.wants_main {
+        if announcement.became_main && main_window() == key {
+            forget(&RESIGNED_MAIN, resigned);
+        }
+        return;
+    }
+    // A key window that cannot be main leaves main to the window it was
+    // focused through, else to the one main when the program last lost focus -
+    // unless a reentrant callback above already changed key/focus, chose a
+    // main window, cleared `RESIGNED_MAIN`, or hid the fallback candidate.
+    let focus_guard = Some((focus_epoch, key, expected_key_epoch));
+    if MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire) == main_epoch_before {
+        let mut promoted = false;
+        if held_object.is_some() && (!object_was_shown || window::is_shown(object)) {
+            promoted = announce_main_checked(object, focus_guard, None);
+        }
+        if !promoted
+            && main_window().is_null()
+            && focus_still_current()
+            && MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire) == main_epoch_before
+            && held_resigned.is_some()
+            && RESIGNED_MAIN.load(std::sync::atomic::Ordering::Acquire) == resigned as usize
+            && (!resigned_was_shown || window::is_shown(resigned))
+        {
+            promoted = announce_main_checked(resigned, focus_guard, Some(resigned));
+        }
+        if promoted && focus_still_current() && !main_window().is_null() {
+            forget(&RESIGNED_MAIN, resigned);
+        }
     }
 }
 
 /// `object` becomes the key window, and the main one when it can: the
 /// windows before it resign first, as AppKit orders them. Toolkits activate on
 /// these - Gecko only fires DOM focus events in a window it was told is key.
+#[cfg(test)]
 pub(crate) fn announce_key(object: Id) {
-    if object.is_null() || !answers(object, "canBecomeKeyWindow") {
-        return;
-    }
-    let key = ANNOUNCED.swap(object as usize, std::sync::atomic::Ordering::AcqRel) as Id;
-    let main = match answers(object, "canBecomeMainWindow") {
-        true => MAIN.swap(object as usize, std::sync::atomic::Ordering::AcqRel) as Id,
-        false => object,
+    let key_epoch = KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let main_epoch = MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let focus_epoch = FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let _ = announce_key_inner(object, key_epoch, main_epoch, Some(focus_epoch), false);
+}
+
+/// As [`announce_key`], when the caller already verified `-canBecomeKeyWindow`
+/// under `(key_epoch, main_epoch, focus_epoch)` so that overridable method is
+/// not run twice.
+pub(crate) fn announce_key_verified(object: Id, key_epoch: u64, main_epoch: u64, focus_epoch: u64) {
+    let _ = announce_key_inner(object, key_epoch, main_epoch, Some(focus_epoch), true);
+}
+
+fn announce_key_inner(
+    object: Id,
+    key_epoch: u64,
+    main_epoch: u64,
+    focus_epoch: Option<u64>,
+    already_checked: bool,
+) -> Option<KeyAnnouncement> {
+    // Hold `object` before any guest callback: an override may drop the last
+    // other reference to it, and a dying object must be refused.
+    let _object = HeldAlive::new(object)?;
+    // Complete all eligibility callbacks (`-canBecomeKeyWindow` and
+    // `-canBecomeMainWindow`) before committing `ANNOUNCED` or `MAIN`, so a
+    // reentrant key/main switch inside an override sees the real prior window
+    // and never loses its resignation notification.
+    let focus_stale = || {
+        focus_epoch.is_some_and(|expected| {
+            FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) != expected
+        })
     };
-    let _held = [object, key, main].map(objc::arc::Held::new);
-    if key != object && !key.is_null() {
+    let was_shown = window::is_shown(object);
+    if !already_checked {
+        if !answers(object, "canBecomeKeyWindow") {
+            return None;
+        }
+        if (was_shown && !window::is_shown(object))
+            || focus_stale()
+            || KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) != key_epoch
+        {
+            return None;
+        }
+    }
+    let was_shown_for_main = window::is_shown(object);
+    let wants_main = answers(object, "canBecomeMainWindow");
+    if (was_shown && !window::is_shown(object))
+        || window::is_tooltip(object)
+        || focus_stale()
+        || KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) != key_epoch
+    {
+        return None;
+    }
+
+    // Publish both `window::KEY` and `ANNOUNCED` together only after all
+    // eligibility callbacks finish, so they cannot diverge on reentry.
+    let current_focus_epoch =
+        focus_epoch.unwrap_or_else(|| FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire));
+    window::commit_key(object);
+    let key = ANNOUNCED.swap(object as usize, std::sync::atomic::Ordering::AcqRel) as Id;
+    let prev_key_was_pending = key != object && !key.is_null() && forget(&PENDING_KEY, key);
+    if prev_key_was_pending {
+        clear_deferred_main(key);
+    }
+    // If `object` already owns `PENDING_KEY` from an older host focus epoch
+    // (for example A's resign-key callback processed a newer host focus gain
+    // for pending B), transfer ownership to this newer focus transition so the
+    // stale outer call backs off instead of canceling B.
+    let take_over_pending = key == object
+        && PENDING_KEY.load(std::sync::atomic::Ordering::Acquire) == object as usize
+        && PENDING_KEY_FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+            != current_focus_epoch;
+    let committed_key_epoch = if key != object || take_over_pending {
+        PENDING_KEY.store(object as usize, std::sync::atomic::Ordering::Release);
+        PENDING_KEY_FOCUS_EPOCH.store(current_focus_epoch, std::sync::atomic::Ordering::Release);
+        Some(KEY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1)
+    } else {
+        None
+    };
+    let _key = HeldAlive::new(key);
+
+    if let Some(key_commit) = committed_key_epoch
+        && !take_over_pending
+        && !prev_key_was_pending
+        && _key.is_some()
+        && !key.is_null()
+        && KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) == key_commit
+    {
         post_for(key, window::DID_RESIGN_KEY);
     }
-    if main != object && !main.is_null() {
+
+    // If a host focus transition occurred during key resignation (for example
+    // final focus loss for a key-only prior window), cancel this pending key
+    // transition cleanly before promoting main or posting become notifications.
+    if focus_stale() {
+        if let Some(key_commit) = committed_key_epoch
+            && KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) == key_commit
+            && forget(&PENDING_KEY, object)
+        {
+            clear_deferred_main(object);
+            if forget(&ANNOUNCED, object) {
+                KEY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+        return None;
+    }
+
+    // If an outer transition already holds `PENDING_KEY` for `object`, let
+    // that owning transition handle main promotion so `DID_BECOME_MAIN` never
+    // precedes `DID_BECOME_KEY`.
+    let pending_owned_by_outer = committed_key_epoch.is_none()
+        && PENDING_KEY.load(std::sync::atomic::Ordering::Acquire) == object as usize;
+
+    // Defer swapping `MAIN` until after `DID_RESIGN_KEY` returns so a
+    // reentrant `-makeMainWindow` inside key resignation still resigns the
+    // real previous main window cleanly.
+    let (main, prev_main_was_pending, take_over_pending_main, committed_main_epoch) = if wants_main
+        && !pending_owned_by_outer
+        && !focus_stale()
+        && !(was_shown_for_main && !window::is_shown(object))
+        && (MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire) == main_epoch
+            || (MAIN.load(std::sync::atomic::Ordering::Acquire) == 0
+                && PENDING_MAIN.load(std::sync::atomic::Ordering::Acquire) == 0))
+        && committed_key_epoch.is_none_or(|key_commit| {
+            KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) == key_commit
+        }) {
+        let previous = MAIN.swap(object as usize, std::sync::atomic::Ordering::AcqRel) as Id;
+        let prev_pending =
+            previous != object && !previous.is_null() && forget(&PENDING_MAIN, previous);
+        let take_over_main = previous == object
+            && PENDING_MAIN.load(std::sync::atomic::Ordering::Acquire) == object as usize
+            && PENDING_MAIN_FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+                != current_focus_epoch;
+        let committed = if previous != object || take_over_main {
+            PENDING_MAIN.store(object as usize, std::sync::atomic::Ordering::Release);
+            PENDING_MAIN_FOCUS_EPOCH
+                .store(current_focus_epoch, std::sync::atomic::Ordering::Release);
+            Some(MAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1)
+        } else {
+            None
+        };
+        (previous, prev_pending, take_over_main, committed)
+    } else {
+        (object, false, false, None)
+    };
+    let _main = HeldAlive::new(main);
+
+    if let Some(main_commit) = committed_main_epoch
+        && !take_over_pending_main
+        && !prev_main_was_pending
+        && _main.is_some()
+        && !main.is_null()
+        && MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire) == main_commit
+    {
         post_for(main, window::DID_RESIGN_MAIN);
     }
-    if key != object {
+    // A guest callback above may have announced another window or lost host
+    // focus; only the transition that still owns the committed epoch becomes key/main.
+    let mut delivered_key = false;
+    if let Some(key_commit) = committed_key_epoch
+        && !focus_stale()
+        && KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) == key_commit
+        && ANNOUNCED.load(std::sync::atomic::Ordering::Acquire) == object as usize
+    {
+        forget(&PENDING_KEY, object);
         post_for(object, window::DID_BECOME_KEY);
+        delivered_key = true;
+    } else if let Some(key_commit) = committed_key_epoch
+        && KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) == key_commit
+        && forget(&PENDING_KEY, object)
+    {
+        clear_deferred_main(object);
+        if focus_stale() && forget(&ANNOUNCED, object) {
+            KEY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
-    if main != object {
-        post_for(object, window::DID_BECOME_MAIN);
+    let mut became_main = false;
+    if let Some(main_commit) = committed_main_epoch
+        && MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire) == main_commit
+        && MAIN.load(std::sync::atomic::Ordering::Acquire) == object as usize
+    {
+        if !focus_stale() {
+            forget(&PENDING_MAIN, object);
+            post_for(object, window::DID_BECOME_MAIN);
+            became_main = MAIN.load(std::sync::atomic::Ordering::Acquire) == object as usize;
+        } else if forget(&PENDING_MAIN, object) && forget(&MAIN, object) {
+            // Focus changed while resigning the old main; undo the uncommitted
+            // pending main slot so `object` is not stranded in `MAIN`/`PENDING_MAIN`.
+            MAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    } else if wants_main
+        && committed_main_epoch.is_none()
+        && !pending_owned_by_outer
+        && !focus_stale()
+        && MAIN.load(std::sync::atomic::Ordering::Acquire) == object as usize
+    {
+        became_main = true;
     }
+    // Replay a deferred direct `-makeMainWindow` request recorded while
+    // `object` owned `PENDING_KEY` (for example when `A`'s resign callback
+    // promoted `C` first and then requested `announce_main(B)`). Check key
+    // delivery and ownership before taking the slot so a nested non-owner
+    // cannot consume it prematurely.
+    if delivered_key
+        && !became_main
+        && let Some(key_commit) = committed_key_epoch
+        && KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) == key_commit
+        && ANNOUNCED.load(std::sync::atomic::Ordering::Acquire) == object as usize
+        && let Some((deferred_focus, deferred_main, deferred_key)) = take_deferred_main(object)
+        && deferred_key == key_commit
+        && FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == deferred_focus
+        && MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire) == deferred_main
+    {
+        became_main =
+            announce_main_checked(object, Some((deferred_focus, object, key_commit)), None);
+    } else if committed_key_epoch.is_some() {
+        // Consume any deferred request tied to this completed key transition so
+        // a later transition to `object` cannot replay an obsolete request.
+        clear_deferred_main(object);
+    }
+    Some(KeyAnnouncement {
+        committed_key_epoch,
+        wants_main,
+        became_main,
+    })
 }
 
 /// `-makeMainWindow`: `object` becomes main without becoming key.
 pub(crate) fn announce_main(object: Id) {
-    if object.is_null() || !answers(object, "canBecomeMainWindow") {
-        return;
+    let _ = announce_main_checked(object, None, None);
+}
+
+fn announce_main_checked(
+    object: Id,
+    focus_guard: Option<(u64, Id, u64)>,
+    require_resigned_slot: Option<Id>,
+) -> bool {
+    // Hold `object` before the guest's `-canBecomeMainWindow`.
+    let Some(_object) = HeldAlive::new(object) else {
+        return false;
+    };
+    let focus_epoch_before = focus_guard.map_or_else(
+        || FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+        |(fe, _, _)| fe,
+    );
+    let main_epoch = MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    // If an outer `announce_key_inner` owns `PENDING_KEY` for `object`, record
+    // this direct request with its epochs so `announce_key_inner` replays it
+    // immediately after `DID_BECOME_KEY` if still current.
+    if PENDING_KEY.load(std::sync::atomic::Ordering::Acquire) == object as usize {
+        let current_key_epoch = KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        record_deferred_main(object, focus_epoch_before, main_epoch, current_key_epoch);
+        return false;
+    }
+    // Remember the epoch and shown state before the guest decides: a reentrant
+    // callback that orders this window out, loses host focus, or announces
+    // another main must not be overwritten by this stale decision.
+    let was_shown = window::is_shown(object);
+    if !answers(object, "canBecomeMainWindow") {
+        return false;
+    }
+    if (was_shown && !window::is_shown(object))
+        || PENDING_KEY.load(std::sync::atomic::Ordering::Acquire) == object as usize
+        || FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) != focus_epoch_before
+        || MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire) != main_epoch
+    {
+        return false;
+    }
+    if let Some(expected_resigned) = require_resigned_slot
+        && RESIGNED_MAIN.load(std::sync::atomic::Ordering::Acquire) != expected_resigned as usize
+    {
+        return false;
+    }
+    if let Some((f_epoch, expected_key, k_epoch)) = focus_guard
+        && (FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) != f_epoch
+            || KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) != k_epoch
+            || ANNOUNCED.load(std::sync::atomic::Ordering::Acquire) != expected_key as usize)
+    {
+        return false;
     }
     let main = MAIN.swap(object as usize, std::sync::atomic::Ordering::AcqRel) as Id;
-    if main == object {
-        return;
+    let take_over_main = main == object
+        && PENDING_MAIN.load(std::sync::atomic::Ordering::Acquire) == object as usize
+        && PENDING_MAIN_FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+            != focus_epoch_before;
+    if main == object && !take_over_main {
+        return true;
     }
-    let _held = [object, main].map(objc::arc::Held::new);
-    if !main.is_null() {
+    let prev_main_was_pending = main != object && !main.is_null() && forget(&PENDING_MAIN, main);
+    PENDING_MAIN.store(object as usize, std::sync::atomic::Ordering::Release);
+    PENDING_MAIN_FOCUS_EPOCH.store(focus_epoch_before, std::sync::atomic::Ordering::Release);
+    let committed_main_epoch = MAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    // Hold the previous main immediately after taking it.
+    let _main = HeldAlive::new(main);
+    if !take_over_main
+        && !prev_main_was_pending
+        && _main.is_some()
+        && !main.is_null()
+        && MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire) == committed_main_epoch
+    {
         post_for(main, window::DID_RESIGN_MAIN);
     }
-    post_for(object, window::DID_BECOME_MAIN);
+    if MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire) == committed_main_epoch
+        && MAIN.load(std::sync::atomic::Ordering::Acquire) == object as usize
+    {
+        if FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == focus_epoch_before {
+            forget(&PENDING_MAIN, object);
+            post_for(object, window::DID_BECOME_MAIN);
+            return MAIN.load(std::sync::atomic::Ordering::Acquire) == object as usize;
+        }
+        if forget(&PENDING_MAIN, object) && forget(&MAIN, object) {
+            MAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+    false
 }
 
 /// Clear `slot` if it holds `object`, answering whether it did.
@@ -1962,25 +2533,67 @@ pub(crate) fn forget(slot: &std::sync::atomic::AtomicUsize, object: Id) -> bool 
 /// `object` stops being key and main, whichever it was: focus left it, or it
 /// left the screen.
 pub(crate) fn announce_resign(object: Id) {
-    let _held = objc::arc::Held::new(object);
-    resign_key(object);
-    resign_main(object);
-    forget(&RESIGNED_MAIN, object);
+    let Some(_held) = HeldAlive::new(object) else {
+        forget_announced(object);
+        return;
+    };
+    let key_epoch_before = KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let main_epoch_before = MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let focus_epoch_before = FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let key_resigned = resign_key(object);
+    let expected_key_epoch = key_epoch_before + u64::from(key_resigned);
+    // Resign main if no intervening main change occurred AND either `object`
+    // is hidden (cannot remain main even if a key-only panel took key) or
+    // focus/key stayed at the expected post-resignation state.
+    let main_resigned = if MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+        == main_epoch_before
+        && MAIN.load(std::sync::atomic::Ordering::Acquire) == object as usize
+        && (!window::is_shown(object)
+            || (FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == focus_epoch_before
+                && KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) == expected_key_epoch
+                && ANNOUNCED.load(std::sync::atomic::Ordering::Acquire) != object as usize))
+    {
+        resign_main(object)
+    } else {
+        false
+    };
+    if !window::is_shown(object)
+        || (FOCUS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == focus_epoch_before
+            && KEY_EPOCH.load(std::sync::atomic::Ordering::Acquire) == expected_key_epoch
+            && MAIN_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+                <= main_epoch_before + u64::from(main_resigned))
+    {
+        forget(&RESIGNED_MAIN, object);
+    }
 }
 
-fn resign_key(object: Id) {
+fn resign_key(object: Id) -> bool {
     if !object.is_null() && forget(&ANNOUNCED, object) {
-        post_for(object, window::DID_RESIGN_KEY);
+        let was_pending = forget(&PENDING_KEY, object);
+        if was_pending {
+            clear_deferred_main(object);
+        }
+        KEY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if !was_pending {
+            post_for(object, window::DID_RESIGN_KEY);
+        }
+        return true;
     }
+    false
 }
 
-fn resign_main(object: Id) {
+fn resign_main(object: Id) -> bool {
     if !object.is_null() && forget(&MAIN, object) {
-        post_for(object, window::DID_RESIGN_MAIN);
+        let was_pending = forget(&PENDING_MAIN, object);
+        MAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if !was_pending {
+            post_for(object, window::DID_RESIGN_MAIN);
+        }
+        return true;
     }
+    false
 }
 
-#[cfg(test)]
 pub(crate) fn announced_key() -> Id {
     ANNOUNCED.load(std::sync::atomic::Ordering::Acquire) as Id
 }
@@ -1988,9 +2601,16 @@ pub(crate) fn announced_key() -> Id {
 /// A window being freed is no longer the announced one; nothing is posted
 /// about an object that is going.
 pub(crate) fn forget_announced(object: Id) {
-    forget(&ANNOUNCED, object);
-    forget(&MAIN, object);
+    if forget(&ANNOUNCED, object) {
+        forget(&PENDING_KEY, object);
+        KEY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    if forget(&MAIN, object) {
+        forget(&PENDING_MAIN, object);
+        MAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     forget(&RESIGNED_MAIN, object);
+    clear_deferred_main(object);
 }
 
 /// Send the window notification `name` about `object` to its delegate and to
@@ -2795,5 +3415,652 @@ mod modal_presentation_tests {
             0,
             "modal presentation must not invoke arbitrary guest pump hooks"
         );
+    }
+
+    use foundation::geometry::{NSRect, NSSize};
+
+    fn make_test_window(
+        superclass: &'static std::ffi::CStr,
+        name: &'static std::ffi::CStr,
+        methods: &[(&str, objc::class::Imp, &'static std::ffi::CStr)],
+    ) -> Id {
+        crate::bootstrap();
+        let class = objc::class::allocate_pair(objc::class::lookup(superclass), name, 0)
+            .expect("a fresh window subclass name");
+        for &(selector, imp, types) in methods {
+            assert!(class.add_method(objc::sel::get(selector), imp, types));
+        }
+        objc::class::register_pair(class);
+        let object = objc::object::create_instance(class, 0);
+        let rect = NSRect {
+            origin: NSPoint::default(),
+            size: NSSize {
+                width: 140.0,
+                height: 100.0,
+            },
+        };
+        // SAFETY: a fresh window this test made, backed by SDL's dummy video.
+        assert!(unsafe { crate::window::init_with_content_rect_for_tests(object, rect) });
+        object
+    }
+
+    fn make_test_object(
+        superclass: &'static std::ffi::CStr,
+        name: &'static std::ffi::CStr,
+        methods: &[(&str, objc::class::Imp, &'static std::ffi::CStr)],
+    ) -> Id {
+        crate::bootstrap();
+        let class = objc::class::allocate_pair(objc::class::lookup(superclass), name, 0)
+            .expect("a fresh object subclass name");
+        for &(selector, imp, types) in methods {
+            assert!(class.add_method(objc::sel::get(selector), imp, types));
+        }
+        objc::class::register_pair(class);
+        objc::object::create_instance(class, 0)
+    }
+
+    /// A subclass's `-canBecomeKeyWindow` that announces another window must
+    /// keep that reentrant announcement; the outer `announce_key` is stale.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_reentrant_can_become_key_window_does_not_overwrite_the_outer_key() {
+        use objc::sel::Sel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        static REENTRANT_TARGET: AtomicUsize = AtomicUsize::new(0);
+        static REACHED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn can_become_key(_receiver: Id, _sel: Sel) -> u8 {
+            REACHED.fetch_add(1, Ordering::SeqCst);
+            let target = REENTRANT_TARGET.load(Ordering::SeqCst) as Id;
+            if !target.is_null() {
+                crate::event::announce_key(target);
+            }
+            1
+        }
+        super::ANNOUNCED.store(0, Ordering::SeqCst);
+        super::MAIN.store(0, Ordering::SeqCst);
+        super::RESIGNED_MAIN.store(0, Ordering::SeqCst);
+        super::KEY_EPOCH.store(0, Ordering::SeqCst);
+        super::MAIN_EPOCH.store(0, Ordering::SeqCst);
+
+        let reentrant = make_test_window(
+            c"NSWindow",
+            c"ReentrantKeyWindow",
+            &[(
+                "canBecomeKeyWindow",
+                can_become_key as objc::class::Imp,
+                c"c16@0:8",
+            )],
+        );
+        let other = make_test_window(c"NSWindow", c"ReentrantKeyTarget", &[]);
+        REENTRANT_TARGET.store(other as usize, Ordering::SeqCst);
+
+        crate::event::announce_key(reentrant);
+
+        assert_eq!(REACHED.load(Ordering::SeqCst), 1, "the override ran");
+        assert_eq!(
+            super::announced_key(),
+            other,
+            "the reentrant key window is kept, not overwritten by the outer one"
+        );
+
+        objc::arc::release(reentrant);
+        objc::arc::release(other);
+        super::ANNOUNCED.store(0, Ordering::SeqCst);
+        super::MAIN.store(0, Ordering::SeqCst);
+    }
+
+    /// A subclass's `-canBecomeMainWindow` that announces another main window
+    /// must survive both `-makeMainWindow` and an outer `announce_key`.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn reentrant_can_become_main_window_does_not_overwrite_the_outer_main() {
+        use objc::sel::Sel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        static REENTRANT_MAIN_TARGET: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn can_become_main(_receiver: Id, _sel: Sel) -> u8 {
+            let target = REENTRANT_MAIN_TARGET.load(Ordering::SeqCst) as Id;
+            if !target.is_null() {
+                crate::event::announce_main(target);
+            }
+            1
+        }
+        let reset = || {
+            super::ANNOUNCED.store(0, Ordering::SeqCst);
+            super::MAIN.store(0, Ordering::SeqCst);
+            super::RESIGNED_MAIN.store(0, Ordering::SeqCst);
+            super::KEY_EPOCH.store(0, Ordering::SeqCst);
+            super::MAIN_EPOCH.store(0, Ordering::SeqCst);
+        };
+
+        let reentrant = make_test_window(
+            c"NSWindow",
+            c"ReentrantMainWindow",
+            &[(
+                "canBecomeMainWindow",
+                can_become_main as objc::class::Imp,
+                c"c16@0:8",
+            )],
+        );
+        let other = make_test_window(c"NSWindow", c"ReentrantMainTarget", &[]);
+        REENTRANT_MAIN_TARGET.store(other as usize, Ordering::SeqCst);
+
+        // -makeMainWindow: the reentrant main wins over the outer one.
+        reset();
+        crate::event::announce_main(reentrant);
+        assert_eq!(
+            super::main_window(),
+            other,
+            "the reentrant main window is kept over the stale makeMainWindow"
+        );
+
+        // announce_key: the outer window still becomes key, but must not steal
+        // main from the window announced reentrantly.
+        reset();
+        crate::event::announce_key(reentrant);
+        assert_eq!(
+            super::announced_key(),
+            reentrant,
+            "the outer window still becomes key"
+        );
+        assert_eq!(
+            super::main_window(),
+            other,
+            "the reentrant main window survives the outer key announcement"
+        );
+
+        objc::arc::release(reentrant);
+        objc::arc::release(other);
+        reset();
+    }
+
+    /// A `RESIGNED_MAIN` window whose last external reference is released
+    /// inside focus-restoration's `announce_key` callback stays alive through
+    /// `announce_main(resigned)` instead of being used after free.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn focusing_a_window_keeps_a_resigned_main_alive_until_it_is_reannounced() {
+        use objc::sel::Sel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        static DEALLOCATED: AtomicUsize = AtomicUsize::new(0);
+        static ALIVE_AT_BECOME_MAIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+        static SUPER_DEALLOC: AtomicUsize = AtomicUsize::new(0);
+        static RELEASE_TARGET: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn dealloc(object: Id, sel: Sel) {
+            DEALLOCATED.fetch_add(1, Ordering::SeqCst);
+            let imp = SUPER_DEALLOC.load(Ordering::SeqCst);
+            // SAFETY: superclass `-dealloc` IMP looked up on `NSWindow`.
+            unsafe {
+                let super_dealloc: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(imp);
+                super_dealloc(object, sel);
+            }
+        }
+        unsafe extern "C" fn window_did_become_main(_delegate: Id, _sel: Sel, _note: Id) {
+            ALIVE_AT_BECOME_MAIN.store(DEALLOCATED.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        unsafe extern "C" fn can_become_key_releasing(_receiver: Id, _sel: Sel) -> u8 {
+            let target = RELEASE_TARGET.load(Ordering::SeqCst) as Id;
+            if !target.is_null() {
+                objc::arc::release(target);
+            }
+            1
+        }
+        unsafe extern "C" fn cannot_be_main(_receiver: Id, _sel: Sel) -> u8 {
+            0
+        }
+
+        crate::bootstrap();
+        super::ANNOUNCED.store(0, Ordering::SeqCst);
+        super::MAIN.store(0, Ordering::SeqCst);
+        super::RESIGNED_MAIN.store(0, Ordering::SeqCst);
+        super::KEY_EPOCH.store(0, Ordering::SeqCst);
+        super::MAIN_EPOCH.store(0, Ordering::SeqCst);
+        DEALLOCATED.store(0, Ordering::SeqCst);
+        ALIVE_AT_BECOME_MAIN.store(usize::MAX, Ordering::SeqCst);
+
+        let super_imp = objc::class::method_implementation(
+            objc::class::lookup(c"NSWindow").expect("NSWindow"),
+            objc::sel::get("dealloc"),
+        );
+        SUPER_DEALLOC.store(super_imp as usize, Ordering::SeqCst);
+
+        let resigned = make_test_window(
+            c"NSWindow",
+            c"ResignedMainWindow",
+            &[("dealloc", dealloc as objc::class::Imp, c"v16@0:8")],
+        );
+        let observer = make_test_object(
+            c"NSObject",
+            c"ResignedMainObserver",
+            &[(
+                "windowDidBecomeMain:",
+                window_did_become_main as objc::class::Imp,
+                c"v24@0:8@16",
+            )],
+        );
+        // SAFETY: setting the delegate of a window this test made.
+        unsafe {
+            objc::msg_send!(resigned, objc::sel::get("setDelegate:"), observer => Id; ());
+        }
+
+        let key = make_test_window(
+            c"NSWindow",
+            c"FocusKeyWindow",
+            &[
+                (
+                    "canBecomeKeyWindow",
+                    can_become_key_releasing as objc::class::Imp,
+                    c"c16@0:8",
+                ),
+                (
+                    "canBecomeMainWindow",
+                    cannot_be_main as objc::class::Imp,
+                    c"c16@0:8",
+                ),
+            ],
+        );
+        let object = make_test_window(
+            c"NSWindow",
+            c"FocusObjectWindow",
+            &[(
+                "canBecomeMainWindow",
+                cannot_be_main as objc::class::Imp,
+                c"c16@0:8",
+            )],
+        );
+
+        RELEASE_TARGET.store(resigned as usize, Ordering::SeqCst);
+        super::RESIGNED_MAIN.store(resigned as usize, Ordering::Release);
+
+        super::refocused(object, key, super::FOCUS_EPOCH.load(Ordering::Acquire));
+
+        assert_eq!(
+            ALIVE_AT_BECOME_MAIN.load(Ordering::SeqCst),
+            0,
+            "the resigned main was still alive when it was re-announced as main"
+        );
+        assert_eq!(
+            DEALLOCATED.load(Ordering::SeqCst),
+            1,
+            "the resigned main was freed exactly once, after the re-announcement"
+        );
+
+        objc::arc::release(key);
+        objc::arc::release(object);
+        objc::arc::release(observer);
+        super::ANNOUNCED.store(0, Ordering::SeqCst);
+        super::MAIN.store(0, Ordering::SeqCst);
+        super::RESIGNED_MAIN.store(0, Ordering::SeqCst);
+        super::PENDING_KEY.store(0, Ordering::SeqCst);
+        super::PENDING_MAIN.store(0, Ordering::SeqCst);
+    }
+
+    /// Host focus (`Event::WindowFocus { gained: true }`) must not leave a
+    /// window recorded as `key_window()` when `-canBecomeKeyWindow` refuses.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn host_focus_does_not_record_key_when_can_become_key_window_refuses() {
+        use objc::sel::Sel;
+        use std::sync::atomic::Ordering;
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        unsafe extern "C" fn refuse(_receiver: Id, _sel: Sel) -> u8 {
+            0
+        }
+
+        crate::bootstrap();
+        window::set_key_window(std::ptr::null_mut());
+        super::ANNOUNCED.store(0, Ordering::SeqCst);
+        super::MAIN.store(0, Ordering::SeqCst);
+        super::RESIGNED_MAIN.store(0, Ordering::SeqCst);
+        super::PENDING_KEY.store(0, Ordering::SeqCst);
+        super::PENDING_MAIN.store(0, Ordering::SeqCst);
+
+        let refusing = make_test_window(
+            c"NSWindow",
+            c"RefusingFocusWindow",
+            &[("canBecomeKeyWindow", refuse as objc::class::Imp, c"c16@0:8")],
+        );
+        // Mark the window shown so the focus-gain event reaches `-canBecomeKeyWindow`.
+        // SAFETY: `refusing` is a live `NSWindow` with `-orderFront:`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            f(
+                refusing,
+                objc::sel::get("orderFront:"),
+                std::ptr::null_mut(),
+            );
+        }
+        // SAFETY: `refusing` is a live `NSWindow` with an SDL window.
+        let sdl_id = sdl3::video::window_id(unsafe { window::sdl_window(refusing) });
+        assert_ne!(sdl_id, 0);
+
+        super::deliver(sdl3::video::Event::WindowFocus {
+            window: sdl_id,
+            gained: true,
+        });
+
+        assert!(
+            window::key_window().is_null(),
+            "refusing window must not remain recorded in KEY after WindowFocus"
+        );
+        assert!(
+            super::announced_key().is_null(),
+            "refusing window must not be announced as key"
+        );
+
+        objc::arc::release(refusing);
+        window::set_key_window(std::ptr::null_mut());
+    }
+
+    /// During A -> B, if A's `windowDidResignKey:` callback announces C, C must
+    /// not post an unmatched `windowDidResignKey:` for B (which never became key).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn reentrant_key_switch_during_resign_suppresses_unmatched_pending_resign() {
+        use objc::sel::Sel;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        static EVENTS: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
+        static REDIRECT_TARGET: AtomicUsize = AtomicUsize::new(0);
+        static WINDOW_A: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn on_resign_key(_delegate: Id, _sel: Sel, note: Id) {
+            let sender = unsafe { objc::msg_send!(note, objc::sel::get("object"); Id) };
+            EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(("resignKey", sender as usize));
+            if sender as usize == WINDOW_A.load(Ordering::SeqCst) {
+                let target = REDIRECT_TARGET.swap(0, Ordering::SeqCst) as Id;
+                if !target.is_null() {
+                    super::announce_key(target);
+                }
+            }
+        }
+        unsafe extern "C" fn on_become_key(_delegate: Id, _sel: Sel, note: Id) {
+            let sender = unsafe { objc::msg_send!(note, objc::sel::get("object"); Id) };
+            EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(("becomeKey", sender as usize));
+        }
+        unsafe extern "C" fn cannot_be_main(_receiver: Id, _sel: Sel) -> u8 {
+            0
+        }
+
+        crate::bootstrap();
+        window::set_key_window(std::ptr::null_mut());
+        super::ANNOUNCED.store(0, Ordering::SeqCst);
+        super::MAIN.store(0, Ordering::SeqCst);
+        super::PENDING_KEY.store(0, Ordering::SeqCst);
+        super::PENDING_MAIN.store(0, Ordering::SeqCst);
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        let delegate = make_test_object(
+            c"NSObject",
+            c"PendingResignDelegate",
+            &[
+                (
+                    "windowDidResignKey:",
+                    on_resign_key as objc::class::Imp,
+                    c"v24@0:8@16",
+                ),
+                (
+                    "windowDidBecomeKey:",
+                    on_become_key as objc::class::Imp,
+                    c"v24@0:8@16",
+                ),
+            ],
+        );
+        let a = make_test_window(
+            c"NSWindow",
+            c"PendingResignWinA",
+            &[(
+                "canBecomeMainWindow",
+                cannot_be_main as objc::class::Imp,
+                c"c16@0:8",
+            )],
+        );
+        let b = make_test_window(
+            c"NSWindow",
+            c"PendingResignWinB",
+            &[(
+                "canBecomeMainWindow",
+                cannot_be_main as objc::class::Imp,
+                c"c16@0:8",
+            )],
+        );
+        let c = make_test_window(
+            c"NSWindow",
+            c"PendingResignWinC",
+            &[(
+                "canBecomeMainWindow",
+                cannot_be_main as objc::class::Imp,
+                c"c16@0:8",
+            )],
+        );
+        for w in [a, b, c] {
+            // SAFETY: setting the delegate of a live test window.
+            unsafe { objc::msg_send!(w, objc::sel::get("setDelegate:"), delegate => Id; ()) };
+        }
+
+        super::announce_key(a);
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        WINDOW_A.store(a as usize, Ordering::SeqCst);
+        REDIRECT_TARGET.store(c as usize, Ordering::SeqCst);
+
+        super::announce_key(b);
+
+        assert_eq!(
+            *EVENTS.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![("resignKey", a as usize), ("becomeKey", c as usize)],
+            "preempted B must receive neither resignKey nor becomeKey"
+        );
+        assert_eq!(super::announced_key(), c);
+        assert_eq!(window::key_window(), c);
+
+        objc::arc::release(a);
+        objc::arc::release(b);
+        objc::arc::release(c);
+        objc::arc::release(delegate);
+        window::set_key_window(std::ptr::null_mut());
+        super::ANNOUNCED.store(0, Ordering::SeqCst);
+        super::MAIN.store(0, Ordering::SeqCst);
+        super::PENDING_KEY.store(0, Ordering::SeqCst);
+        super::PENDING_MAIN.store(0, Ordering::SeqCst);
+    }
+
+    /// Reannouncing a pending key window `B` from `A`'s `windowDidResignKey:`
+    /// callback must keep `DID_BECOME_KEY` before `DID_BECOME_MAIN` on `B`.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn reannouncing_pending_key_preserves_become_key_before_become_main_order() {
+        use objc::sel::Sel;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        static EVENTS: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
+        static REANNOUNCE_TARGET: AtomicUsize = AtomicUsize::new(0);
+        static INTERVENING_MAIN_TARGET: AtomicUsize = AtomicUsize::new(0);
+        static ANNOUNCE_MAIN_TARGET: AtomicUsize = AtomicUsize::new(0);
+        static WIN_A: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn on_resign_key(_delegate: Id, _sel: Sel, note: Id) {
+            let sender = unsafe { objc::msg_send!(note, objc::sel::get("object"); Id) };
+            EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(("resignKey", sender as usize));
+            if sender as usize == WIN_A.load(Ordering::SeqCst) {
+                let target = REANNOUNCE_TARGET.swap(0, Ordering::SeqCst) as Id;
+                if !target.is_null() {
+                    super::announce_key(target);
+                }
+                let mid_main = INTERVENING_MAIN_TARGET.swap(0, Ordering::SeqCst) as Id;
+                if !mid_main.is_null() {
+                    super::announce_main(mid_main);
+                }
+                let main_target = ANNOUNCE_MAIN_TARGET.swap(0, Ordering::SeqCst) as Id;
+                if !main_target.is_null() {
+                    super::announce_main(main_target);
+                }
+            }
+        }
+        unsafe extern "C" fn on_resign_main(_delegate: Id, _sel: Sel, note: Id) {
+            let sender = unsafe { objc::msg_send!(note, objc::sel::get("object"); Id) };
+            EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(("resignMain", sender as usize));
+        }
+        unsafe extern "C" fn on_become_key(_delegate: Id, _sel: Sel, note: Id) {
+            let sender = unsafe { objc::msg_send!(note, objc::sel::get("object"); Id) };
+            EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(("becomeKey", sender as usize));
+        }
+        unsafe extern "C" fn on_become_main(_delegate: Id, _sel: Sel, note: Id) {
+            let sender = unsafe { objc::msg_send!(note, objc::sel::get("object"); Id) };
+            EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(("becomeMain", sender as usize));
+        }
+
+        crate::bootstrap();
+        window::set_key_window(std::ptr::null_mut());
+        super::ANNOUNCED.store(0, Ordering::SeqCst);
+        super::MAIN.store(0, Ordering::SeqCst);
+        super::PENDING_KEY.store(0, Ordering::SeqCst);
+        super::PENDING_MAIN.store(0, Ordering::SeqCst);
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        let delegate = make_test_object(
+            c"NSObject",
+            c"PendingMainOrderDelegate",
+            &[
+                (
+                    "windowDidResignKey:",
+                    on_resign_key as objc::class::Imp,
+                    c"v24@0:8@16",
+                ),
+                (
+                    "windowDidResignMain:",
+                    on_resign_main as objc::class::Imp,
+                    c"v24@0:8@16",
+                ),
+                (
+                    "windowDidBecomeKey:",
+                    on_become_key as objc::class::Imp,
+                    c"v24@0:8@16",
+                ),
+                (
+                    "windowDidBecomeMain:",
+                    on_become_main as objc::class::Imp,
+                    c"v24@0:8@16",
+                ),
+            ],
+        );
+        let a = make_test_window(c"NSWindow", c"PendingMainOrderWinA", &[]);
+        let b = make_test_window(c"NSWindow", c"PendingMainOrderWinB", &[]);
+        let c = make_test_window(c"NSWindow", c"PendingMainOrderWinC", &[]);
+        for w in [a, b, c] {
+            // SAFETY: setting the delegate of a live test window.
+            unsafe { objc::msg_send!(w, objc::sel::get("setDelegate:"), delegate => Id; ()) };
+        }
+
+        super::announce_key(a);
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        WIN_A.store(a as usize, Ordering::SeqCst);
+        REANNOUNCE_TARGET.store(b as usize, Ordering::SeqCst);
+        INTERVENING_MAIN_TARGET.store(0, Ordering::SeqCst);
+        ANNOUNCE_MAIN_TARGET.store(b as usize, Ordering::SeqCst);
+
+        super::announce_key(b);
+
+        assert_eq!(
+            *EVENTS.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![
+                ("resignKey", a as usize),
+                ("resignMain", a as usize),
+                ("becomeKey", b as usize),
+                ("becomeMain", b as usize),
+            ],
+            "reannouncing pending key B or calling announce_main(B) directly must still deliver becomeKey before becomeMain"
+        );
+        assert_eq!(super::announced_key(), b);
+        assert_eq!(super::main_window(), b);
+
+        // Intervening-main case: while B is pending key, A's resign callback
+        // promotes C to main and then requests `announce_main(B)`. B must
+        // receive `becomeKey` first and then replay the deferred main request
+        // (resigning C before becoming main).
+        super::announce_key(a);
+        EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        WIN_A.store(a as usize, Ordering::SeqCst);
+        REANNOUNCE_TARGET.store(0, Ordering::SeqCst);
+        INTERVENING_MAIN_TARGET.store(c as usize, Ordering::SeqCst);
+        ANNOUNCE_MAIN_TARGET.store(b as usize, Ordering::SeqCst);
+
+        super::announce_key(b);
+
+        assert_eq!(
+            *EVENTS.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![
+                ("resignKey", a as usize),
+                ("resignMain", a as usize),
+                ("becomeMain", c as usize),
+                ("becomeKey", b as usize),
+                ("resignMain", c as usize),
+                ("becomeMain", b as usize),
+            ],
+            "deferred announce_main(B) after intervening main C must replay after B becomes key"
+        );
+        assert_eq!(super::announced_key(), b);
+        assert_eq!(super::main_window(), b);
+
+        objc::arc::release(a);
+        objc::arc::release(b);
+        objc::arc::release(c);
+        objc::arc::release(delegate);
+        window::set_key_window(std::ptr::null_mut());
+        super::ANNOUNCED.store(0, Ordering::SeqCst);
+        super::MAIN.store(0, Ordering::SeqCst);
+        super::PENDING_KEY.store(0, Ordering::SeqCst);
+        super::PENDING_MAIN.store(0, Ordering::SeqCst);
     }
 }
