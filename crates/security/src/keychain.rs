@@ -1,14 +1,17 @@
 #![allow(non_snake_case)]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use corefoundation::base::CFTypeRef;
 
-/// `OSStatus`, in the two values these calls answer with.
+/// `OSStatus`, in the values these calls answer with.
 pub(crate) type OSStatus = i32;
 pub(crate) const SUCCESS: OSStatus = 0;
+/// `errSecIO`.
+pub(crate) const IO: OSStatus = -36;
 /// `errSecItemNotFound`.
 pub(crate) const ITEM_NOT_FOUND: OSStatus = -25300;
 /// `errSecDuplicateItem`.
@@ -165,13 +168,28 @@ impl Identity {
     }
 }
 
-static ITEMS: Mutex<BTreeMap<Identity, Vec<u8>>> = Mutex::new(BTreeMap::new());
-static LOADED: std::sync::Once = std::sync::Once::new();
+#[derive(Default)]
+struct StoreState {
+    loaded: bool,
+    items: BTreeMap<Identity, Vec<u8>>,
+}
 
-fn items() -> std::sync::MutexGuard<'static, BTreeMap<Identity, Vec<u8>>> {
-    LOADED.call_once(|| {
-        *ITEMS.lock().unwrap_or_else(|e| e.into_inner()) = load();
-    });
+impl StoreState {
+    fn load(&mut self, path: &Path) -> Result<&mut BTreeMap<Identity, Vec<u8>>, OSStatus> {
+        if !self.loaded {
+            self.items = load_from(path)?;
+            self.loaded = true;
+        }
+        Ok(&mut self.items)
+    }
+}
+
+static ITEMS: Mutex<StoreState> = Mutex::new(StoreState {
+    loaded: false,
+    items: BTreeMap::new(),
+});
+
+fn items() -> std::sync::MutexGuard<'static, StoreState> {
     ITEMS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -179,36 +197,83 @@ fn items() -> std::sync::MutexGuard<'static, BTreeMap<Identity, Vec<u8>>> {
 pub(crate) fn find_generic(
     service: Option<&str>,
     account: Option<&str>,
-) -> Option<(Identity, Vec<u8>)> {
-    items()
+) -> Result<Option<(Identity, Vec<u8>)>, OSStatus> {
+    let mut store = items();
+    Ok(store
+        .load(&store_path())?
         .iter()
         .find(|(identity, _)| {
             identity.class == "genp"
                 && service.is_none_or(|service| identity.service == service)
                 && account.is_none_or(|account| identity.account == account)
         })
-        .map(|(identity, value)| (identity.clone(), value.clone()))
+        .map(|(identity, value)| (identity.clone(), value.clone())))
 }
 
-/// Store `value`, or `false` if there is an item of that identity.
-pub(crate) fn add(identity: Identity, value: Vec<u8>) -> bool {
-    let mut items = items();
+/// Store `value`, or return `DUPLICATE_ITEM` / `IO` without mutating state.
+pub(crate) fn add(identity: Identity, value: Vec<u8>) -> Result<(), OSStatus> {
+    let mut store = items();
+    add_at(&store_path(), &mut store, identity, value)
+}
+
+/// Delete the item, or return `ITEM_NOT_FOUND` / `IO` without mutating state.
+pub(crate) fn remove(identity: &Identity) -> Result<(), OSStatus> {
+    let mut store = items();
+    remove_at(&store_path(), &mut store, identity)
+}
+
+/// Update an existing item, or return `ITEM_NOT_FOUND` / `IO` without mutating state.
+pub(crate) fn update(identity: Identity, value: Vec<u8>) -> Result<(), OSStatus> {
+    let mut store = items();
+    update_at(&store_path(), &mut store, identity, value)
+}
+
+fn add_at(
+    path: &Path,
+    store: &mut StoreState,
+    identity: Identity,
+    value: Vec<u8>,
+) -> Result<(), OSStatus> {
+    let items = store.load(path)?;
     if items.contains_key(&identity) {
-        return false;
+        return Err(DUPLICATE_ITEM);
     }
-    items.insert(identity, value);
-    save(&items);
-    true
+    items.insert(identity.clone(), value);
+    if let Err(status) = save_to(path, items) {
+        items.remove(&identity);
+        return Err(status);
+    }
+    Ok(())
 }
 
-/// Delete the item, or `false` if there is none.
-pub(crate) fn remove(identity: &Identity) -> bool {
-    let mut items = items();
-    let removed = items.remove(identity).is_some();
-    if removed {
-        save(&items);
+fn remove_at(path: &Path, store: &mut StoreState, identity: &Identity) -> Result<(), OSStatus> {
+    let items = store.load(path)?;
+    let Some(previous) = items.remove(identity) else {
+        return Err(ITEM_NOT_FOUND);
+    };
+    if let Err(status) = save_to(path, items) {
+        items.insert(identity.clone(), previous);
+        return Err(status);
     }
-    removed
+    Ok(())
+}
+
+fn update_at(
+    path: &Path,
+    store: &mut StoreState,
+    identity: Identity,
+    value: Vec<u8>,
+) -> Result<(), OSStatus> {
+    let items = store.load(path)?;
+    let Some(slot) = items.get_mut(&identity) else {
+        return Err(ITEM_NOT_FOUND);
+    };
+    let previous = std::mem::replace(slot, value);
+    if let Err(status) = save_to(path, items) {
+        items.insert(identity, previous);
+        return Err(status);
+    }
+    Ok(())
 }
 
 fn store_path() -> PathBuf {
@@ -220,11 +285,14 @@ fn store_path() -> PathBuf {
 /// Hex rather than raw bytes because the value is a `CFData` and may hold
 /// anything, including a tab, a newline or a zero - and the three fields around
 /// it are the identity, which must stay readable for the file to be debuggable.
-fn load() -> BTreeMap<Identity, Vec<u8>> {
-    let Ok(text) = std::fs::read_to_string(store_path()) else {
-        return BTreeMap::new();
+fn load_from(path: &Path) -> Result<BTreeMap<Identity, Vec<u8>>, OSStatus> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(_) => return Err(IO),
     };
-    text.lines()
+    Ok(text
+        .lines()
         .filter_map(|line| {
             let mut f = line.split('\t');
             let identity = Identity {
@@ -234,10 +302,11 @@ fn load() -> BTreeMap<Identity, Vec<u8>> {
             };
             Some((identity, from_hex(f.next()?)?))
         })
-        .collect()
+        .collect())
 }
 
-fn save(items: &BTreeMap<Identity, Vec<u8>>) {
+fn save_to(path: &Path, items: &BTreeMap<Identity, Vec<u8>>) -> Result<(), OSStatus> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let mut text = String::new();
     for (identity, value) in items {
         text.push_str(&format!(
@@ -248,11 +317,26 @@ fn save(items: &BTreeMap<Identity, Vec<u8>>) {
             to_hex(value)
         ));
     }
-    let path = store_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|_| IO)?;
     }
-    let _ = std::fs::write(path, text);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("rosemary-items.tsv");
+    let temp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if std::fs::write(&temp, &text).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(IO);
+    }
+    if std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(IO);
+    }
+    Ok(())
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -353,8 +437,8 @@ pub unsafe extern "C" fn SecItemAdd(attributes: CFTypeRef, result: *mut CFTypeRe
         return PARAM;
     };
     match add(identity, data) {
-        true => SUCCESS,
-        false => DUPLICATE_ITEM,
+        Ok(()) => SUCCESS,
+        Err(status) => status,
     }
 }
 
@@ -377,7 +461,15 @@ pub unsafe extern "C" fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTy
         return PARAM;
     }
     let identity = unsafe { identity_of(query) };
-    let Some(data) = items().get(&identity).cloned() else {
+    let data = {
+        let mut store = items();
+        let items = match store.load(&store_path()) {
+            Ok(items) => items,
+            Err(status) => return status,
+        };
+        items.get(&identity).cloned()
+    };
+    let Some(data) = data else {
         return ITEM_NOT_FOUND;
     };
     if result.is_null() {
@@ -402,8 +494,8 @@ pub unsafe extern "C" fn SecItemDelete(query: CFTypeRef) -> OSStatus {
     }
     let identity = unsafe { identity_of(query) };
     match remove(&identity) {
-        true => SUCCESS,
-        false => ITEM_NOT_FOUND,
+        Ok(()) => SUCCESS,
+        Err(status) => status,
     }
 }
 
@@ -424,13 +516,10 @@ pub unsafe extern "C" fn SecItemUpdate(query: CFTypeRef, changes: CFTypeRef) -> 
     let Some(data) = (unsafe { value_data(changes) }) else {
         return PARAM;
     };
-    let mut items = items();
-    if !items.contains_key(&identity) {
-        return ITEM_NOT_FOUND;
+    match update(identity, data) {
+        Ok(()) => SUCCESS,
+        Err(status) => status,
     }
-    items.insert(identity, data);
-    save(&items);
-    SUCCESS
 }
 
 exports::exports! {
@@ -457,5 +546,126 @@ mod tests {
     fn a_malformed_value_is_refused_rather_than_half_read() {
         assert_eq!(from_hex("abc"), None);
         assert_eq!(from_hex("zz"), None);
+    }
+
+    #[test]
+    fn persistence_failure_returns_io_without_mutating_memory() {
+        let blocker =
+            std::env::temp_dir().join(format!("rosemary-keychain-blocker-{}", std::process::id()));
+        std::fs::write(&blocker, b"not-a-directory").unwrap();
+        let bad_path = blocker.join("items.tsv");
+
+        let mut map = BTreeMap::new();
+        let existing = Identity::generic("svc".to_string(), "existing".to_string());
+        let added = Identity::generic("svc".to_string(), "added".to_string());
+        map.insert(existing.clone(), b"before".to_vec());
+        let mut store = StoreState {
+            loaded: true,
+            items: map,
+        };
+
+        assert_eq!(
+            add_at(&bad_path, &mut store, added.clone(), b"new".to_vec()),
+            Err(IO)
+        );
+        assert!(!store.items.contains_key(&added));
+
+        assert_eq!(
+            update_at(&bad_path, &mut store, existing.clone(), b"after".to_vec()),
+            Err(IO)
+        );
+        assert_eq!(
+            store.items.get(&existing).map(Vec::as_slice),
+            Some(b"before".as_slice())
+        );
+
+        assert_eq!(remove_at(&bad_path, &mut store, &existing), Err(IO));
+        assert_eq!(
+            store.items.get(&existing).map(Vec::as_slice),
+            Some(b"before".as_slice())
+        );
+
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn failed_initial_load_refuses_mutations_and_retries() {
+        let dir = std::env::temp_dir().join(format!(
+            "rosemary-keychain-load-retry-{}",
+            std::process::id()
+        ));
+        let path = dir.join("items.tsv");
+        let existing = Identity::generic("svc".to_string(), "existing".to_string());
+        let added = Identity::generic("svc".to_string(), "added".to_string());
+        let mut persisted = BTreeMap::new();
+        persisted.insert(existing.clone(), b"before".to_vec());
+        save_to(&path, &persisted).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut store = StoreState::default();
+
+        assert_eq!(load_from(&dir), Err(IO));
+        assert_eq!(store.load(&dir), Err(IO));
+        assert!(!store.loaded);
+        assert_eq!(
+            add_at(&dir, &mut store, added.clone(), b"new".to_vec()),
+            Err(IO)
+        );
+        assert!(!store.loaded);
+        assert_eq!(
+            update_at(&dir, &mut store, existing.clone(), b"after".to_vec()),
+            Err(IO)
+        );
+        assert!(!store.loaded);
+        assert_eq!(remove_at(&dir, &mut store, &existing), Err(IO));
+        assert!(!store.loaded);
+        assert!(store.items.is_empty());
+        assert!(dir.is_dir());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        assert_eq!(
+            add_at(&path, &mut store, added.clone(), b"new".to_vec()),
+            Ok(())
+        );
+        assert!(store.loaded);
+        persisted.insert(added, b"new".to_vec());
+        assert_eq!(store.items, persisted);
+        assert_eq!(load_from(&path), Ok(persisted));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_store_round_trips_add_update_and_remove() {
+        let dir = std::env::temp_dir().join(format!(
+            "rosemary-keychain-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("items.tsv");
+        let id = Identity::generic("svc".to_string(), "acct".to_string());
+        let mut store = StoreState::default();
+
+        assert_eq!(load_from(&path), Ok(BTreeMap::new()));
+        assert_eq!(
+            add_at(&path, &mut store, id.clone(), b"one".to_vec()),
+            Ok(())
+        );
+        assert_eq!(
+            load_from(&path).unwrap().get(&id).map(Vec::as_slice),
+            Some(b"one".as_slice())
+        );
+
+        assert_eq!(
+            update_at(&path, &mut store, id.clone(), b"two".to_vec()),
+            Ok(())
+        );
+        assert_eq!(
+            load_from(&path).unwrap().get(&id).map(Vec::as_slice),
+            Some(b"two".as_slice())
+        );
+
+        assert_eq!(remove_at(&path, &mut store, &id), Ok(()));
+        assert!(load_from(&path).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

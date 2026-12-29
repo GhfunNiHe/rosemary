@@ -14,8 +14,10 @@ use corefoundation::base::CFTypeRef;
 use objc::class::Class;
 use objc::object::Id;
 
-use crate::keychain::{self, DUPLICATE_ITEM, ITEM_NOT_FOUND, Identity, OSStatus, PARAM, SUCCESS};
+use crate::keychain::{self, ITEM_NOT_FOUND, Identity, OSStatus, PARAM, SUCCESS};
 
+/// `errSecUnimplemented`.
+const UNIMPLEMENTED: OSStatus = -4;
 /// `errSecInvalidItemRef`.
 const INVALID_ITEM_REF: OSStatus = -25304;
 /// `errSecNoSuchClass`.
@@ -177,9 +179,10 @@ pub unsafe extern "C" fn SecKeychainFindGenericPassword(
     // SAFETY: the caller's guarantee, for each.
     let service = (!service.is_null()).then(|| unsafe { text(service, service_length) });
     let account = (!account.is_null()).then(|| unsafe { text(account, account_length) });
-    let Some((identity, value)) = keychain::find_generic(service.as_deref(), account.as_deref())
-    else {
-        return ITEM_NOT_FOUND;
+    let (identity, value) = match keychain::find_generic(service.as_deref(), account.as_deref()) {
+        Ok(Some(item)) => item,
+        Ok(None) => return ITEM_NOT_FOUND,
+        Err(status) => return status,
     };
     if !length.is_null() {
         // SAFETY: writable, per the caller.
@@ -207,8 +210,9 @@ pub unsafe extern "C" fn SecKeychainFindGenericPassword(
 /// SecKeychainAttributeList *, UInt32 length, const void *data,
 /// SecKeychainRef, SecAccessRef, SecKeychainItemRef *)`.
 ///
-/// FIXME (ACCURACY): the access object is not kept, so every program in the
-/// prefix can read the item.
+/// A non-null access object is refused rather than ignored: access control is
+/// not implemented, and accepting the call would share the item with callers
+/// the owner never granted it to.
 ///
 /// # Safety
 ///
@@ -220,12 +224,15 @@ pub unsafe extern "C" fn SecKeychainItemCreateFromContent(
     length: u32,
     data: *const u8,
     _keychain: CFTypeRef,
-    _access: CFTypeRef,
+    access: CFTypeRef,
     item: *mut CFTypeRef,
 ) -> OSStatus {
     if item_class != GENERIC_PASSWORD_CLASS {
         eprintln!("rosemary: security: only generic passwords can be made from their content");
         return NO_SUCH_CLASS;
+    }
+    if !access.is_null() {
+        return UNIMPLEMENTED;
     }
     if attributes.is_null() || (data.is_null() && length != 0) {
         return PARAM;
@@ -263,8 +270,8 @@ unsafe fn add_item(
         // SAFETY: the caller's guarantee.
         _ => unsafe { std::slice::from_raw_parts(data, length as usize) }.to_vec(),
     };
-    if !keychain::add(identity.clone(), value) {
-        return DUPLICATE_ITEM;
+    if let Err(status) = keychain::add(identity.clone(), value) {
+        return status;
     }
     if !item.is_null() {
         // SAFETY: writable, per the caller.
@@ -308,8 +315,10 @@ pub unsafe extern "C" fn SecKeychainAddGenericPassword(
 pub unsafe extern "C" fn SecKeychainItemDelete(item: CFTypeRef) -> OSStatus {
     // SAFETY: the caller's guarantee.
     match unsafe { identity(item) } {
-        Some(identity) if keychain::remove(identity) => SUCCESS,
-        Some(_) => ITEM_NOT_FOUND,
+        Some(identity) => match keychain::remove(identity) {
+            Ok(()) => SUCCESS,
+            Err(status) => status,
+        },
         None => INVALID_ITEM_REF,
     }
 }
@@ -358,5 +367,65 @@ exports::exports! {
         "SecKeychainItemDelete" => SecKeychainItemDelete,
         "SecKeychainItemFreeContent" => SecKeychainItemFreeContent,
         "SecKeychainSetUserInteractionAllowed" => SecKeychainSetUserInteractionAllowed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_from_content_rejects_non_null_access_without_inserting() {
+        let service = b"rosemary-test-non-null-access-svc";
+        let account = b"rosemary-test-non-null-access-acct";
+        let secret = b"top-secret";
+        let attrs = [
+            Attribute {
+                tag: SERVICE_ATTRIBUTE,
+                length: service.len() as u32,
+                data: service.as_ptr(),
+            },
+            Attribute {
+                tag: ACCOUNT_ATTRIBUTE,
+                length: account.len() as u32,
+                data: account.as_ptr(),
+            },
+        ];
+        let list = AttributeList {
+            count: attrs.len() as u32,
+            attributes: attrs.as_ptr(),
+        };
+        let fake_access = 0x1000usize as CFTypeRef;
+        let mut out: CFTypeRef = std::ptr::null();
+        // SAFETY: valid attribute list, secret bytes, and writable out pointer;
+        // `fake_access` is never dereferenced because non-null access is rejected first.
+        let status = unsafe {
+            SecKeychainItemCreateFromContent(
+                GENERIC_PASSWORD_CLASS,
+                &list,
+                secret.len() as u32,
+                secret.as_ptr(),
+                std::ptr::null(),
+                fake_access,
+                &mut out,
+            )
+        };
+        assert_eq!(status, UNIMPLEMENTED);
+        assert!(out.is_null());
+
+        // SAFETY: valid service/account byte slices.
+        let lookup = unsafe {
+            SecKeychainFindGenericPassword(
+                std::ptr::null(),
+                service.len() as u32,
+                service.as_ptr(),
+                account.len() as u32,
+                account.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(lookup, ITEM_NOT_FOUND);
     }
 }

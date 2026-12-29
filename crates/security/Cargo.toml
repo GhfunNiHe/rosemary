@@ -20,5 +20,8 @@ rustls-pki-types.workspace = true
 webpki.workspace = true
 webpki-roots.workspace = true
 
+[dev-dependencies]
+aws-lc-rs = { version = "1", default-features = false }
+
 [lints]
 workspace = true
