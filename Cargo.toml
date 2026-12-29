@@ -42,6 +42,7 @@ unavailable = { path = "crates/unavailable" }
 avfoundation = { path = "crates/avfoundation" }
 security = { path = "crates/security" }
 gamecontroller = { path = "crates/gamecontroller" }
+gamekit = { path = "crates/gamekit" }
 webkit = { path = "crates/webkit" }
 coreanalytics = { path = "crates/coreanalytics" }
 coremidi = { path = "crates/coremidi" }

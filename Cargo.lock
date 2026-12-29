@@ -1602,6 +1602,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gamekit"
+version = "0.6.1"
+dependencies = [
+ "corefoundation",
+ "darwin",
+ "foundation",
+ "objc",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
