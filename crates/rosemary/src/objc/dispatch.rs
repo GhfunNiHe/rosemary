@@ -107,6 +107,8 @@ const P: T = T::Pointer;
 
 /// The runtime surface a guest reaches, **sorted by name**.
 pub(super) static RUNTIME: &[Runtime] = &[
+    rt!("_objc_autoreleasePoolPop", V, P),
+    rt!("_objc_autoreleasePoolPush", P),
     // What a Swift runtime asks of this one. A Swift class's metadata stays the
     // guest's, so the class handed to `_objc_realizeClassFromSwift` crosses
     // untranslated.
@@ -203,6 +205,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // Both implementations are already the runtime's, so nothing crosses.
     rt!("method_exchangeImplementations", V, P, P),
     rt!("method_getImplementation", P, P),
+    rt!("method_getName", P, P),
     rt!("method_getTypeEncoding", P, P),
     rtb!([1], "method_setImplementation", P, P, P),
     // ARC and the `objc_msgSend` optimisations clang emits at `-O` whether or
@@ -216,6 +219,17 @@ pub(super) static RUNTIME: &[Runtime] = &[
     rt!("objc_autoreleasePoolPop", V, P),
     rt!("objc_autoreleasePoolPush", P),
     rtc!([0], "objc_autoreleaseReturnValue", P, P),
+    rtc!([0], "objc_claimAutoreleasedReturnValue", P, P),
+    rtc!([0], "objc_constructInstance", P, P, P),
+    rt!("objc_copyClassNamesForImage", P, P, P),
+    // `void objc_copyCppObjectAtomic(void *dest, const void *src,
+    // void (*copyHelper)(void *dest, const void *src))`.
+    rtb!([2], "objc_copyCppObjectAtomic", V, P, P, P),
+    rt!("objc_copyProtocolList", P, P),
+    // `void objc_copyStruct(void *dest, const void *src, ptrdiff_t size,
+    // BOOL atomic, BOOL hasStrong)` - a synthesized accessor of a struct-typed
+    // `atomic` property.
+    rt!("objc_copyStruct", V, P, P, I64, U8, U8),
     //
     // These four are the whole of ARC's weak-reference support that SDL3's Cocoa
     // backend imports, and passthrough is right for a reason worth stating: a
@@ -229,17 +243,6 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // `objc_storeWeak`'s *value* is the exception, and it is the ordinary one:
     // a guest may legally weakly reference a class, and a class is the one
     // pointer that means something different on each side.
-    rtc!([0], "objc_claimAutoreleasedReturnValue", P, P),
-    rtc!([0], "objc_constructInstance", P, P, P),
-    rt!("objc_copyClassNamesForImage", P, P, P),
-    // `void objc_copyCppObjectAtomic(void *dest, const void *src,
-    // void (*copyHelper)(void *dest, const void *src))`.
-    rtb!([2], "objc_copyCppObjectAtomic", V, P, P, P),
-    rt!("objc_copyProtocolList", P, P),
-    // `void objc_copyStruct(void *dest, const void *src, ptrdiff_t size,
-    // BOOL atomic, BOOL hasStrong)` - a synthesized accessor of a struct-typed
-    // `atomic` property.
-    rt!("objc_copyStruct", V, P, P, I64, U8, U8),
     rt!("objc_copyWeak", V, P, P),
     rt!("objc_destroyWeak", V, P),
     rt!("objc_destructInstance", P, P),
@@ -780,7 +783,7 @@ fn absent(name: &str) -> Option<u64> {
 /// Python error there).
 unsafe extern "C" fn unthrowable(exception: objc::object::Id) -> ! {
     // SAFETY: the exception the guest is throwing.
-    let exception = unsafe { objc::shorthand::preprocess_exception(exception) };
+    let exception = unsafe { preprocess_exception(exception) };
     let text = |path: &str| {
         // SAFETY: `id (id, SEL)` along a key path; nil answers nil.
         let value = path.split('.').fold(exception, |object, sel| unsafe {
@@ -807,6 +810,12 @@ unsafe extern "C" fn unthrowable(exception: objc::object::Id) -> ! {
             text("className")
         ),
     }
+}
+
+/// The preprocessor can replace the object, including its exception class.
+unsafe fn preprocess_exception(exception: objc::object::Id) -> objc::object::Id {
+    let preprocess = objc::api::exception_preprocessor();
+    unsafe { darwin::call_as_darwin!(preprocess(exception)) }
 }
 
 /// The debug overlay's seam into dispatch, and nothing where there is no overlay.
@@ -918,9 +927,8 @@ fn exception_throw(
         symbol: symbol.to_string(),
         reason,
     };
-    // SAFETY: the exception the guest is throwing.
-    let object =
-        unsafe { objc::shorthand::preprocess_exception(ctx.rdi as objc::object::Id) } as u64;
+    // SAFETY: objc_exception_throw takes a live exception object.
+    let object = unsafe { preprocess_exception(ctx.rdi as objc::object::Id) } as u64;
     let isa = (mem as &dyn GuestMemory).read_u64(object, symbol)?;
     // SAFETY: `objc_host_class` maps a guest class object to the one this
     // runtime registered for it, and leaves anything else alone - so the pointer
@@ -1015,6 +1023,7 @@ fn call_runtime(
     };
     let convert = Classes {
         vm,
+        rendered_format: None,
         classes: entry.classes,
         class_return: entry.class_return,
         callbacks: entry.callbacks,
@@ -1034,6 +1043,9 @@ fn call_runtime(
     }
     if let Some((kind, first, second)) = imp_return {
         kind.hand_out(symbol, vm, ctx.rax, first, second);
+    }
+    if symbol == "objc_setExceptionPreprocessor" {
+        ctx.rax = crate::abi::Callbacks::unsubstitute(vm, ctx.rax);
     }
     Ok(())
 }
@@ -1084,6 +1096,7 @@ fn packed(members: &[T]) -> Aggregate {
 /// Class pointers, translated by parameter index.
 struct Classes<'a> {
     vm: &'a Vm,
+    rendered_format: Option<(usize, u64)>,
     classes: &'a [u8],
     class_return: bool,
     /// See [`Runtime::callbacks`]. Empty for a message send, where the `IMP` on
@@ -1115,6 +1128,11 @@ impl Classes<'_> {
 impl Convert for Classes<'_> {
     #[inline]
     fn argument(&self, symbol: &str, index: usize, raw: u64) -> Result<u64> {
+        if let Some((position, rendered)) = self.rendered_format
+            && position == index
+        {
+            return Ok(rendered);
+        }
         if self.callbacks.contains(&(index as u8)) {
             return crate::abi::Callbacks::substitute(self.vm, symbol, raw);
         }
@@ -1334,7 +1352,7 @@ fn deliver(
 
     // Guest -> host, with the arguments the method's own encoding does not
     // describe dealt with first.
-    match variadic {
+    let rendered_format = match variadic {
         // A nil-terminated object list has no format to fold its arguments
         // into, so it is answered by sending the counted twin instead - which
         // returns rather than falling through to the send below, because the
@@ -1354,8 +1372,8 @@ fn deliver(
             );
         }
         Variadic::Format => render_variadic(symbol, sel, signature, base, ctx, mem)?,
-        Variadic::No => {}
-    }
+        Variadic::No => None,
+    };
     // Two independent statements about the same fact, held to each other.
     if stret != send.stret {
         return Err(AbiError::Refused {
@@ -1364,12 +1382,30 @@ fn deliver(
                      return class",
         });
     }
+    if foundation::exception::is_assertion_failure(imp as host::Imp) {
+        let (_, format) = rendered_format.ok_or_else(|| AbiError::Refused {
+            symbol: symbol.to_string(),
+            reason: "NSAssertionHandler requires a readable description format",
+        })?;
+        // Keep the throwing frame in the guest. Only exception_throw preprocesses.
+        let exception = unsafe {
+            foundation::exception::rendered_assertion_exception(format as objc::object::Id)
+        };
+        let mut throwing = RegisterContext {
+            rdi: exception as u64,
+            ..*ctx
+        };
+        exception_throw(symbol, &mut throwing, mem)?;
+        *ctx = throwing;
+        return Ok(());
+    }
     // Everything fallible happens before `rdi` moves, so a refusal leaves the
     // guest context exactly as it was found - the guarantee every other refusal
     // in this project makes.
     set_arg_reg(ctx, base, host_receiver);
     let convert = Classes {
         vm,
+        rendered_format,
         classes: &signature.classes,
         class_return: signature.class_return,
         callbacks: &[],
@@ -1556,6 +1592,9 @@ fn host_target(symbol: &str, sel: u64, method: host::Method, imp: u64) -> Result
     let variadic = match (is_variadic(sel), object_list(sel)) {
         (true, Some(list)) => Variadic::List(list),
         (true, None) => Variadic::Format,
+        (false, _) if foundation::exception::is_assertion_failure(imp as host::Imp) => {
+            Variadic::Format
+        }
         (false, _) => Variadic::No,
     };
     let words = word_method(&signature, variadic);
@@ -1909,18 +1948,15 @@ fn last_word(s: &[u8]) -> (&[u8], &[u8]) {
     s.split_at(start)
 }
 
-/// Turn a variadic format-style send into the non-variadic send of the rendered string,
-/// in place.
-///
-/// The shapes this cannot do are still refused by name.
+/// Render a format argument for the host without overwriting the guest's stack.
 fn render_variadic(
     symbol: &str,
     sel: u64,
     signature: &Signature,
     base: usize,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
-) -> Result<()> {
+    ctx: &RegisterContext,
+    mem: &dyn GuestMemory,
+) -> Result<Option<(usize, u64)>> {
     // Named, because "a variadic method this cannot render" is a work item and
     // the selector is the whole of it - the reader otherwise learns only that
     // *some* message was refused, on a list that cannot be enumerated from the
@@ -1932,35 +1968,42 @@ fn render_variadic(
             reason: format!("{selector}: {reason}"),
         })
     };
-    // Every named parameter must be integer-class, or the format is not in the
-    // register this computes and the variadic tail does not start after it.
     let params = &signature.shapes[1..];
-    if !params.iter().all(|s| s.scalar() == Some(T::Pointer)) {
-        return refuse(
-            "a variadic method whose named parameters are not all objects; the format's \
-             register cannot be computed",
-        );
-    }
-    // `self`, `_cmd`, then the arguments - the format is the last of them, and
-    // `base` accounts for a hidden struct-return buffer ahead of all of it.
-    let Some(fmt_reg) = params.len().checked_sub(1).map(|i| i + base) else {
+    let Some((format, preceding)) = params.split_last() else {
         return refuse("a variadic method with no named format argument");
     };
-    if fmt_reg >= SYSV_INT_REGS {
-        return refuse("a variadic method whose format is not in an argument register");
+    if format.scalar() != Some(T::Pointer)
+        || !preceding.iter().all(|shape| {
+            shape
+                .scalar()
+                .is_some_and(|ty| ty != T::None && !aggregate::is_fp(ty))
+        })
+    {
+        return refuse("expected integer-class arguments followed by a format string");
     }
-    let Some(text) =
-        crate::shims::nslog::render_format(symbol, ctx, &*mem, arg_reg(ctx, fmt_reg), fmt_reg + 1)?
-    else {
+    let position = preceding.len();
+    let slot = base + position;
+    let rendered = if slot < SYSV_INT_REGS {
+        crate::shims::nslog::render_format(symbol, ctx, mem, arg_reg(ctx, slot), slot + 1)?
+    } else {
+        let offset = (slot - SYSV_INT_REGS) * size_of::<u64>();
+        let address = ctx.rsp.wrapping_add(offset as u64);
+        let format = mem.read_u64(address, symbol)?;
+        let tail = RegisterContext {
+            rsp: address.wrapping_add(size_of::<u64>() as u64),
+            ..*ctx
+        };
+        crate::shims::nslog::render_format(symbol, &tail, mem, format, SYSV_INT_REGS)?
+    };
+    let Some(text) = rendered else {
         // Not a readable string. Left alone rather than refused: the method
         // will do to it whatever it does to any other argument.
-        return Ok(());
+        return Ok(None);
     };
     let Some(replacement) = crate::shims::nslog::escaped_string(&text) else {
         return refuse("the rendered format could not be made into a string");
     };
-    set_arg_reg(ctx, fmt_reg, replacement);
-    Ok(())
+    Ok(Some((position, replacement)))
 }
 
 /// The SysV AMD64 integer argument registers there are.
@@ -2382,6 +2425,53 @@ mod tests {
         assert!(is_variadic(objects));
         assert!(!is_variadic(plain));
         assert!(!is_variadic(0));
+    }
+
+    #[test]
+    fn assertion_format_on_the_stack_precedes_its_variadic_arguments() {
+        if !crate::frameworks::using_builtin() {
+            return;
+        }
+        foundation::bootstrap();
+        let class = objc::class::lookup(c"NSAssertionHandler").unwrap();
+        let selector = objc::sel::get("handleFailureInMethod:object:file:lineNumber:description:");
+        let method = class.method(selector).unwrap();
+        let target = host_target(
+            "objc_msgSend",
+            selector as u64,
+            std::ptr::from_ref(method).cast(),
+            method.implementation() as u64,
+        )
+        .unwrap();
+        let Target::Host {
+            signature,
+            variadic: Variadic::Format,
+            ..
+        } = target
+        else {
+            panic!("the default assertion handler requires format rendering");
+        };
+        let pool = objc::arc::pool_push();
+        let format = foundation::string::from_str("%@ %d %.1f");
+        let label = foundation::string::from_str("value");
+        let stack = [format as u64, label as u64, 42];
+        let mut ctx = RegisterContext::new();
+        ctx.r9 = 123;
+        ctx.rsp = stack.as_ptr() as u64;
+        ctx.xmm[0][0] = 2.5_f64.to_bits();
+        let region = ctx.rsp..ctx.rsp + size_of_val(&stack) as u64;
+        let mem = crate::vm::GuestView::new(vec![region]);
+        let (index, rendered) =
+            render_variadic("objc_msgSend", selector as u64, &signature, 0, &ctx, &mem)
+                .unwrap()
+                .unwrap();
+        assert_eq!(index, 6);
+        let bytes = unsafe { foundation::string::bytes(rendered as objc::object::Id) };
+        assert_eq!(bytes, b"value 42 2.5");
+        assert_eq!(stack[0], format as u64);
+        objc::arc::release(label);
+        objc::arc::release(format);
+        objc::arc::pool_pop(pool);
     }
 
     #[test]
