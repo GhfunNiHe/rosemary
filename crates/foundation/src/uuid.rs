@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 
-use corefoundation::uuid::Bytes;
+use corefoundation::uuid::{Bytes, parse_canonical};
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -28,21 +28,6 @@ fn is_uuid(object: Id) -> bool {
         })
 }
 
-/// The bytes of the canonical spelling, or `None` for anything else.
-fn parse(text: &str) -> Option<Bytes> {
-    let text = text.as_bytes();
-    if text.len() != 36 || [8, 13, 18, 23].iter().any(|at| text[*at] != b'-') {
-        return None;
-    }
-    let digits: Vec<u8> = text.iter().copied().filter(|c| *c != b'-').collect();
-    let mut out = [0u8; 16];
-    for (at, pair) in digits.chunks(2).enumerate() {
-        let pair = std::str::from_utf8(pair).ok()?;
-        out[at] = u8::from_str_radix(pair, 16).ok()?;
-    }
-    Some(out)
-}
-
 unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
     if !receiver.is_null() {
         *bytes_of(receiver) = corefoundation::uuid::generate();
@@ -53,7 +38,7 @@ unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {
 unsafe extern "C" fn init_with_string(receiver: Id, _sel: Sel, string: Id) -> Id {
     // SAFETY: an `NSString` or nil.
     let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(string) }).into_owned();
-    match parse(&text) {
+    match parse_canonical(&text) {
         Some(bytes) if !receiver.is_null() => {
             *bytes_of(receiver) = bytes;
             receiver
@@ -146,11 +131,18 @@ mod tests {
     #[test]
     fn the_canonical_spelling_round_trips_and_anything_else_is_refused() {
         let text = "E3B0C442-98FC-1C14-9AFB-F4C8996FB924";
-        let bytes = parse(text).expect("canonical");
+        let bytes = parse_canonical(text).expect("canonical");
         assert_eq!(corefoundation::uuid::format(&bytes), text);
-        assert_eq!(parse(&text.to_lowercase()), Some(bytes));
-        assert_eq!(parse("E3B0C44298FC1C149AFBF4C8996FB924"), None);
-        assert_eq!(parse(""), None);
-        assert_eq!(parse("G3B0C442-98FC-1C14-9AFB-F4C8996FB924"), None);
+        assert_eq!(parse_canonical(&text.to_lowercase()), Some(bytes));
+        assert_eq!(parse_canonical("E3B0C44298FC1C149AFBF4C8996FB924"), None);
+        assert_eq!(parse_canonical(""), None);
+        assert_eq!(
+            parse_canonical("G3B0C442-98FC-1C14-9AFB-F4C8996FB924"),
+            None
+        );
+        assert_eq!(
+            parse_canonical("E3B0C442-98FC-1C14-9AFB-F4C8996FB92-"),
+            None
+        );
     }
 }

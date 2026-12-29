@@ -152,7 +152,7 @@ unsafe extern "C" fn set_arguments(receiver: Id, _sel: Sel, list: Id) {
         return;
     };
     // SAFETY: an `NSArray` of strings, or nil.
-    task.arguments = unsafe { corefoundation::collections::array(list as CFTypeRef) }
+    task.arguments = unsafe { corefoundation::collections::array_view(list as CFTypeRef) }
         .map(|array| {
             array
                 .values
@@ -231,16 +231,18 @@ unsafe extern "C" fn set_environment(receiver: Id, _sel: Sel, dictionary: Id) {
         return;
     };
     // SAFETY: an `NSDictionary` of strings, or nil.
-    task.environment = unsafe { corefoundation::collections::dictionary(dictionary as CFTypeRef) }
-        .map(|dictionary| {
-            dictionary
-                .entries()
-                .iter()
-                .filter_map(|(key, value)| unsafe {
-                    Some((text(*key as Id)?, text(*value as Id)?))
-                })
-                .collect()
-        });
+    task.environment =
+        unsafe { corefoundation::collections::dictionary_view(dictionary as CFTypeRef) }.map(
+            |dictionary| {
+                dictionary
+                    .entries()
+                    .iter()
+                    .filter_map(|(key, value)| unsafe {
+                        Some((text(*key as Id)?, text(*value as Id)?))
+                    })
+                    .collect()
+            },
+        );
 }
 
 /// `-environment`: only what was set. Nil means the parent's, as on macOS.

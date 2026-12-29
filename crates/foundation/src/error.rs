@@ -21,11 +21,26 @@ struct Contents {
 
 pub const NSURL_ERROR_DOMAIN: &str = "NSURLErrorDomain";
 
+/// `NSURLErrorFailingURLPeerTrustErrorKey`, published as data in
+/// `crate::STRING_GLOBALS`.
+pub const NSURL_ERROR_FAILING_URL_PEER_TRUST_ERROR_KEY: &str =
+    "NSURLErrorFailingURLPeerTrustErrorKey";
+
 /// `NSURLErrorUnknown`. The URL error codes are negative, and this is the one
 /// for a failure with no more specific code - which is every failure here, since
 /// what this runtime learns from a transport error is a message rather than a
 /// classification.
 pub const NSURL_ERROR_UNKNOWN: i64 = -1;
+
+pub(crate) fn file_read_code(error: &std::io::Error) -> i64 {
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => 260,
+        Some(libc::EACCES | libc::EPERM) => 257,
+        Some(libc::ENAMETOOLONG | libc::EINVAL) => 258,
+        _ if error.kind() == std::io::ErrorKind::InvalidInput => 258,
+        _ => 256,
+    }
+}
 
 fn class() -> &'static Class {
     corefoundation::base::register(c"NSError", None, size_of::<Body>(), false)
@@ -402,4 +417,23 @@ pub(crate) fn install() {
     crate::define::class_methods!(class, {
         "errorWithDomain:code:userInfo:" => error_with_domain, c"@40@0:8@16q24@32";
     });
+}
+
+#[cfg(test)]
+#[test]
+fn host_failures_map_to_cocoa_file_read_errors() {
+    for (errno, expected) in [
+        (libc::ENOENT, 260),
+        (libc::EACCES, 257),
+        (libc::EPERM, 257),
+        (libc::ENAMETOOLONG, 258),
+        (libc::EINVAL, 258),
+        (libc::ENOTDIR, 256),
+        (libc::EIO, 256),
+    ] {
+        assert_eq!(
+            file_read_code(&std::io::Error::from_raw_os_error(errno)),
+            expected
+        );
+    }
 }

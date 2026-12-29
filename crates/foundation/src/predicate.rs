@@ -533,7 +533,7 @@ fn elements(value: Id) -> Option<Vec<Id>> {
         return None;
     };
     // SAFETY: an array.
-    unsafe { corefoundation::collections::array(array as CFTypeRef) }
+    unsafe { corefoundation::collections::array_view(array as CFTypeRef) }
         .map(|a| a.values.iter().map(|v| *v as Id).collect())
 }
 
@@ -805,7 +805,7 @@ unsafe extern "C" fn with_format_arguments(_class: Id, _sel: Sel, format: Id, ar
     let arguments: Vec<Id> = match array.is_null() {
         true => Vec::new(),
         // SAFETY: an array or nil.
-        false => unsafe { corefoundation::collections::array(array as CFTypeRef) }
+        false => unsafe { corefoundation::collections::array_view(array as CFTypeRef) }
             .map(|a| a.values.iter().map(|v| *v as Id).collect())
             .unwrap_or_default(),
     };
@@ -1075,8 +1075,8 @@ fn filtered(values: &[CFTypeRef], predicate: Id) -> Vec<CFTypeRef> {
 
 unsafe extern "C" fn filtered_array(receiver: Id, _sel: Sel, predicate: Id) -> Id {
     // SAFETY: an array.
-    let values = unsafe { corefoundation::collections::array(receiver as CFTypeRef) }
-        .map(|a| a.values.clone())
+    let values = unsafe { corefoundation::collections::array_view(receiver as CFTypeRef) }
+        .map(|a| a.values.to_vec())
         .unwrap_or_default();
     let kept = filtered(&values, predicate);
     // SAFETY: a fresh array follows the convenience-constructor rule.

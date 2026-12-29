@@ -473,7 +473,8 @@ mod tests {
 
     unsafe extern "C" fn proxy_count(_: Id, _: Sel) -> usize {
         // SAFETY: a dictionary of this runtime's.
-        unsafe { collections::dictionary(backing() as CFTypeRef) }.map_or(0, |d| d.entries().len())
+        unsafe { collections::dictionary_view(backing() as CFTypeRef) }
+            .map_or(0, |d| d.entries().len())
     }
 
     unsafe extern "C" fn proxy_object_for_key(_: Id, _: Sel, key: Id) -> Id {

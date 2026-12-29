@@ -296,6 +296,25 @@ unsafe extern "C" fn object_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
     autoreleased(unsafe { lookup(receiver, &key) })
 }
 
+unsafe extern "C" fn object_is_forced_for_key(receiver: Id, _sel: Sel, key: Id) -> u8 {
+    // SAFETY: the receiver is an NSUserDefaults instance.
+    let name = unsafe { domain(receiver) };
+    let application = crate::string::from_str(&name) as CFTypeRef;
+    let forced = preferences::CFPreferencesAppValueIsForced(key as CFTypeRef, application);
+    // SAFETY: from_str returns an owned string.
+    unsafe { corefoundation::api::CFRelease(application) };
+    forced
+}
+
+unsafe extern "C" fn object_is_forced_for_key_in_domain(
+    _receiver: Id,
+    _sel: Sel,
+    key: Id,
+    name: Id,
+) -> u8 {
+    preferences::CFPreferencesAppValueIsForced(key as CFTypeRef, name as CFTypeRef)
+}
+
 /// `-stringForKey:`, which coerces a number to its text as Apple's does.
 unsafe extern "C" fn string_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
     // SAFETY: as [`object_for_key`].
@@ -627,6 +646,8 @@ pub(crate) fn install() {
     });
     methods!(class, {
         "objectForKey:" => object_for_key, c"@24@0:8@16";
+        "objectIsForcedForKey:" => object_is_forced_for_key, c"c24@0:8@16";
+        "objectIsForcedForKey:inDomain:" => object_is_forced_for_key_in_domain, c"c32@0:8@16@24";
         "valueForKey:" => object_for_key, c"@24@0:8@16";
         "valueForKeyPath:" => object_for_key, c"@24@0:8@16";
         "stringForKey:" => string_for_key, c"@24@0:8@16";

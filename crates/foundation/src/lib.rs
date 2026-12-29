@@ -156,6 +156,15 @@ pub fn host_home_directory() -> std::path::PathBuf {
     prefix::ns::host_path(&home_directory())
 }
 
+// The shared Cocoa mapping expects POSIX codes in the raw error slot.
+fn file_read_code(cause: &std::io::Error) -> i64 {
+    #[cfg(windows)]
+    if let Some(errno) = libc::os::error::ErrorExt::errno(cause) {
+        return error::file_read_code(&std::io::Error::from_raw_os_error(errno));
+    }
+    error::file_read_code(cause)
+}
+
 /// An integer as an autoreleased `NSNumber`.
 pub(crate) fn number(value: i64) -> objc::object::Id {
     let n = corefoundation::collections::new_number(corefoundation::collections::Number::Integer(
@@ -272,6 +281,7 @@ pub const CLASSES: &[&str] = &[
     "NSAttributedString",
     "NSMutableAttributedString",
     "NSCharacterSet",
+    "NSMutableCharacterSet",
     "NSIndexSet",
     "NSMutableIndexSet",
     "NSURLComponents",
@@ -282,8 +292,6 @@ pub const CLASSES: &[&str] = &[
     "NSMutableString",
     "NSArray",
     "NSMutableArray",
-    "NSConstantArray",
-    "NSConstantDictionary",
     // CoreFoundation's, as on macOS, where a read stream is toll-free bridged.
     "NSStream",
     "NSInputStream",
@@ -319,6 +327,7 @@ pub const CLASSES: &[&str] = &[
     "NSFileManager",
     "NSLocale",
     "NSException",
+    "NSAssertionHandler",
     "NSRunLoop",
     "NSTimer",
     "NSTimeZone",
@@ -344,8 +353,7 @@ pub const CLASSES: &[&str] = &[
     "NSMethodSignature",
 ];
 
-// The image-resident number classes are `constant::CLASSES`, published the same
-// way and listed there because their layouts are that module's business.
+// Image-resident numbers and collections are published via constant::CLASSES.
 
 /// Everything this crate publishes as data: the class objects, and the string
 /// globals a program reads through their own symbol.
@@ -416,6 +424,7 @@ fn zeroed<T>() -> u64 {
 }
 
 pub const STRING_GLOBALS: &[(&str, &str)] = &[
+    ("_NSAssertionHandlerKey", exception::ASSERTION_HANDLER_KEY),
     ("_NSLocalizedDescriptionKey", "NSLocalizedDescription"),
     (
         "_NSLocalizedFailureReasonErrorKey",
@@ -480,6 +489,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     (
         "_NSURLErrorFailingURLStringErrorKey",
         "NSErrorFailingURLStringKey",
+    ),
+    (
+        "_NSURLErrorFailingURLPeerTrustErrorKey",
+        error::NSURL_ERROR_FAILING_URL_PEER_TRUST_ERROR_KEY,
     ),
     ("_NSHTTPCookieDiscard", "Discard"),
     ("_NSHTTPCookieDomain", "Domain"),
@@ -854,9 +867,11 @@ mod tests {
             for (name, mutable) in [(c"NSDictionary", false), (c"NSMutableDictionary", true)] {
                 let d = with(class(name), sel, value, key);
                 assert_eq!(
-                    corefoundation::collections::dictionary(d as corefoundation::base::CFTypeRef)
-                        .expect("a dictionary")
-                        .mutable,
+                    corefoundation::collections::dictionary_view(
+                        d as corefoundation::base::CFTypeRef
+                    )
+                    .expect("a dictionary")
+                    .mutable(),
                     mutable,
                     "{name:?}"
                 );
