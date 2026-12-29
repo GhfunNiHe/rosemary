@@ -91,6 +91,7 @@ mod paragraph;
 pub mod pasteboard;
 mod pasteboard_manager;
 mod pdf;
+mod popover;
 mod popup;
 pub mod raster;
 mod responder;
@@ -171,6 +172,7 @@ pub fn bootstrap() {
         animation::install();
         transform::install();
         paragraph::install();
+        popover::install();
         shadow::install();
         sharing_service::install();
         backing::install();
