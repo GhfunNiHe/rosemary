@@ -2,8 +2,6 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use crate::Unit;
-
 /// `kAudioFormatLinearPCM`.
 const FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 
@@ -119,21 +117,16 @@ pub fn sdl_spec(format: &Format) -> Option<sdl3::AudioSpec> {
     })
 }
 
-/// Open the device for `unit`, paused.
+/// Open a paused playback device.
 ///
 /// `handle` is the unit's own, and is what SDL hands back to the callback - so
 /// one callback serves every unit and none of them has to outlive the table.
-pub fn open(unit: &mut Unit, spec: sdl3::AudioSpec, handle: *mut c_void) -> bool {
+/// The callback lock is not held across SDL's open.
+pub fn open(spec: sdl3::AudioSpec, handle: *mut c_void) -> Option<Arc<Stream>> {
     // SAFETY: `crate::render::feed` has the callback's prototype, and `handle`
     // is a key into a table that outlives the process rather than a borrow.
     let stream = unsafe { sdl3::audio::open_playback(spec, Some(crate::render::feed), handle) };
-    match stream {
-        Some(stream) => {
-            unit.stream = Some(Stream::new(stream));
-            true
-        }
-        None => false,
-    }
+    stream.map(Stream::new)
 }
 
 thread_local! {
@@ -189,6 +182,22 @@ impl Stream {
     pub(crate) fn pause(&self) {
         // SAFETY: as in `resume`.
         unsafe { sdl3::audio::pause(self.0) };
+    }
+
+    /// Update either or both ends of the stream's spec.
+    pub(crate) fn set_format(
+        &self,
+        from: Option<sdl3::AudioSpec>,
+        to: Option<sdl3::AudioSpec>,
+    ) -> bool {
+        // SAFETY: a stream this crate opened, alive for as long as `self`.
+        unsafe { sdl3::audio::set_format(self.0, from, to) }
+    }
+
+    /// Discard buffered bytes, which belong to the previous format.
+    pub(crate) fn clear(&self) {
+        // SAFETY: as in `resume`.
+        unsafe { sdl3::audio::clear(self.0) };
     }
 }
 

@@ -548,7 +548,12 @@ fn channel_labels(channels: u32) -> &'static [u32] {
 /// Programs size their speaker setup from this rather than from the stream
 /// configuration, and one refused falls back to whatever was on its stack.
 pub(crate) fn preferred_channel_layout(device: &Device) -> Vec<u8> {
-    let channels = device.channels;
+    channel_layout(device.channels)
+}
+
+/// Build an `AudioChannelLayout` using `kAudioChannelLayoutTag_UseChannelDescriptions`
+/// for `channels` channels.
+pub(crate) fn channel_layout(channels: u32) -> Vec<u8> {
     let labels = channel_labels(channels);
     let count = (channels as usize).min(labels.len());
     // mChannelLayoutTag, mChannelBitmap, mNumberChannelDescriptions.

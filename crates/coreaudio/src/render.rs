@@ -89,6 +89,10 @@ const _: () = assert!(std::mem::offset_of!(AudioBufferList, buffers) == 8);
 /// thread.
 pub const MAX_BUFFERS: usize = 8;
 
+/// An output or converter unit has one input element, bus 0.
+const OUTPUT_INPUT_BUS: u32 = 0;
+const CONVERTER_INPUT_BUS: u32 = 0;
+
 /// Frames pulled per call, which is also the size of the scratch below.
 ///
 /// SDL asks in bytes and an `AURenderCallback` answers in frames, so one of the
@@ -128,15 +132,16 @@ pub unsafe extern "C" fn feed(
     if additional <= 0 {
         return;
     }
-    let Some(unit) = crate::unit_for(userdata) else {
+    let Some(instance) = crate::instance_for(userdata) else {
         return;
     };
+    let unit = &instance.unit;
     let _scope = crate::stream::CallbackScope::enter();
     // A callback may uninitialize itself. Keep its stream discoverable by a
     // concurrent stop until this callback leaves the guest.
     let (format, silent, _playback) = {
         let unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-        if !unit.running || !Stream::is(&unit.stream, stream) {
+        if !unit.running || unit.stopping || !Stream::is(&unit.stream, stream) {
             return;
         }
         (
@@ -168,9 +173,12 @@ pub unsafe extern "C" fn feed(
     let mut scratch = vec![0u8; limit * frame_bytes];
     while wanted > 0 {
         // Again for every slice: the last one's callback may have stopped it.
+        let Ok(_pull) = crate::CallbackScope::enter(&instance, crate::Lane::Render) else {
+            return;
+        };
         let (callback, source, mut position) = {
             let unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-            if !unit.running || !Stream::is(&unit.stream, stream) {
+            if !unit.running || unit.stopping || !Stream::is(&unit.stream, stream) {
                 return;
             }
             (unit.callback, unit.source, unit.rendered)
@@ -182,7 +190,14 @@ pub unsafe extern "C" fn feed(
         // installs a callback instead. The connection wins, as CoreAudio's does.
         let rendered = match source {
             0 => match callback {
-                Some(callback) => pull(&mut position, callback, format, frames, filled),
+                Some(callback) => pull(
+                    &mut position,
+                    callback,
+                    OUTPUT_INPUT_BUS,
+                    format,
+                    frames,
+                    filled,
+                ),
                 None => false,
             },
             source => render_from_unit(source, format, frames, filled, 0),
@@ -211,6 +226,7 @@ pub unsafe extern "C" fn feed(
 fn pull(
     rendered: &mut u64,
     callback: Callback,
+    bus: u32,
     format: Format,
     frames: usize,
     into: &mut [u8],
@@ -259,14 +275,14 @@ fn pull(
     // for the guest's function, and every structure it is given outlives the
     // call.
     let status = unsafe {
-        (callback.proc)(
+        darwin::call_as_darwin!((callback.proc)(
             callback.ref_con,
             &mut action_flags,
             &now,
-            0,
+            bus,
             frames as u32,
             &mut list,
-        )
+        ))
     };
     if status != SUCCESS {
         note_pull_failure(status, frames);
@@ -497,16 +513,18 @@ fn render_from_unit(
     if depth > MAX_GRAPH_DEPTH {
         return false;
     }
-    let Some(unit) = crate::unit_for(handle as *mut c_void) else {
+    let Some(instance) = crate::instance_for(handle as *mut c_void) else {
         return false;
     };
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-    match unit.kind {
-        // An output unit plays into a device. One connected to another unit's
-        // input is a graph this runtime cannot make sense of.
+    let Ok(_pull) = crate::CallbackScope::enter(&instance, crate::Lane::Render) else {
+        return false;
+    };
+    let unit = &instance.unit;
+    let kind = unit.lock().unwrap_or_else(|e| e.into_inner()).kind;
+    match kind {
         crate::Kind::Output => false,
-        crate::Kind::Mixer => mix(&mut unit, format, frames, into, depth),
-        crate::Kind::Converter => convert(&mut unit, format, frames, into, depth),
+        crate::Kind::Mixer => mix(unit, format, frames, into, depth),
+        crate::Kind::Converter => convert(unit, format, frames, into, depth),
     }
 }
 
@@ -521,12 +539,13 @@ fn render_from_unit(
 /// than restarting at every buffer - which is a click per buffer, forty times a
 /// second.
 fn convert(
-    unit: &mut crate::Unit,
+    mutex: &std::sync::Mutex<crate::Unit>,
     format: Format,
     frames: usize,
     into: &mut [u8],
     depth: u32,
 ) -> bool {
+    let unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
     let source_format = unit.input_format;
     let (in_channels, out_channels) = (
         source_format.channels_per_frame as usize,
@@ -559,13 +578,15 @@ fn convert(
     let needed = last.floor() as usize + 1 + between as usize;
 
     let have = unit.pending.len() / in_channels;
+    drop(unit);
     if have < needed
-        && !fill_pending(unit, source_format, in_channels, needed - have, depth)
-        && unit.pending.is_empty()
+        && !fill_pending(mutex, source_format, in_channels, needed - have, depth)
+        && have == 0
     {
         return false;
     }
 
+    let mut unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
     let available = unit.pending.len() / in_channels;
     let mut phase = unit.phase;
     for frame in 0..frames {
@@ -612,7 +633,7 @@ fn sample_at(pending: &[f32], frame: usize, channels: usize, channel: usize, hav
 
 /// Pull `wanted` more input frames into the converter's pending buffer.
 fn fill_pending(
-    unit: &mut crate::Unit,
+    mutex: &std::sync::Mutex<crate::Unit>,
     source_format: Format,
     channels: usize,
     wanted: usize,
@@ -630,11 +651,19 @@ fn fill_pending(
     while left > 0 {
         let frames = left.min(FRAMES_PER_PULL);
         let mut scratch = vec![0u8; frames * frame_bytes];
-        let filled = match unit.source {
-            0 => match unit.callback {
+        let (source, callback, mut position) = {
+            let unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if unit.disposed {
+                break;
+            }
+            (unit.source, unit.callback, unit.rendered)
+        };
+        let filled = match source {
+            0 => match callback {
                 Some(callback) => pull(
-                    &mut unit.rendered,
+                    &mut position,
                     callback,
+                    CONVERTER_INPUT_BUS,
                     source_format,
                     frames,
                     &mut scratch,
@@ -651,6 +680,8 @@ fn fill_pending(
             report_unmixable(source_format);
             return false;
         };
+        let mut unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        unit.rendered = position;
         unit.pending.extend_from_slice(&samples);
         left -= frames;
     }
@@ -710,7 +741,13 @@ const MAX_GRAPH_DEPTH: u32 = 8;
 /// every unit here starts at. Anything else is refused rather than summed as if
 /// the bytes meant what this assumed, because a mixer that guesses wrong at the
 /// sample type plays full-scale noise.
-fn mix(unit: &mut crate::Unit, format: Format, frames: usize, into: &mut [u8], depth: u32) -> bool {
+fn mix(
+    mutex: &std::sync::Mutex<crate::Unit>,
+    format: Format,
+    frames: usize,
+    into: &mut [u8],
+    depth: u32,
+) -> bool {
     let out_channels = format.channels_per_frame as usize;
     // As in [`convert`]: `into` is interleaved whatever the format says, since
     // it is this runtime's buffer and not one a guest laid out.
@@ -719,14 +756,19 @@ fn mix(unit: &mut crate::Unit, format: Format, frames: usize, into: &mut [u8], d
         return false;
     }
 
-    // `Element` is `Copy`, so the elements are taken by value and the mixer's
-    // own state is not borrowed across the call into the guest - which may set
-    // a parameter on this very unit from its callback.
-    let mut elements = unit.inputs.clone();
+    // An earlier callback may retire a later bus on this same thread.
+    let count = mutex.lock().unwrap_or_else(|e| e.into_inner()).inputs.len();
     let mut scratch = vec![0u8; frames * size_of::<f32>() * MAX_BUFFERS];
     let mut voices = 0usize;
 
-    for element in &mut elements {
+    for bus in 0..count {
+        let mut element = {
+            let unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if unit.disposed || bus >= unit.inputs.len() {
+                break;
+            }
+            unit.inputs[bus]
+        };
         let amplitude = element.amplitude();
         if amplitude == 0.0 || (element.callback.is_none() && element.source == 0) {
             continue;
@@ -745,6 +787,7 @@ fn mix(unit: &mut crate::Unit, format: Format, frames: usize, into: &mut [u8], d
                 Some(callback) => pull(
                     &mut element.rendered,
                     callback,
+                    bus as u32,
                     source_format,
                     frames,
                     piece,
@@ -768,12 +811,13 @@ fn mix(unit: &mut crate::Unit, format: Format, frames: usize, into: &mut [u8], d
             right,
         );
         voices += 1;
+        let mut unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(input) = unit.inputs.get_mut(bus) {
+            input.rendered = element.rendered;
+        }
     }
     note_voices(voices);
-    // The counters the pulls advanced are on the copies, so they go back.
-    for (element, updated) in unit.inputs.iter_mut().zip(&elements) {
-        element.rendered = updated.rendered;
-    }
+    let mut unit = mutex.lock().unwrap_or_else(|e| e.into_inner());
     unit.rendered += frames as u64;
     true
 }
@@ -934,5 +978,124 @@ mod tests {
         let mut buffer = *b"L1L2R1R2";
         interleave(&mut buffer, 2, 2, 2);
         assert_eq!(&buffer, b"L1R1L2R2");
+    }
+
+    const TEST_BUS: u32 = 5;
+
+    /// Stores the bus it was asked about in the `AtomicU32` its cookie names.
+    unsafe extern "C" fn record_bus(
+        ref_con: *mut c_void,
+        _flags: *mut u32,
+        _timestamp: *const TimeStamp,
+        bus: u32,
+        _frames: u32,
+        _list: *mut AudioBufferList,
+    ) -> i32 {
+        use std::sync::atomic::Ordering;
+        // SAFETY: the cookie the test passed, which outlives the call.
+        unsafe { &*ref_con.cast::<std::sync::atomic::AtomicU32>() }.store(bus, Ordering::SeqCst);
+        SUCCESS
+    }
+
+    /// A callback is told which input bus it fills, and gets its own cookie.
+    #[test]
+    fn a_pull_passes_the_real_bus_and_cookie() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let seen = AtomicU32::new(u32::MAX);
+        let callback = Callback {
+            proc: record_bus,
+            ref_con: std::ptr::from_ref(&seen).cast_mut().cast(),
+        };
+        let format = Format::default();
+        let frames = 4;
+        let mut into = vec![0u8; frames * format.bytes_per_frame() * 2];
+        let mut rendered = 0;
+        assert!(pull(
+            &mut rendered,
+            callback,
+            TEST_BUS,
+            format,
+            frames,
+            &mut into
+        ));
+        assert_eq!(seen.load(Ordering::SeqCst), TEST_BUS);
+        assert_eq!(rendered, frames as u64);
+    }
+
+    /// A mixer pulls the callback installed on element 5 with bus 5, not 0.
+    #[test]
+    fn a_mixer_pulls_a_nonzero_element_with_its_bus() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        const ELEMENT_COUNT: u32 = 11;
+        const SET_RENDER_CALLBACK: u32 = 23;
+        const INPUT_SCOPE: u32 = 1;
+        const FRAMES: usize = 4;
+        let seen = AtomicU32::new(u32::MAX);
+        let bus_count: u32 = TEST_BUS + 1;
+        let callback: [*const c_void; 2] = [
+            record_bus as *const c_void,
+            std::ptr::from_ref(&seen).cast(),
+        ];
+        let description = crate::ComponentDescription {
+            kind: crate::mixer::TYPE_MIXER,
+            subtype: u32::from_be_bytes(*b"mcmx"),
+            ..Default::default()
+        };
+        let (mut left, mut right) = ([0f32; FRAMES], [0f32; FRAMES]);
+        let mut list = AudioBufferList {
+            count: 2,
+            buffers: [AudioBuffer {
+                channels: 1,
+                byte_size: (FRAMES * size_of::<f32>()) as u32,
+                data: std::ptr::null_mut(),
+            }; MAX_BUFFERS],
+        };
+        list.buffers[0].data = left.as_mut_ptr().cast();
+        list.buffers[1].data = right.as_mut_ptr().cast();
+        let mut unit = std::ptr::null_mut();
+        // SAFETY: this crate's own component, live structures of the sizes
+        // declared, and a list whose buffers hold `FRAMES` samples each.
+        let status = unsafe {
+            let component = crate::AudioComponentFindNext(std::ptr::null_mut(), &description);
+            assert!(!component.is_null());
+            assert_eq!(
+                crate::AudioComponentInstanceNew(component, &mut unit),
+                SUCCESS
+            );
+            assert_eq!(
+                crate::property::AudioUnitSetProperty(
+                    unit,
+                    ELEMENT_COUNT,
+                    INPUT_SCOPE,
+                    0,
+                    std::ptr::from_ref(&bus_count).cast(),
+                    size_of::<u32>() as u32,
+                ),
+                SUCCESS
+            );
+            assert_eq!(
+                crate::property::AudioUnitSetProperty(
+                    unit,
+                    SET_RENDER_CALLBACK,
+                    INPUT_SCOPE,
+                    TEST_BUS,
+                    callback.as_ptr().cast(),
+                    size_of_val(&callback) as u32,
+                ),
+                SUCCESS
+            );
+            let status = crate::AudioUnitRender(
+                unit,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                FRAMES as u32,
+                &mut list,
+            );
+            crate::AudioComponentInstanceDispose(unit);
+            status
+        };
+        assert_eq!(status, SUCCESS);
+        assert_eq!(seen.load(Ordering::SeqCst), TEST_BUS);
     }
 }

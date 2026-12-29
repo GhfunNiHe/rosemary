@@ -25,7 +25,7 @@ fn slice_frames(unit: &Unit) -> u32 {
     crate::hal::input_buffer_frames(unit.device).clamp(1, crate::render::FRAMES_PER_PULL_MAX)
 }
 
-/// Open the recording device for `unit`, paused.
+/// Open a paused recording device for `unit`.
 pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
     let Some(device) = crate::hal::recording_id(unit.device) else {
         return CANNOT_DO_IN_CURRENT_CONTEXT;
@@ -71,22 +71,18 @@ unsafe extern "C" fn record(
     _additional: i32,
     _total: i32,
 ) {
-    let Some(unit) = crate::unit_for(userdata) else {
+    let Some(instance) = crate::instance_for(userdata) else {
         return;
     };
     let _darwin = darwin::tls::DarwinThread::enter();
     let _scope = crate::stream::CallbackScope::enter();
     loop {
+        let Ok(_input) = crate::CallbackScope::enter(&instance, crate::Lane::Input) else {
+            return;
+        };
         let (callback, frames, now, _recording) = {
-            // `try_lock`, because a render on another thread holds the lock
-            // across a guest callback. Whatever is left stays in the stream
-            // until the next call.
-            let mut unit = match unit.try_lock() {
-                Ok(unit) => unit,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return,
-            };
-            if !unit.running || !Stream::is(&unit.capture, stream) {
+            let mut unit = instance.unit.lock().unwrap_or_else(|e| e.into_inner());
+            if !unit.running || unit.stopping || !Stream::is(&unit.capture, stream) {
                 return;
             }
             let format = format(&unit);
@@ -123,14 +119,14 @@ unsafe extern "C" fn record(
         // SAFETY: a host-callable pointer this runtime was handed, called
         // without the unit's lock so that it can render this unit.
         unsafe {
-            (callback.proc)(
+            darwin::call_as_darwin!((callback.proc)(
                 callback.ref_con,
                 &mut action,
                 &now,
                 ELEMENT,
                 frames as u32,
                 std::ptr::null_mut(),
-            )
+            ))
         };
     }
 }
