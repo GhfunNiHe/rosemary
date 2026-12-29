@@ -108,6 +108,8 @@ pub fn type_mach_recv() -> u64 {
 pub fn type_proc() -> u64 {
     type_object(Type::Proc)
 }
+
+/// `__dispatch_source_type_memorypressure`.
 pub fn type_memorypressure() -> u64 {
     type_object(Type::MemoryPressure)
 }
@@ -153,6 +155,12 @@ struct State {
     /// A delivery is queued or running. A source's handler never runs
     /// alongside itself, even on a concurrent queue.
     scheduled: bool,
+    /// Registration or re-enabling is in flight, before `id` is committed.
+    arming: bool,
+    /// The monitor still owns a registration being removed.
+    disarming: bool,
+    /// A readiness delivery finished before its monitor operation returned.
+    needs_reenable: bool,
     cancelled: bool,
     cancel_queued: bool,
     /// Timer sources: the next expiry on [`time::now`]'s clock, and the period
@@ -173,6 +181,9 @@ impl Default for State {
             pending: 0,
             id: None,
             scheduled: false,
+            arming: false,
+            disarming: false,
+            needs_reenable: false,
             cancelled: false,
             cancel_queued: false,
             deadline: time::FOREVER,
@@ -191,7 +202,7 @@ pub struct Source {
     kind: Type,
     handle: u64,
     mask: u64,
-    queue: u64,
+    queue: AtomicU64,
     /// What `dispatch_source_get_data` answers inside the handler.
     data: AtomicU64,
     state: Mutex<State>,
@@ -202,7 +213,10 @@ pub struct Source {
 impl Drop for Source {
     fn drop(&mut self) {
         // SAFETY: the reference `create` took.
-        unsafe { object::release(self.queue) };
+        let queue = self.queue.load(Ordering::Acquire);
+        if queue != 0 {
+            unsafe { object::release(queue) }
+        }
     }
 }
 
@@ -245,22 +259,62 @@ impl Source {
         object::retain(handle);
         // SAFETY: `deliver` is a `dispatch_function_t` taking the handle,
         // which holds the reference just taken.
-        unsafe { queue::async_f(self.queue, handle, deliver as *const () as u64) };
+        let queue = self.queue.load(Ordering::Acquire);
+        unsafe { queue::async_f(queue, handle, deliver as *const () as u64) };
+    }
+
+    fn finish_arming(&self, id: Option<u64>) {
+        let mut state = self.lock();
+        while !state.cancelled
+            && std::mem::take(&mut state.needs_reenable)
+            && let Some(id) = id
+        {
+            drop(state);
+            monitor().change(self, id, EV_ENABLE);
+            state = self.lock();
+        }
+        state.arming = false;
+        state.needs_reenable = false;
+        if state.cancelled {
+            state.disarming = id.is_some();
+            drop(state);
+            if let Some(id) = id {
+                monitor().disarm(self, id);
+                self.lock().disarming = false;
+            }
+        } else {
+            state.id = id;
+            self.schedule(&mut state);
+            drop(state);
+        }
+        self.finish_cancel();
     }
 
     /// Queue the cancel handler, once, when nothing else is in flight.
-    fn finish_cancel(&self, state: &mut State) {
-        if !state.cancelled || state.scheduled || state.cancel_queued || state.suspended > 0 {
-            return;
-        }
-        state.cancel_queued = true;
-        state.event = None;
-        let Some(handler) = state.cancel.take() else {
+    fn finish_cancel(&self) {
+        let (event, handler) = {
+            let mut state = self.lock();
+            if !state.cancelled
+                || state.scheduled
+                || state.arming
+                || state.disarming
+                || state.id.is_some()
+                || state.cancel_queued
+                || state.suspended > 0
+            {
+                return;
+            }
+            state.cancel_queued = true;
+            (state.event.take(), state.cancel.take())
+        };
+        drop(event);
+        let Some(handler) = handler else {
             return;
         };
         let work = Box::into_raw(Box::new((handler, self.context())));
         // SAFETY: `run_cancel` takes ownership of the box.
-        unsafe { queue::async_f(self.queue, work as u64, run_cancel as *const () as u64) };
+        let queue = self.queue.load(Ordering::Acquire);
+        unsafe { queue::async_f(queue, work as u64, run_cancel as *const () as u64) };
     }
 
     fn context(&self) -> u64 {
@@ -296,21 +350,29 @@ unsafe extern "C" fn deliver(context: *mut c_void) {
         // SAFETY: guest code, as the setter received it.
         unsafe { handler.run(s.context()) };
     }
-    {
+    let reenable = {
         let mut state = s.lock();
         state.scheduled = false;
-        if state.cancelled {
-            s.finish_cancel(&mut state);
-        } else {
-            // Level-triggered readiness was disabled when it fired, so the
-            // handler had the chance to consume it first.
-            if matches!(s.kind, Type::Read | Type::Write | Type::MachRecv)
-                && let Some(id) = state.id
-            {
-                monitor().change(s, id, EV_ENABLE);
+        let mut reenable = None;
+        if !state.cancelled {
+            // Readiness stays disabled until the handler can consume it.
+            if matches!(s.kind, Type::Read | Type::Write | Type::MachRecv) {
+                if state.arming {
+                    state.needs_reenable = true;
+                } else if let Some(id) = state.id.take() {
+                    state.arming = true;
+                    reenable = Some(id);
+                }
             }
             s.schedule(&mut state);
         }
+        reenable
+    };
+    if let Some(id) = reenable {
+        monitor().change(s, id, EV_ENABLE);
+        s.finish_arming(Some(id));
+    } else {
+        s.finish_cancel();
     }
     // SAFETY: the reference `schedule` took.
     unsafe { object::release(handle) };
@@ -323,11 +385,20 @@ struct ProcessWatch {
     subscribers: Vec<u64>,
 }
 
+// A kqueue has one EVFILT_VNODE registration per descriptor, shared across
+// sources watching the same fd with unioned masks.
+struct VnodeWatch {
+    id: u64,
+    mask: u32,
+    subscribers: Vec<u64>,
+}
+
 struct Monitor {
     kq: c_int,
-    /// Read, write and signal sources by id, each holding a reference.
+    /// Read, write, Mach receive and signal sources by id, each holding a reference.
     sources: Mutex<HashMap<u64, u64>>,
     processes: Mutex<HashMap<u64, ProcessWatch>>,
+    vnodes: Mutex<HashMap<u64, VnodeWatch>>,
     next: AtomicU64,
 }
 
@@ -342,6 +413,7 @@ fn monitor() -> &'static Monitor {
             kq,
             sources: Mutex::new(HashMap::new()),
             processes: Mutex::default(),
+            vnodes: Mutex::default(),
             next: AtomicU64::new(WAKE + 1),
         };
         monitor.submit(&Kevent {
@@ -419,8 +491,8 @@ impl Monitor {
     }
 
     fn watch_process(&self, s: &Source) -> Option<u64> {
-        // Only exit watches can share the one-shot registration.
-        if s.mask != u64::from(NOTE_EXIT) {
+        // Only exit watches are supported; arm whenever the mask includes NOTE_EXIT.
+        if s.mask & u64::from(NOTE_EXIT) == 0 {
             return None;
         }
         let mut processes = self.processes.lock().unwrap_or_else(|e| e.into_inner());
@@ -492,7 +564,129 @@ impl Monitor {
             // SAFETY: watch_process retained each subscriber.
             unsafe {
                 if let Some(s) = source(handle) {
-                    s.merge(event.fflags.into());
+                    let matched = u64::from(event.fflags) & s.mask;
+                    if matched != 0 {
+                        s.merge(matched);
+                    }
+                }
+                object::release(handle);
+            }
+        }
+    }
+
+    fn watch_vnode(&self, s: &Source) -> Option<u64> {
+        let want = s.mask as u32;
+        let mut vnodes = self.vnodes.lock().unwrap_or_else(|e| e.into_inner());
+        let watch = match vnodes.entry(s.handle) {
+            Entry::Occupied(entry) => {
+                let watch = entry.into_mut();
+                let combined = watch.mask | want;
+                if combined != watch.mask {
+                    if !self.submit(&Kevent {
+                        ident: s.handle as usize,
+                        filter: EVFILT_VNODE,
+                        flags: EV_ADD | EV_CLEAR,
+                        fflags: combined,
+                        udata: watch.id as usize,
+                        ..Kevent::default()
+                    }) {
+                        return None;
+                    }
+                    watch.mask = combined;
+                    self.wake();
+                }
+                watch
+            }
+            Entry::Vacant(entry) => {
+                let id = self.next.fetch_add(1, Ordering::Relaxed);
+                if !self.submit(&Kevent {
+                    ident: s.handle as usize,
+                    filter: EVFILT_VNODE,
+                    flags: EV_ADD | EV_CLEAR,
+                    fflags: want,
+                    udata: id as usize,
+                    ..Kevent::default()
+                }) {
+                    return None;
+                }
+                self.wake();
+                entry.insert(VnodeWatch {
+                    id,
+                    mask: want,
+                    subscribers: Vec::new(),
+                })
+            }
+        };
+        object::retain(s.self_handle());
+        watch.subscribers.push(s.self_handle());
+        Some(watch.id)
+    }
+
+    fn unwatch_vnode(&self, s: &Source, id: u64) {
+        let mut vnodes = self.vnodes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(watch) = vnodes.get_mut(&s.handle).filter(|watch| watch.id == id) else {
+            return;
+        };
+        let Some(index) = watch.subscribers.iter().position(|&h| h == s.self_handle()) else {
+            return;
+        };
+        let handle = watch.subscribers.swap_remove(index);
+        if watch.subscribers.is_empty() {
+            vnodes.remove(&s.handle);
+            self.submit(&Kevent {
+                ident: s.handle as usize,
+                filter: EVFILT_VNODE,
+                flags: EV_DELETE,
+                ..Kevent::default()
+            });
+        } else {
+            // Recompute the union of remaining subscribers' masks.
+            let combined = watch
+                .subscribers
+                .iter()
+                // SAFETY: each subscriber is retained while listed here.
+                .filter_map(|&h| unsafe { source(h) }.map(|sub| sub.mask as u32))
+                .fold(0u32, |acc, m| acc | m);
+            if combined != watch.mask {
+                self.submit(&Kevent {
+                    ident: s.handle as usize,
+                    filter: EVFILT_VNODE,
+                    flags: EV_ADD | EV_CLEAR,
+                    fflags: combined,
+                    udata: watch.id as usize,
+                    ..Kevent::default()
+                });
+                watch.mask = combined;
+                self.wake();
+            }
+        }
+        drop(vnodes);
+        // SAFETY: the subscription owned this reference.
+        unsafe { object::release(handle) };
+    }
+
+    fn vnode_changed(&self, event: &Kevent) {
+        let subscribers: Vec<u64> = {
+            let vnodes = self.vnodes.lock().unwrap_or_else(|e| e.into_inner());
+            let fd = event.ident as u64;
+            match vnodes.get(&fd) {
+                Some(watch) if watch.id == event.udata as u64 => {
+                    for &handle in &watch.subscribers {
+                        object::retain(handle);
+                    }
+                    watch.subscribers.clone()
+                }
+                _ => return,
+            }
+        };
+        for handle in subscribers {
+            // SAFETY: retained in the snapshot above.
+            unsafe {
+                if let Some(s) = source(handle) {
+                    let matched = u64::from(event.fflags) & s.mask;
+                    if matched != 0 {
+                        s.merge(matched);
+                    }
                 }
                 object::release(handle);
             }
@@ -504,6 +698,9 @@ impl Monitor {
         if s.kind == Type::Proc {
             return self.watch_process(s);
         }
+        if s.kind == Type::Vnode {
+            return self.watch_vnode(s);
+        }
         let filter = Self::filter(s.kind)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let handle = s.self_handle();
@@ -514,7 +711,6 @@ impl Monitor {
             .insert(id, handle);
         let flags = match filter {
             EVFILT_SIGNAL => EV_ADD,
-            EVFILT_VNODE => EV_ADD | EV_CLEAR,
             _ => EV_ADD | EV_DISPATCH,
         };
         let added = self.submit(&Kevent {
@@ -536,6 +732,10 @@ impl Monitor {
     fn disarm(&self, s: &Source, id: u64) {
         if s.kind == Type::Proc {
             self.unwatch_process(s, id);
+            return;
+        }
+        if s.kind == Type::Vnode {
+            self.unwatch_vnode(s, id);
             return;
         }
         if let Some(filter) = Self::filter(s.kind) {
@@ -586,6 +786,10 @@ fn run_monitor(kq: c_int) {
                 monitor().process_exited(event);
                 continue;
             }
+            if event.filter == EVFILT_VNODE {
+                monitor().vnode_changed(event);
+                continue;
+            }
             let id = event.udata as u64;
             let monitor = monitor();
             let handle = {
@@ -617,6 +821,26 @@ fn run_monitor(kq: c_int) {
     }
 }
 
+/// Whether `handle` names a source, for `dispatch_set_target_queue` to tell a
+/// source from a queue.
+pub(crate) fn is_source(handle: u64) -> bool {
+    // SAFETY: the guest holds a reference for the duration of the call.
+    unsafe { source(handle) }.is_some()
+}
+
+/// Retarget `handle` to `target`, which the caller has validated.
+pub(crate) fn set_target_queue(handle: u64, target: u64) {
+    let Some(s) = (unsafe { source(handle) }) else {
+        return;
+    };
+    object::retain(target);
+    let old = s.queue.swap(target, Ordering::AcqRel);
+    if old != 0 {
+        // SAFETY: the reference this source held, swapped out above.
+        unsafe { object::release(old) };
+    }
+}
+
 /// `dispatch_source_t dispatch_source_create(dispatch_source_type_t,
 /// uintptr_t handle, uintptr_t mask, dispatch_queue_t)`.
 pub unsafe extern "C" fn create(kind: u64, handle: u64, mask: u64, target: u64) -> u64 {
@@ -640,7 +864,7 @@ pub unsafe extern "C" fn create(kind: u64, handle: u64, mask: u64, target: u64) 
         kind,
         handle,
         mask,
-        queue: target,
+        queue: AtomicU64::new(target),
         data: AtomicU64::new(0),
         state: Mutex::new(State {
             suspended: 1,
@@ -708,13 +932,14 @@ pub unsafe extern "C" fn cancel(handle: u64) {
         }
         state.cancelled = true;
         s.timer_changed.notify_all();
+        state.disarming = state.id.is_some();
         state.id.take()
     };
     if let Some(id) = id {
         monitor().disarm(s, id);
+        s.lock().disarming = false;
     }
-    let mut state = s.lock();
-    s.finish_cancel(&mut state);
+    s.finish_cancel();
 }
 
 /// `long dispatch_source_testcancel(dispatch_source_t)`.
@@ -783,21 +1008,16 @@ pub(crate) fn resume(handle: u64) -> bool {
             state.timer_running = true;
             start_timer(s);
         }
-    } else if state.id.is_none() && !state.cancelled {
+    } else if !state.arming && state.id.is_none() && !state.cancelled {
+        state.arming = true;
         drop(state);
         let id = monitor().arm(s);
-        state = s.lock();
-        if state.cancelled {
-            drop(state);
-            if let Some(id) = id {
-                monitor().disarm(s, id);
-            }
-            return true;
-        }
-        state.id = id;
+        s.finish_arming(id);
+        return true;
     }
     s.schedule(&mut state);
-    s.finish_cancel(&mut state);
+    drop(state);
+    s.finish_cancel();
     true
 }
 
@@ -952,6 +1172,79 @@ mod tests {
             object::release(queue);
             libc::close(fds[0]);
             libc::close(fds[1]);
+        }
+    }
+
+    unsafe extern "C" fn count_cancel(context: *mut c_void) {
+        // SAFETY: the counter outlives the cancel handler.
+        let cancelled = unsafe { &*(context as *const AtomicU32) };
+        cancelled.fetch_add(1, Ordering::AcqRel);
+    }
+
+    unsafe extern "C" fn queue_flushed(_context: *mut c_void) {}
+
+    #[test]
+    fn cancellation_waits_for_monitor_teardown() {
+        for arming in [true, false] {
+            let mut fds = [0; 2];
+            // SAFETY: room for two descriptors.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let queue = queue::create_serial("cancel during monitor operation");
+            let cancelled = AtomicU32::new(0);
+            // SAFETY: live source, queue, and counter until all work completes.
+            unsafe {
+                let handle = create(type_read(), fds[0] as u64, 0, queue);
+                let s = source(handle).unwrap();
+                object::set_context(handle, &cancelled as *const AtomicU32 as *mut c_void);
+                set_cancel_handler_f(handle, count_cancel as *const () as u64);
+                if !arming {
+                    resume(handle);
+                    assert!(s.lock().id.is_some());
+                }
+                let sources = monitor().sources.lock().unwrap_or_else(|e| e.into_inner());
+                let operation = std::thread::spawn(move || {
+                    if arming {
+                        resume(handle);
+                    } else {
+                        cancel(handle);
+                    }
+                });
+                wait_for(|| {
+                    let state = s.lock();
+                    if arming {
+                        state.arming
+                    } else {
+                        state.disarming
+                    }
+                });
+                if arming {
+                    cancel(handle);
+                } else {
+                    suspend(handle);
+                    resume(handle);
+                }
+                queue::sync_f(queue, 0, queue_flushed as *const () as u64);
+                let queued_early = s.lock().cancel_queued;
+                let calls_before_teardown = cancelled.load(Ordering::Acquire);
+                drop(sources);
+                operation.join().unwrap();
+                queue::sync_f(queue, 0, queue_flushed as *const () as u64);
+                let calls_after_teardown = cancelled.load(Ordering::Acquire);
+                let registration_remains = monitor()
+                    .sources
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .any(|&registered| registered == handle);
+                object::release(handle);
+                object::release(queue);
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+                assert!(!queued_early, "arming: {arming}");
+                assert_eq!(calls_before_teardown, 0, "arming: {arming}");
+                assert_eq!(calls_after_teardown, 1, "arming: {arming}");
+                assert!(!registration_remains);
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::block;
@@ -17,6 +17,8 @@ enum Work {
     /// releasing it here would be one release too many.
     Borrowed(u64),
     Function(Function, u64),
+    /// A retained child drain, distinct from arbitrary guest functions.
+    Targeted(u64),
 }
 
 impl Work {
@@ -40,6 +42,7 @@ impl Work {
             },
             Work::Borrowed(b) => unsafe { block::invoke(b) },
             Work::Function(f, context) => unsafe { f(context as *mut c_void) },
+            Work::Targeted(child) => run_scheduled(child),
         }
     }
 }
@@ -47,6 +50,7 @@ impl Work {
 /// One queued item, and whoever is waiting for it to finish.
 struct Item {
     work: Work,
+    barrier: bool,
     /// Set by `dispatch_sync`, which cannot return until the work has run.
     done: Option<Arc<Done>>,
 }
@@ -67,20 +71,56 @@ impl Item {
 /// A one-shot completion, for `dispatch_sync` across threads.
 #[derive(Default)]
 struct Done {
-    finished: Mutex<bool>,
-    woken: Condvar,
+    started: AtomicBool,
+    finished: AtomicBool,
 }
 
 impl Done {
     fn signal(&self) {
-        *self.finished.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        self.woken.notify_all();
+        // Completion and newly runnable queues share the wait predicate.
+        let pool = pool();
+        let _state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.finished.store(true, Ordering::Release);
+        pool.progress.notify_all();
     }
 
-    fn wait(&self) {
-        let mut finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
-        while !*finished {
-            finished = self.woken.wait(finished).unwrap_or_else(|e| e.into_inner());
+    fn wait(&self, handle: u64) {
+        let nested = CURRENT.with(|c| !c.borrow().is_empty());
+        let pool = pool();
+        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.finished.load(Ordering::Acquire) {
+            if nested && !self.started.load(Ordering::Acquire) {
+                let mut root = handle;
+                while let next @ 1.. = target(root) {
+                    root = next;
+                }
+                if let Some(index) = state.runnable.iter().position(|&q| q == root) {
+                    if leads_to(root, self) {
+                        let scheduled = state.runnable.remove(index).unwrap();
+                        drop(state);
+                        run_scheduled(scheduled);
+                        state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    // A FIFO predecessor may need a lock the waiter owns. At
+                    // saturation give it an independent thread, not this one.
+                    if state.idle == 0 && state.threads >= max_threads() {
+                        let scheduled = state.runnable.remove(index).unwrap();
+                        let spawn = std::thread::Builder::new()
+                            .name("dispatch-overcommit".into())
+                            .spawn(move || {
+                                #[cfg(test)]
+                                TEST_POOL.set(Some(pool));
+                                run_scheduled(scheduled);
+                            });
+                        if spawn.is_err() {
+                            state.runnable.insert(index, scheduled);
+                            pool.wake.notify_one();
+                        }
+                    }
+                }
+            }
+            state = pool.progress.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -91,26 +131,127 @@ impl Done {
 /// its fields, and one that did would read another field's bytes as the refcount.
 #[repr(C)]
 pub struct Queue {
-    /// Read through a `*mut Header` rather than through this field, which is what
-    /// makes it look unused: it must be first, and its bytes are the object
-    /// protocol's.
-    #[allow(dead_code)]
     header: Header,
     label: CString,
     concurrent: bool,
     main: bool,
-    target: u64,
+    target: AtomicU64,
+    /// The quality-of-service class from the queue's attribute, which this
+    /// implementation records but does not schedule on separately.
+    #[allow(dead_code)]
+    qos: i64,
+    relative_priority: i32,
+    /// `dispatch_queue_set_specific` entries: key, context, destructor.
+    specifics: Mutex<Vec<(u64, u64, u64)>>,
     state: Mutex<State>,
+}
+
+/// `dispatch_queue_attr_t`: what a queue is created with.
+///
+/// A real dispatch object, so a caller that retains or releases one is not
+/// reading a bare allocation as this module's header. Every attribute is
+/// process-wide and immortal, like the global queues.
+#[repr(C)]
+pub struct Attr {
+    header: Header,
+    concurrent: bool,
+    qos: i64,
+    relative_priority: i32,
+}
+
+/// An immortal attribute object.
+fn new_attr(concurrent: bool, qos: i64, relative_priority: i32) -> u64 {
+    let attr = Box::new(Attr {
+        header: Header::new(Kind::QueueAttr),
+        concurrent,
+        qos,
+        relative_priority,
+    });
+    let handle = Box::into_raw(attr) as u64;
+    // SAFETY: just allocated by this module.
+    unsafe { object::make_global(handle) };
+    handle
+}
+
+/// What an attribute asks of the queue it creates.
+///
+/// A null attribute is `DISPATCH_QUEUE_SERIAL` with the default QoS. Only
+/// objects this module allocated count; anything else is treated as serial
+/// rather than dereferenced.
+fn attr_props(attr: u64) -> (bool, i64, i32) {
+    if attr == 0 {
+        return (false, 0, 0);
+    }
+    // SAFETY: the caller passes an attribute object it holds.
+    let Some(header) = (unsafe { object::typed(attr, Kind::QueueAttr) }) else {
+        return (false, 0, 0);
+    };
+    // SAFETY: a `Header` of kind `QueueAttr` is the first field of an `Attr`.
+    let attr = unsafe { &*(header as *const Header as *const Attr) };
+    (attr.concurrent, attr.qos, attr.relative_priority)
+}
+
+/// `dispatch_queue_attr_t dispatch_queue_attr_make_with_qos_class(
+/// dispatch_queue_attr_t attr, dispatch_qos_class_t qos_class, int relative_priority)`.
+///
+/// QoS metadata is preserved for queries; it does not change pool scheduling.
+pub unsafe extern "C" fn attr_make_with_qos_class(
+    attr: u64,
+    qos_class: i32,
+    relative_priority: i32,
+) -> u64 {
+    use crate::pthread::{
+        QOS_CLASS_BACKGROUND, QOS_CLASS_DEFAULT, QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED,
+        QOS_CLASS_USER_INTERACTIVE, QOS_CLASS_UTILITY,
+    };
+    let (concurrent, _, _) = attr_props(attr);
+    const MIN_RELATIVE_PRIORITY: i32 = -15;
+    if !(MIN_RELATIVE_PRIORITY..=0).contains(&relative_priority) {
+        return 0;
+    }
+    let qos = match qos_class as u32 {
+        QOS_CLASS_BACKGROUND
+        | QOS_CLASS_UTILITY
+        | QOS_CLASS_DEFAULT
+        | QOS_CLASS_USER_INITIATED
+        | QOS_CLASS_USER_INTERACTIVE => qos_class as i64,
+        QOS_CLASS_UNSPECIFIED if relative_priority == 0 => i64::from(QOS_CLASS_UNSPECIFIED),
+        _ => return 0,
+    };
+    static CACHE: Mutex<Vec<((bool, i64, i32), u64)>> = Mutex::new(Vec::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, handle)) = cache
+        .iter()
+        .find(|&&((c, q, p), _)| c == concurrent && q == qos && p == relative_priority)
+    {
+        return *handle;
+    }
+    let handle = new_attr(concurrent, qos, relative_priority);
+    cache.push(((concurrent, qos, relative_priority), handle));
+    handle
+}
+
+/// `dispatch_qos_class_t dispatch_queue_get_qos_class(dispatch_queue_t, int *)`.
+pub unsafe extern "C" fn queue_get_qos_class(handle: u64, relative_priority: *mut i32) -> i32 {
+    // SAFETY: the guest holds a reference for the duration of the call.
+    let q = unsafe { queue(handle) };
+    if !relative_priority.is_null() {
+        // SAFETY: the optional output points to a writable int.
+        unsafe { relative_priority.write(q.map_or(0, |q| q.relative_priority)) };
+    }
+    match q {
+        Some(q) if q.qos != 0 => q.qos as i32,
+        _ => crate::pthread::QOS_CLASS_UNSPECIFIED as i32,
+    }
 }
 
 struct State {
     pending: VecDeque<Item>,
-    /// Held by the one worker allowed to run this serial queue's work. Unused for a
-    /// concurrent queue, which has no such restriction.
-    draining: bool,
-    /// A serial queue is waiting in the pool (or on its target) for a worker. With
-    /// `draining`, this keeps a serial queue in the pool at most once, however much
-    /// work is submitted to it.
+    /// A serial drain or a barrier owns the queue exclusively.
+    exclusive: bool,
+    /// A barrier waits for all earlier concurrent work to finish.
+    active: usize,
+    /// One worker has been requested for the head item.
     enqueued: bool,
     /// `dispatch_suspend`s not yet balanced by a resume. Work stays queued.
     suspended: u32,
@@ -130,15 +271,29 @@ unsafe fn queue<'a>(handle: u64) -> Option<&'a Queue> {
 }
 
 fn new(label: &str, concurrent: bool, main: bool) -> u64 {
+    new_with_qos(label, concurrent, main, 0, 0)
+}
+
+fn new_with_qos(
+    label: &str,
+    concurrent: bool,
+    main: bool,
+    qos: i64,
+    relative_priority: i32,
+) -> u64 {
     let queue = Box::new(Queue {
         header: Header::new(Kind::Queue),
         label: CString::new(label).unwrap_or_default(),
         concurrent,
         main,
-        target: 0,
+        target: AtomicU64::new(0),
+        qos,
+        relative_priority,
+        specifics: Mutex::new(Vec::new()),
         state: Mutex::new(State {
             pending: VecDeque::new(),
-            draining: false,
+            exclusive: false,
+            active: 0,
             enqueued: false,
             suspended: 0,
         }),
@@ -289,12 +444,11 @@ fn current_label() -> *const c_char {
 struct Pool {
     state: Mutex<PoolState>,
     wake: Condvar,
+    progress: Condvar,
 }
 
 struct PoolState {
-    /// Queues with work to run. A concurrent queue may appear more than once; a
-    /// duplicate finds nothing to do and costs one wakeup. A serial queue appears
-    /// at most once.
+    /// Queues with work ready to start.
     runnable: VecDeque<u64>,
     idle: usize,
     threads: usize,
@@ -313,14 +467,31 @@ fn max_threads() -> usize {
 
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool {
-        state: Mutex::new(PoolState {
-            runnable: VecDeque::new(),
-            idle: 0,
-            threads: 0,
-        }),
-        wake: Condvar::new(),
-    })
+    #[cfg(test)]
+    if let Some(pool) = TEST_POOL.get() {
+        return pool;
+    }
+    POOL.get_or_init(|| Pool::new(0))
+}
+
+impl Pool {
+    fn new(threads: usize) -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                runnable: VecDeque::new(),
+                idle: 0,
+                threads,
+            }),
+            wake: Condvar::new(),
+            progress: Condvar::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Saturation tests must not block workers shared with other tests.
+    static TEST_POOL: std::cell::Cell<Option<&'static Pool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Hand `handle` to the pool, keeping it alive until a worker has drained it.
@@ -328,12 +499,13 @@ fn schedule(handle: u64) {
     object::retain(handle);
     let target = target(handle);
     if target != 0 {
-        enqueue(target, Work::Function(run_targeted, handle));
+        enqueue(target, Work::Targeted(handle));
         return;
     }
     let pool = pool();
     let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
     state.runnable.push_back(handle);
+    pool.progress.notify_all();
     // A new thread only when every existing one is busy: an idle worker is about to
     // take this, and spawning alongside it would grow the pool without bound.
     if state.idle == 0 && state.threads < max_threads() {
@@ -383,24 +555,26 @@ fn worker() {
                 }
             }
         };
-        run_one(handle);
-        // SAFETY: the reference `schedule` took for the pool.
-        unsafe { object::release(handle) };
+        run_scheduled(handle);
     }
 }
 
-/// Whether `q` needs handing to the pool now that `state` has work, decided under
+fn run_scheduled(handle: u64) {
+    run_one(handle);
+    // SAFETY: the reference `schedule` took for the pool.
+    unsafe { object::release(handle) };
+}
+
+/// Whether the queue needs handing to the pool now that `state` has work, decided under
 /// the queue's lock so that a submit and the end of a drain cannot both miss it.
-fn claim_schedule(q: &Queue, state: &mut State) -> bool {
-    if state.pending.is_empty() {
+fn claim_schedule(state: &mut State) -> bool {
+    let Some(next) = state.pending.front() else {
+        return false;
+    };
+    if state.exclusive || state.enqueued || state.suspended > 0 {
         return false;
     }
-    if q.concurrent {
-        return true;
-    }
-    // A draining worker takes new work before it lets go, and a suspended queue is
-    // scheduled again by its resume.
-    if state.draining || state.enqueued || state.suspended > 0 {
+    if next.barrier && state.active > 0 {
         return false;
     }
     state.enqueued = true;
@@ -418,50 +592,58 @@ fn run_one(handle: u64) {
     let Some(q) = (unsafe { queue(handle) }) else {
         return;
     };
+    let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.enqueued = false;
+    if state.suspended > 0 {
+        return;
+    }
     if q.concurrent {
-        let item = {
-            let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.suspended > 0 {
-                return;
-            }
-            match state.pending.pop_front() {
-                None => return,
-                Some(item) => item,
-            }
-        };
+        let item = state.pending.pop_front().expect("scheduled queue has work");
+        if let Some(done) = &item.done {
+            // Do not help later work once another worker has our sync item.
+            done.started.store(true, Ordering::Release);
+        }
+        state.active += 1;
+        state.exclusive = item.barrier;
+        // Hand off the next eligible item before running this one: either may
+        // wait on the other. A barrier keeps the handoff until completion.
+        let more = claim_schedule(&mut state);
+        drop(state);
+        if more {
+            schedule(handle);
+        }
         run_item(handle, item);
-        let more = !q
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending
-            .is_empty();
+        let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active -= 1;
+        state.exclusive = false;
+        let more = claim_schedule(&mut state);
+        drop(state);
         if more {
             schedule(handle);
         }
         return;
     }
+    // A helper must return to its waiter before running any later work.
+    let nested = CURRENT.with(|c| !c.borrow().is_empty());
     let deadline = std::time::Instant::now() + SERIAL_DRAIN_SLICE;
-    let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
-    state.enqueued = false;
-    if state.draining || state.suspended > 0 {
-        return;
-    }
-    state.draining = true;
+    state.exclusive = true;
     loop {
         let Some(item) = state.pending.pop_front() else {
-            state.draining = false;
+            state.exclusive = false;
             return;
         };
+        if let Some(done) = &item.done {
+            done.started.store(true, Ordering::Release);
+        }
         drop(state);
         run_item(handle, item);
         state = q.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.suspended > 0 || state.pending.is_empty() {
-            state.draining = false;
+            state.exclusive = false;
             return;
         }
-        if std::time::Instant::now() >= deadline {
-            state.draining = false;
+        if nested || std::time::Instant::now() >= deadline {
+            state.exclusive = false;
             state.enqueued = true;
             drop(state);
             schedule(handle);
@@ -482,15 +664,17 @@ fn run_item(handle: u64, item: Item) {
 }
 
 /// Put `item` on `handle`.
-fn submit(handle: u64, item: Item) {
+fn submit(handle: u64, mut item: Item) {
     // SAFETY: the caller holds a reference for the duration of the call.
     let Some(q) = (unsafe { queue(handle) }) else {
         return;
     };
+    // Only private concurrent queues provide barrier ordering.
+    item.barrier &= q.concurrent && !q.header.is_global();
     let needs_schedule = {
         let mut state = q.state.lock().unwrap_or_else(|e| e.into_inner());
         state.pending.push_back(item);
-        !q.main && claim_schedule(q, &mut state)
+        !q.main && claim_schedule(&mut state)
     };
     // The main queue is drained by the main thread alone; handing it to the pool
     // would run its work on the wrong thread, which is the one thing it promises.
@@ -503,26 +687,25 @@ fn submit(handle: u64, item: Item) {
 
 /// Submit work from outside, as the entry points below do.
 fn enqueue(handle: u64, work: Work) {
-    submit(handle, Item { work, done: None });
+    submit(
+        handle,
+        Item {
+            work,
+            barrier: false,
+            done: None,
+        },
+    );
 }
 
 /// `dispatch_queue_t dispatch_queue_create(const char *label, dispatch_queue_attr_t)`.
 ///
-/// A null attribute is `DISPATCH_QUEUE_SERIAL`; the only other one a guest can name
-/// is the concurrent attribute this module publishes.
+/// A null attribute is `DISPATCH_QUEUE_SERIAL`; the other attributes a guest can
+/// name are the concurrent and QoS ones this module publishes.
 pub unsafe extern "C" fn queue_create(label: *const c_char, attr: u64) -> u64 {
     // SAFETY: a null or NUL-terminated C string from the guest.
     let label = unsafe { label_of(label) };
-    new(&label, attr == concurrent_attr(), false)
-}
-
-/// `dispatch_queue_attr_t dispatch_queue_attr_make_with_qos_class(
-/// dispatch_queue_attr_t, dispatch_qos_class_t, int relative_priority)`.
-///
-/// FIXME (ACCURACY): queues here have no quality of service of their own, so
-/// the attribute comes back without it.
-pub unsafe extern "C" fn attr_make_with_qos_class(attr: u64, _qos: u32, _relative: i32) -> u64 {
-    attr
+    let (concurrent, qos, priority) = attr_props(attr);
+    new_with_qos(&label, concurrent, false, qos, priority)
 }
 
 /// `void dispatch_activate(dispatch_object_t)`. Only sources start inactive:
@@ -560,7 +743,7 @@ pub unsafe extern "C" fn resume(handle: u64) {
         if q.main {
             state.suspended == 0 && !state.pending.is_empty()
         } else {
-            state.suspended == 0 && claim_schedule(q, &mut state)
+            claim_schedule(&mut state)
         }
     };
     if runnable {
@@ -581,30 +764,95 @@ pub unsafe extern "C" fn queue_create_with_target(
     target: u64,
 ) -> u64 {
     let handle = unsafe { queue_create(label, attr) };
+    if target != 0 && unsafe { queue(target) }.is_none() {
+        return handle;
+    }
     object::retain(target);
-    unsafe {
-        (*(handle as *mut Queue)).target = target;
+    if let Some(q) = unsafe { queue(handle) } {
+        let old = q.target.swap(target, Ordering::AcqRel);
+        if old != 0 {
+            unsafe { object::release(old) };
+        }
     }
     handle
 }
 
+/// `void dispatch_set_target_queue(dispatch_object_t object, dispatch_queue_t queue)`.
+///
+/// A null target resets the object to the default global queue, as Darwin
+/// documents. Anything but a queue target is ignored rather than stored.
+pub unsafe extern "C" fn set_target_queue(handle: u64, target: u64) {
+    if super::source::is_source(handle) {
+        if target != 0 && (target == handle || (unsafe { queue(target) }).is_none()) {
+            return;
+        }
+        super::source::set_target_queue(handle, target);
+        return;
+    }
+    // SAFETY: the guest holds a reference for the duration of the call.
+    let Some(q) = (unsafe { queue(handle) }) else {
+        return;
+    };
+    if target != 0 && (target == handle || (unsafe { queue(target) }).is_none()) {
+        return;
+    }
+    // Keep the target chain live and acyclic while a sync waiter walks it.
+    let old = {
+        let _state = pool().state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ancestor = target;
+        while ancestor != 0 {
+            if ancestor == handle {
+                return;
+            }
+            ancestor = self::target(ancestor);
+        }
+        object::retain(target);
+        q.target.swap(target, Ordering::AcqRel)
+    };
+    if old != 0 {
+        // SAFETY: the reference this queue held; swapped out above.
+        unsafe { object::release(old) };
+    }
+}
+
 impl Drop for Queue {
     fn drop(&mut self) {
-        unsafe {
-            object::release(self.target);
+        let specifics = std::mem::take(self.specifics.get_mut().unwrap_or_else(|e| e.into_inner()));
+        for (_, context, destructor) in specifics {
+            destroy_specific(context, destructor);
+        }
+        let target = self.target.load(Ordering::Acquire);
+        if target != 0 {
+            unsafe {
+                object::release(target);
+            }
         }
     }
 }
 
 pub(crate) fn target(handle: u64) -> u64 {
-    unsafe { queue(handle) }.map_or(0, |q| q.target)
+    unsafe { queue(handle) }.map_or(0, |q| q.target.load(Ordering::Acquire))
 }
 
-unsafe extern "C" fn run_targeted(context: *mut c_void) {
-    let handle = context as u64;
-    run_one(handle);
-    unsafe {
-        object::release(handle);
+// With the root still on the runnable list, its unique drain owns every
+// targeted head below it. Submissions can only append behind these heads.
+fn leads_to(mut root: u64, waiting: &Done) -> bool {
+    loop {
+        // SAFETY: the pool or a targeted item retains this queue.
+        let q = unsafe { queue(root) }.expect("a scheduled queue");
+        let state = q.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(head) = state.pending.front() else {
+            return false;
+        };
+        match &head.work {
+            Work::Targeted(child) => root = *child,
+            _ => {
+                return head
+                    .done
+                    .as_deref()
+                    .is_some_and(|d| std::ptr::eq(d, waiting));
+            }
+        }
     }
 }
 
@@ -642,13 +890,29 @@ pub unsafe extern "C" fn queue_get_label(handle: u64) -> *const c_char {
 fn global_queue(qos: i64) -> u64 {
     static GLOBALS: OnceLock<[u64; 5]> = OnceLock::new();
     let globals = GLOBALS.get_or_init(|| {
+        use crate::pthread::{
+            QOS_CLASS_BACKGROUND, QOS_CLASS_DEFAULT, QOS_CLASS_USER_INITIATED,
+            QOS_CLASS_USER_INTERACTIVE, QOS_CLASS_UTILITY,
+        };
         [
-            global("com.apple.root.background-qos", true, false),
-            global("com.apple.root.utility-qos", true, false),
-            global("com.apple.root.default-qos", true, false),
-            global("com.apple.root.user-initiated-qos", true, false),
-            global("com.apple.root.user-interactive-qos", true, false),
+            ("com.apple.root.background-qos", QOS_CLASS_BACKGROUND),
+            ("com.apple.root.utility-qos", QOS_CLASS_UTILITY),
+            ("com.apple.root.default-qos", QOS_CLASS_DEFAULT),
+            (
+                "com.apple.root.user-initiated-qos",
+                QOS_CLASS_USER_INITIATED,
+            ),
+            (
+                "com.apple.root.user-interactive-qos",
+                QOS_CLASS_USER_INTERACTIVE,
+            ),
         ]
+        .map(|(label, qos)| {
+            let handle = new_with_qos(label, true, false, i64::from(qos), 0);
+            // SAFETY: just allocated; global queues are process-owned.
+            unsafe { object::make_global(handle) };
+            handle
+        })
     });
     // A guest passes either a `qos_class_t` or one of the older
     // `DISPATCH_QUEUE_PRIORITY_*`, which are small signed numbers. The two spaces do
@@ -681,12 +945,9 @@ pub unsafe extern "C" fn get_global_queue(identifier: i64, flags: u64) -> u64 {
 }
 
 /// `_dispatch_queue_attr_concurrent`, which `DISPATCH_QUEUE_CONCURRENT` names.
-///
-/// Its address is the whole of it: nothing reads the object, and
-/// [`queue_create`] only compares.
 pub fn concurrent_attr() -> u64 {
     static ATTR: OnceLock<u64> = OnceLock::new();
-    *ATTR.get_or_init(|| Box::into_raw(Box::new(0u64)) as u64)
+    *ATTR.get_or_init(|| new_attr(true, 0, 0))
 }
 
 /// `void dispatch_async(dispatch_queue_t, dispatch_block_t)`.
@@ -699,6 +960,136 @@ pub unsafe extern "C" fn async_(handle: u64, block: u64) {
         return;
     };
     enqueue(handle, Work::Owned(copied));
+}
+
+/// `void dispatch_barrier_async(dispatch_queue_t, dispatch_block_t)`.
+pub unsafe extern "C" fn barrier_async(handle: u64, block: u64) {
+    if let Some(copied) = block::copy(block) {
+        submit(
+            handle,
+            Item {
+                work: Work::Owned(copied),
+                barrier: true,
+                done: None,
+            },
+        );
+    }
+}
+
+/// The queue this thread is currently running work for, or the queue the thread
+/// belongs to when it is not draining one.
+fn current_queue_handle() -> u64 {
+    if let Some(handle) = CURRENT.with(|c| c.borrow().last().copied()) {
+        return handle;
+    }
+    if on_main_thread() {
+        main_queue()
+    } else {
+        // SAFETY: no flags, a valid identifier.
+        unsafe { get_global_queue(0, 0) }
+    }
+}
+
+/// `dispatch_queue_t dispatch_get_current_queue(void)`.
+pub unsafe extern "C" fn get_current_queue() -> u64 {
+    current_queue_handle()
+}
+
+/// `void dispatch_assert_queue(dispatch_queue_t queue)`.
+///
+/// A debug assertion: traps when the caller is not running on `queue`, as
+/// libdispatch does.
+pub unsafe extern "C" fn assert_queue(handle: u64) {
+    if handle != 0 && current_queue_handle() != handle {
+        eprintln!("BUG IN CLIENT OF LIBDISPATCH: dispatch_assert_queue: not on the given queue");
+        std::process::abort();
+    }
+}
+
+/// `void dispatch_assert_queue_not(dispatch_queue_t queue)`.
+pub unsafe extern "C" fn assert_queue_not(handle: u64) {
+    if handle != 0 && current_queue_handle() == handle {
+        eprintln!("BUG IN CLIENT OF LIBDISPATCH: dispatch_assert_queue_not: on the given queue");
+        std::process::abort();
+    }
+}
+
+/// `void dispatch_queue_set_specific(dispatch_queue_t queue, const void *key,
+/// void *context, dispatch_function_t destructor)`.
+pub unsafe extern "C" fn set_specific(handle: u64, key: u64, context: u64, destructor: u64) {
+    // SAFETY: the guest holds a reference for the duration of the call.
+    let Some(q) = (unsafe { queue(handle) }) else {
+        return;
+    };
+    if key == 0 {
+        return;
+    }
+    let old = {
+        let mut specs = q.specifics.lock().unwrap_or_else(|e| e.into_inner());
+        let old = specs.iter().position(|(k, _, _)| *k == key).map(|index| {
+            let (_, context, destructor) = specs.remove(index);
+            (context, destructor)
+        });
+        // A null context removes the key, allowing target-queue lookup again.
+        if context != 0 {
+            specs.push((key, context, destructor));
+        }
+        old
+    };
+    if let Some((old_context, old_destructor)) = old {
+        destroy_specific(old_context, old_destructor);
+    }
+}
+
+fn destroy_specific(context: u64, destructor: u64) {
+    if destructor != 0 {
+        // SAFETY: the registered destructor owns this non-null context.
+        unsafe { async_f(get_global_queue(0, 0), context, destructor) };
+    }
+}
+
+/// `void *dispatch_get_specific(const void *key)`.
+pub unsafe extern "C" fn get_specific(key: u64) -> u64 {
+    if key == 0 {
+        return 0;
+    }
+    let current = CURRENT.with(|c| c.borrow().last().copied());
+    let mut handle = match current {
+        Some(handle) => handle,
+        None if on_main_thread() => main_queue(),
+        None => 0,
+    };
+    while handle != 0 {
+        // SAFETY: the queue is live for as long as it is a target.
+        let Some(q) = (unsafe { queue(handle) }) else {
+            break;
+        };
+        {
+            let specs = q.specifics.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, context, _)) = specs.iter().find(|(k, _, _)| *k == key) {
+                return *context;
+            }
+        }
+        handle = q.target.load(Ordering::Acquire);
+    }
+    0
+}
+
+/// `void dispatch_barrier_async_f(dispatch_queue_t, void *, dispatch_function_t)`.
+pub unsafe extern "C" fn barrier_async_f(handle: u64, context: u64, function: u64) {
+    if function == 0 {
+        return;
+    }
+    // SAFETY: a `dispatch_function_t`, called later with `context`.
+    let f = unsafe { std::mem::transmute::<u64, Function>(function) };
+    submit(
+        handle,
+        Item {
+            work: Work::Function(f, context),
+            barrier: true,
+            done: None,
+        },
+    );
 }
 
 /// Transfer an already copied block to the queue.
@@ -723,12 +1114,16 @@ pub unsafe extern "C" fn async_f(handle: u64, context: u64, function: u64) {
 /// queue, would both wait for a drain that this thread is the one responsible for.
 /// Darwin deadlocks on the first; running the work inline is what the caller wanted
 /// and cannot be told apart from having waited.
-fn sync_work(handle: u64, work: Work) {
+fn sync_work(handle: u64, work: Work, barrier: bool) {
     // SAFETY: the guest holds a reference for the duration of the call.
     let Some(q) = (unsafe { queue(handle) }) else {
         return;
     };
     if inside(handle) || (q.main && on_main_thread()) {
+        if barrier && q.concurrent && !q.header.is_global() {
+            eprintln!("dispatch_barrier_sync called from its own concurrent queue");
+            std::process::abort();
+        }
         // SAFETY: guest work whose pointers are thunks.
         return run_tracked(handle, || unsafe { work.run() });
     }
@@ -737,10 +1132,11 @@ fn sync_work(handle: u64, work: Work) {
         handle,
         Item {
             work,
+            barrier,
             done: Some(Arc::clone(&done)),
         },
     );
-    done.wait();
+    done.wait(handle);
 }
 
 /// `void dispatch_sync(dispatch_queue_t, dispatch_block_t)`.
@@ -750,7 +1146,24 @@ pub unsafe extern "C" fn sync(handle: u64, block: u64) {
     if block == 0 {
         return;
     }
-    sync_work(handle, Work::Borrowed(block));
+    sync_work(handle, Work::Borrowed(block), false);
+}
+
+/// `void dispatch_barrier_sync(dispatch_queue_t, dispatch_block_t)`.
+pub unsafe extern "C" fn barrier_sync(handle: u64, block: u64) {
+    if block != 0 {
+        sync_work(handle, Work::Borrowed(block), true);
+    }
+}
+
+/// `void dispatch_barrier_sync_f(dispatch_queue_t, void *, dispatch_function_t)`.
+pub unsafe extern "C" fn barrier_sync_f(handle: u64, context: u64, function: u64) {
+    if function == 0 {
+        return;
+    }
+    // SAFETY: a `dispatch_function_t`, called with `context` before this returns.
+    let f = unsafe { std::mem::transmute::<u64, Function>(function) };
+    sync_work(handle, Work::Function(f, context), true);
 }
 
 /// `void dispatch_sync_f(dispatch_queue_t, void *context, dispatch_function_t)`.
@@ -760,7 +1173,7 @@ pub unsafe extern "C" fn sync_f(handle: u64, context: u64, function: u64) {
     }
     // SAFETY: a `dispatch_function_t`, called with `context` before this returns.
     let f = unsafe { std::mem::transmute::<u64, Function>(function) };
-    sync_work(handle, Work::Function(f, context));
+    sync_work(handle, Work::Function(f, context), false);
 }
 
 struct Timer {
@@ -981,6 +1394,61 @@ mod tests {
         wait_for(released, 1);
     }
 
+    #[test]
+    fn a_barrier_waits_for_all_readers_and_holds_back_later_work() {
+        static FIRST: (AtomicU32, AtomicU32) = (AtomicU32::new(0), AtomicU32::new(0));
+        static SECOND: (AtomicU32, AtomicU32) = (AtomicU32::new(0), AtomicU32::new(0));
+        static BARRIER: (AtomicU32, AtomicU32) = (AtomicU32::new(0), AtomicU32::new(0));
+        static AFTER: AtomicU32 = AtomicU32::new(0);
+
+        let q = new("barrier", true, false);
+        for gate in [&FIRST, &SECOND] {
+            enqueue(
+                q,
+                Work::Function(block_until_released, gate as *const _ as u64),
+            );
+        }
+        wait_for(&FIRST.0, 1);
+        wait_for(&SECOND.0, 1);
+        submit(
+            q,
+            Item {
+                work: Work::Function(block_until_released, &BARRIER as *const _ as u64),
+                barrier: true,
+                done: None,
+            },
+        );
+        enqueue(q, Work::Function(bump, &AFTER as *const _ as u64));
+        FIRST.1.store(1, Ordering::Release);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(BARRIER.0.load(Ordering::Acquire), 0);
+        SECOND.1.store(1, Ordering::Release);
+        wait_for(&BARRIER.0, 1);
+        assert_eq!(AFTER.load(Ordering::Acquire), 0);
+        BARRIER.1.store(1, Ordering::Release);
+        wait_for(&AFTER, 1);
+        unsafe { object::release(q) };
+    }
+
+    #[test]
+    fn a_sync_barrier_runs_before_return_and_does_not_fence_a_global_queue() {
+        static GATE: (AtomicU32, AtomicU32) = (AtomicU32::new(0), AtomicU32::new(0));
+        extern "C" fn unblock(_block: u64) {
+            GATE.1.store(1, Ordering::Release);
+        }
+
+        let q = global_queue(0);
+        enqueue(
+            q,
+            Work::Function(block_until_released, &GATE as *const _ as u64),
+        );
+        wait_for(&GATE.0, 1);
+        // Stack block header: isa, flags and reserved, invoke, descriptor.
+        let block = [0, 0, unblock as *const () as u64, 0];
+        unsafe { barrier_sync(q, block.as_ptr() as u64) };
+        assert_eq!(GATE.1.load(Ordering::Acquire), 1);
+    }
+
     /// Work submitted while a serial queue's worker is busy waits for that worker,
     /// rather than handing the queue to the pool again where it would wake - or
     /// spawn - another thread that can only find the queue already taken.
@@ -1176,6 +1644,306 @@ mod tests {
         unsafe {
             let q = queue_create(label.as_ptr(), 0);
             assert_eq!(std::ffi::CStr::from_ptr(queue_get_label(q)), label);
+            object::release(q);
+        }
+    }
+
+    #[test]
+    fn barrier_f_variants_order_concurrent_work() {
+        let counter = AtomicU32::new(0);
+        let at = &counter as *const _ as u64;
+        let q = new("barrier f test", true, false);
+        unsafe {
+            async_f(q, at, bump as *const () as usize as u64);
+            barrier_sync_f(q, at, bump as *const () as usize as u64);
+            assert_eq!(counter.load(Ordering::Acquire), 2);
+            barrier_async_f(q, at, bump as *const () as usize as u64);
+        }
+        wait_for(&counter, 3);
+        // SAFETY: giving up the create reference.
+        unsafe { object::release(q) };
+    }
+
+    #[test]
+    fn setting_a_target_queue_is_recorded_and_retains_it() {
+        let q = create_serial("targeting");
+        let target = create_serial("target queue");
+        let counter = AtomicU32::new(0);
+        unsafe {
+            set_target_queue(q, target);
+            assert_eq!(self::target(q), target);
+            async_f(
+                q,
+                &counter as *const _ as u64,
+                bump as *const () as usize as u64,
+            );
+        }
+        wait_for(&counter, 1);
+        unsafe {
+            // Clearing the target releases the reference the queue held.
+            set_target_queue(q, 0);
+            assert_eq!(self::target(q), 0);
+            object::release(q);
+            object::release(target);
+        }
+    }
+
+    #[test]
+    fn invalid_qos_attributes_are_not_downgraded_to_unspecified() {
+        use crate::pthread::{QOS_CLASS_UNSPECIFIED, QOS_CLASS_UTILITY};
+        for (class, priority) in [
+            (i32::MAX, 0),
+            (-1, 0),
+            (QOS_CLASS_UNSPECIFIED as i32, -1),
+            (QOS_CLASS_UTILITY as i32, 1),
+            (QOS_CLASS_UTILITY as i32, -16),
+        ] {
+            assert_eq!(unsafe { attr_make_with_qos_class(0, class, priority) }, 0);
+        }
+    }
+
+    #[test]
+    fn qos_attributes_preserve_concurrency_and_report_their_class() {
+        use crate::pthread::{QOS_CLASS_USER_INITIATED, QOS_CLASS_UTILITY};
+        let attr = unsafe { attr_make_with_qos_class(0, QOS_CLASS_UTILITY as i32, 0) };
+        assert_eq!(attr_props(attr), (false, QOS_CLASS_UTILITY as i64, 0));
+        let lower = unsafe { attr_make_with_qos_class(0, QOS_CLASS_UTILITY as i32, -5) };
+        assert_ne!(lower, attr);
+        assert_eq!(attr_props(lower), (false, QOS_CLASS_UTILITY as i64, -5));
+        let lower_queue = unsafe { queue_create(c"qos priority".as_ptr(), lower) };
+        let mut priority = 0;
+        unsafe { queue_get_qos_class(lower_queue, &mut priority) };
+        assert_eq!(priority, -5);
+        unsafe { object::release(lower_queue) };
+        let global = unsafe { get_global_queue(QOS_CLASS_UTILITY as i64, 0) };
+        assert_eq!(
+            unsafe { queue_get_qos_class(global, std::ptr::null_mut()) },
+            QOS_CLASS_UTILITY as i32
+        );
+        let q = unsafe { queue_create(c"qos serial".as_ptr(), attr) };
+        assert_eq!(
+            unsafe { queue_get_qos_class(q, std::ptr::null_mut()) },
+            QOS_CLASS_UTILITY as i32
+        );
+        let mut priority = i32::MIN;
+        assert_eq!(
+            unsafe { queue_get_qos_class(q, &mut priority) },
+            QOS_CLASS_UTILITY as i32
+        );
+        assert_eq!(priority, 0);
+        // Attributes are immortal dispatch objects.
+        object::retain(attr);
+        assert_eq!(object::retain_count(attr), usize::MAX);
+        unsafe { object::release(attr) };
+
+        let concurrent = unsafe {
+            attr_make_with_qos_class(concurrent_attr(), QOS_CLASS_USER_INITIATED as i32, 0)
+        };
+        assert_eq!(
+            attr_props(concurrent),
+            (true, QOS_CLASS_USER_INITIATED as i64, 0)
+        );
+        let q2 = unsafe { queue_create(c"qos concurrent".as_ptr(), concurrent) };
+        assert!(unsafe { &*(q2 as *const Queue) }.concurrent);
+        unsafe {
+            object::release(q);
+            object::release(q2);
+        }
+    }
+
+    #[test]
+    fn removing_specifics_and_dropping_a_queue_destroy_contexts_once() {
+        unsafe extern "C" fn destroy(context: *mut c_void) {
+            let count = unsafe { &*context.cast::<AtomicU32>() };
+            count.fetch_add(1, Ordering::AcqRel);
+        }
+        let count = AtomicU32::new(0);
+        let context = &count as *const _ as u64;
+        let destructor = destroy as *const () as u64;
+        let q = create_serial("specific cleanup");
+        unsafe {
+            set_specific(q, 1, context, destructor);
+            set_specific(q, 1, 0, destructor);
+            wait_for(&count, 1);
+            assert_eq!(count.load(Ordering::Acquire), 1);
+            assert!(queue(q).unwrap().specifics.lock().unwrap().is_empty());
+            set_specific(q, 1, 0, destructor);
+            wait_for(&count, 1);
+            assert_eq!(count.load(Ordering::Acquire), 1);
+            set_specific(q, 2, context, destructor);
+            object::release(q);
+        }
+        wait_for(&count, 2);
+        assert_eq!(count.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn nested_sync_never_runs_a_sibling_on_the_waiting_thread() {
+        use std::sync::mpsc::{Sender, channel};
+        use std::thread::{ThreadId, current};
+        use std::time::Duration;
+
+        unsafe extern "C" fn sibling(context: *mut c_void) {
+            let sender = unsafe { Box::from_raw(context.cast::<Sender<ThreadId>>()) };
+            let _ = sender.send(current().id());
+        }
+        static SATURATED: OnceLock<Pool> = OnceLock::new();
+        let isolated = SATURATED.get_or_init(|| Pool::new(max_threads()));
+        let root = new("shared root", true, false);
+        let caller = create_serial("caller");
+        let destination = create_serial("destination");
+        let other = create_serial("sibling");
+        let (sender, receiver) = channel::<ThreadId>();
+        let counter = AtomicU32::new(0);
+        TEST_POOL.set(Some(isolated));
+        unsafe {
+            set_target_queue(destination, root);
+            set_target_queue(other, root);
+        }
+        run_tracked(caller, || {
+            enqueue(
+                other,
+                Work::Function(sibling, Box::into_raw(Box::new(sender)) as u64),
+            );
+            sync_work(
+                destination,
+                Work::Function(bump, &counter as *const _ as u64),
+                false,
+            );
+        });
+        TEST_POOL.set(None);
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        let sibling_thread = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(sibling_thread, current().id());
+        for queue in [other, destination, caller, root] {
+            unsafe { object::release(queue) };
+        }
+    }
+
+    #[test]
+    fn nested_apply_drains_a_resumed_target_when_no_worker_is_free() {
+        use std::time::{Duration, Instant};
+
+        static SATURATED: OnceLock<Pool> = OnceLock::new();
+        let isolated = SATURATED.get_or_init(|| Pool::new(max_threads()));
+        let target = create_serial("apply root");
+        let q = new("barrier before apply", true, false);
+        unsafe {
+            set_target_queue(q, target);
+            suspend(target);
+        }
+        unsafe extern "C" fn iteration(context: *mut c_void, index: usize) {
+            let count = unsafe { &*context.cast::<AtomicU32>() };
+            let expected = 1 + index as u32;
+            let _ =
+                count.compare_exchange(expected, expected + 1, Ordering::AcqRel, Ordering::Acquire);
+        }
+        unsafe extern "C" fn outer(context: *mut c_void) {
+            let (q, count) = unsafe { &*context.cast::<(u64, AtomicU32)>() };
+            let counter = count as *const _ as u64;
+            unsafe {
+                barrier_async_f(*q, counter, bump as *const () as u64);
+                super::super::sync::apply_f(2, *q, counter, iteration as *const () as u64);
+            }
+        }
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            TEST_POOL.set(Some(isolated));
+            let caller = create_serial("last busy worker");
+            let record = (q, AtomicU32::new(0));
+            enqueue(caller, Work::Function(outer, &record as *const _ as u64));
+            let scheduled = isolated.state.lock().unwrap().runnable.pop_front().unwrap();
+            run_scheduled(scheduled);
+            unsafe { object::release(caller) };
+            let _ = send.send(record.1.load(Ordering::Acquire));
+        });
+        let timeout = Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
+        // The suspended target must hold back both the barrier and the sync.
+        while unsafe { queue(q) }
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .len()
+            != 2
+        {
+            assert!(
+                Instant::now() < deadline,
+                "apply was not queued behind the barrier"
+            );
+            std::thread::yield_now();
+        }
+        TEST_POOL.set(Some(isolated));
+        unsafe { resume(target) };
+        TEST_POOL.set(None);
+        assert_eq!(receive.recv_timeout(timeout), Ok(3));
+        worker.join().unwrap();
+        unsafe {
+            object::release(q);
+            object::release(target);
+        }
+    }
+
+    #[test]
+    fn apply_observes_serial_queue_order_and_specifics() {
+        unsafe extern "C" fn iteration(context: *mut c_void, index: usize) {
+            let counter = unsafe { &*context.cast::<AtomicU32>() };
+            assert_eq!(unsafe { get_specific(1) }, 42);
+            assert_eq!(counter.fetch_add(1, Ordering::AcqRel), 1 + index as u32);
+        }
+        let count = AtomicU32::new(0);
+        let context = &count as *const _ as u64;
+        let q = create_serial("apply ordering");
+        let target = create_serial("apply target");
+        unsafe {
+            set_specific(target, 1, 42, 0);
+            set_target_queue(q, target);
+            set_specific(q, 1, 99, 0);
+            set_specific(q, 1, 0, 0);
+            async_f(q, context, bump as *const () as u64);
+            super::super::sync::apply_f(3, q, context, iteration as *const () as u64);
+            assert_eq!(count.load(Ordering::Acquire), 4);
+            object::release(q);
+            object::release(target);
+        }
+    }
+
+    #[test]
+    fn queue_specifics_are_visible_to_the_running_queue() {
+        static GOT: AtomicU64 = AtomicU64::new(0);
+        static CURRENT_Q: AtomicU64 = AtomicU64::new(0);
+        static OLD_DESTROYED: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn destroy(_context: *mut c_void) {
+            OLD_DESTROYED.fetch_add(1, Ordering::AcqRel);
+        }
+        unsafe extern "C" fn probe(_context: *mut c_void) {
+            // SAFETY: called from the queue with a live queue on this thread.
+            let value = unsafe { get_specific(0x1234) };
+            // SAFETY: no arguments beyond the calling thread.
+            let current = unsafe { get_current_queue() };
+            // SAFETY: this work runs on `current`, so both assertions hold.
+            unsafe {
+                assert_queue(current);
+                assert_queue_not(current.wrapping_add(8));
+            }
+            GOT.store(value, Ordering::Release);
+            CURRENT_Q.store(current, Ordering::Release);
+        }
+
+        let q = create_serial("specifics test");
+        unsafe {
+            set_specific(q, 0x1234, 0xdead, destroy as *const () as usize as u64);
+            set_specific(q, 0x1234, 0xbeef, 0);
+            sync_f(q, 0, probe as *const () as usize as u64);
+            assert_eq!(GOT.load(Ordering::Acquire), 0xbeef);
+            wait_for(&OLD_DESTROYED, 1);
+            assert_eq!(OLD_DESTROYED.load(Ordering::Acquire), 1);
+            assert_eq!(CURRENT_Q.load(Ordering::Acquire), q);
+            assert_eq!(get_specific(0x9999), 0);
             object::release(q);
         }
     }
