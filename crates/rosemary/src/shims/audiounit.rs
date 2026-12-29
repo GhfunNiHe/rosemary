@@ -26,10 +26,11 @@ const CALLBACK_STRUCT_SIZE: u32 = 16;
 /// a silently truncated read.
 const INVALID_PROPERTY_VALUE: i32 = -10851;
 
-/// The framework's own entry point, found by `dlsym` rather than linked.
+/// The framework's own entry points, found by `dlsym` rather than linked.
 ///
 /// Deliberately not `#[link(name = "AudioToolbox", kind = "framework")]`.
 type SetPropertyFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const c_void, u32) -> i32;
+type SetNodeInputCallbackFn = unsafe extern "C" fn(*mut c_void, i32, u32, *const c_void) -> i32;
 
 fn host_set_property() -> Option<SetPropertyFn> {
     static FOUND: std::sync::OnceLock<Option<SetPropertyFn>> = std::sync::OnceLock::new();
@@ -40,6 +41,17 @@ fn host_set_property() -> Option<SetPropertyFn> {
         // is the one AudioToolbox.h declares.
         let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
         (!sym.is_null()).then(|| unsafe { core::mem::transmute::<*mut c_void, SetPropertyFn>(sym) })
+    })
+}
+
+fn host_set_node_input_callback() -> Option<SetNodeInputCallbackFn> {
+    static FOUND: std::sync::OnceLock<Option<SetNodeInputCallbackFn>> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let name = c"AUGraphSetNodeInputCallback";
+        // SAFETY: matches AudioToolbox's `AUGraphSetNodeInputCallback` declaration.
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!sym.is_null())
+            .then(|| unsafe { core::mem::transmute::<*mut c_void, SetNodeInputCallbackFn>(sym) })
     })
 }
 
@@ -155,6 +167,65 @@ unsafe fn apply(
     Ok(unsafe { set(unit as *mut c_void, id, scope, element, data, size) })
 }
 
+/// `OSStatus AUGraphSetNodeInputCallback(AUGraph, AUNode, UInt32,
+/// const AURenderCallbackStruct *)`
+pub fn set_node_input_callback(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (graph, node, bus, callback) = (ctx.rdi, ctx.rsi as i32, ctx.rdx as u32, ctx.rcx);
+    if callback == 0 {
+        let rc = unsafe { apply_node_input_callback(symbol, graph, node, bus, core::ptr::null())? };
+        set_int_return(ctx, rc);
+        return Ok(());
+    }
+    let mut buf = [0u8; CALLBACK_STRUCT_SIZE as usize];
+    mem.read(callback, &mut buf)
+        .map_err(|_| bad_pointer(symbol, callback))?;
+    let proc_va = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+    let ref_con = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    let substituted_proc = if proc_va == 0 {
+        0
+    } else {
+        callbacks.substitute(symbol, proc_va)?
+    };
+    let substituted: [u64; 2] = [substituted_proc, ref_con];
+    // SAFETY: `substituted` is a live `AURenderCallbackStruct` with a host-callable
+    // proc pointer; the implementation copies it before returning.
+    let rc = unsafe {
+        apply_node_input_callback(symbol, graph, node, bus, substituted.as_ptr().cast())?
+    };
+    set_int_return(ctx, rc);
+    Ok(())
+}
+
+unsafe fn apply_node_input_callback(
+    symbol: &str,
+    graph: u64,
+    node: i32,
+    bus: u32,
+    callback: *const c_void,
+) -> Result<i32> {
+    if crate::frameworks::using_builtin() {
+        return Ok(unsafe {
+            audiotoolbox::augraph::AUGraphSetNodeInputCallback(
+                graph as *mut c_void,
+                node,
+                bus,
+                callback,
+            )
+        });
+    }
+    let Some(set) = host_set_node_input_callback() else {
+        return Err(crate::abi::AbiError::Unsatisfied {
+            symbol: symbol.to_string(),
+        });
+    };
+    Ok(unsafe { set(graph as *mut c_void, node, bus, callback) })
+}
+
 /// One of this module's implementations, in the shape [`crate::shims`] wants -
 /// the wider one, carrying [`Callbacks`].
 pub type Shim = crate::signal::Shim;
@@ -165,6 +236,9 @@ pub type Shim = crate::signal::Shim;
 pub fn shim_for(name: &str) -> Option<Shim> {
     match name {
         "AudioUnitSetProperty" => Some(bind!(callback "AudioUnitSetProperty" => set_property)),
+        "AUGraphSetNodeInputCallback" => {
+            Some(bind!(callback "AUGraphSetNodeInputCallback" => set_node_input_callback))
+        }
         _ => None,
     }
 }
@@ -290,6 +364,43 @@ mod tests {
         set_property("_AudioUnitSetProperty", &mut ctx, &mut Identity, &callbacks).expect("set");
 
         assert_eq!(ctx.rax as i32, INVALID_PROPERTY_VALUE);
+        assert!(callbacks.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn graph_node_input_callback_substitutes_only_the_proc() {
+        if !crate::frameworks::using_builtin() && !framework_loaded() {
+            return;
+        }
+        let cb = [0x1_0000_2345u64, 0x2_0000_6789];
+        let callbacks = Recording(std::cell::RefCell::new(Vec::new()));
+        let mut ctx = RegisterContext::new();
+        ctx.rdi = 0;
+        ctx.rsi = 1;
+        ctx.rdx = 0;
+        ctx.rcx = cb.as_ptr() as u64;
+
+        set_node_input_callback(
+            "_AUGraphSetNodeInputCallback",
+            &mut ctx,
+            &mut Identity,
+            &callbacks,
+        )
+        .expect("set graph input callback");
+
+        assert_eq!(*callbacks.0.borrow(), vec![0x1_0000_2345]);
+        assert_eq!(cb, [0x1_0000_2345, 0x2_0000_6789]);
+
+        let clear = [0u64, 0x2_0000_6789];
+        let callbacks = Recording(std::cell::RefCell::new(Vec::new()));
+        ctx.rcx = clear.as_ptr() as u64;
+        set_node_input_callback(
+            "_AUGraphSetNodeInputCallback",
+            &mut ctx,
+            &mut Identity,
+            &callbacks,
+        )
+        .expect("clear graph input callback");
         assert!(callbacks.0.borrow().is_empty());
     }
 }

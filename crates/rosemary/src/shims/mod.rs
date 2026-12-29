@@ -160,6 +160,7 @@ pub(crate) use bind;
 /// an entry rather than a [`Shim`].
 fn platform_shim_for(name: &str) -> Option<Shim> {
     component::shim_for(name)
+        .or_else(|| corefoundation::plain_shim_for(name))
         .or_else(|| coremedia::shim_for(name))
         .or_else(|| machthread::shim_for(name))
 }
@@ -179,11 +180,20 @@ fn macos_callback_shim_for(name: &str) -> Option<CallbackShim> {
 fn foundation_variadic(name: &str) -> Option<Shim> {
     match name {
         "NSLog" => Some(bind!("NSLog" => nslog::nslog)),
-        // The other `NSString`-format variadic, and the one a Cocoa game reports a
-        // fatal error through. See [`nslog::run_alert_panel`].
+        "NSLogv" => Some(bind!("NSLogv" => nslog::nslogv)),
         "NSRunAlertPanel" => Some(bind!("NSRunAlertPanel" => nslog::run_alert_panel)),
+        "NSRunInformationalAlertPanel" => {
+            Some(bind!("NSRunInformationalAlertPanel" => nslog::run_alert_panel))
+        }
         "CFStringCreateWithFormat" => {
-            Some(bind!("CFStringCreateWithFormat" => nslog::cfstring_create_with_format))
+            Some(bind!("CFStringCreateWithFormat" => nslog::cfstring_format))
+        }
+        "CFStringCreateWithFormatAndArguments" => {
+            Some(bind!("CFStringCreateWithFormatAndArguments" => nslog::cfstring_format))
+        }
+        "CFStringAppendFormat" => Some(bind!("CFStringAppendFormat" => nslog::cfstring_format)),
+        "CFStringAppendFormatAndArguments" => {
+            Some(bind!("CFStringAppendFormatAndArguments" => nslog::cfstring_format))
         }
         _ => None,
     }
@@ -370,6 +380,23 @@ pub(crate) fn bad_pointer(symbol: &str, addr: u64) -> AbiError {
 #[cfg(test)]
 mod tests {
     use crate::abi::Classification;
+
+    #[test]
+    fn notify_registration_uses_the_block_shim_and_preserves_failure_status() {
+        let symbol = "_notify_register_dispatch";
+        assert!(super::is_shimmed(symbol));
+        let Some(super::Resolved::WithCallbacks(register)) = super::resolve(symbol) else {
+            panic!("missing notify block shim");
+        };
+        if darwin::libc_backend::using_builtin() {
+            const NOTIFY_STATUS_INVALID_NAME: u64 = 1;
+            let mut ctx = super::RegisterContext::new();
+            ctx.rax = u64::MAX;
+            let mut mem = crate::vm::GuestView::new(Vec::new());
+            register(&mut ctx, &mut mem, &crate::abi::NoCallbacks).unwrap();
+            assert_eq!(ctx.rax, NOTIFY_STATUS_INVALID_NAME);
+        }
+    }
 
     #[test]
     fn a_function_shim_is_inlined_only_in_front_of_its_target() {

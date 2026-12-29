@@ -50,6 +50,16 @@ pub fn pthread_jit_write_protect_np(
     Ok(())
 }
 
+/// `syscall`: a direct trap the guest must not take on this host.
+///
+/// Nothing backs a raw syscall number under emulation, so the call fails as an
+/// unimplemented system call rather than reaching the host's own.
+pub fn syscall(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+    darwin::errno::set_guest(darwin::errno::DARWIN_ENOSYS);
+    crate::shims::set_int_return(ctx, -1);
+    Ok(())
+}
+
 /// `execl`, `execlp` and `execle`: the argument list gathered into the vector
 /// the `v` forms take, and handed to `darwin::spawn`'s, which is what knows a
 /// Mach-O has to be run through this runtime.
@@ -102,6 +112,42 @@ pub fn shim_for(name: &str) -> Option<Shim> {
         "execl" => Some(bind!("execl" => execl_family)),
         "execlp" => Some(bind!("execlp" => execl_family)),
         "execle" => Some(bind!("execle" => execl_family)),
+        "syscall" => Some(bind!("syscall" => syscall)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `syscall` is variadic with no host function to bridge to, so a guest's
+    /// trap must fail with ENOSYS rather than abort the run with `NoShim`.
+    #[test]
+    fn a_guest_syscall_fails_with_enosys() {
+        assert!(crate::shims::is_shimmed("_syscall"));
+        // SAFETY: `guest_location` returns a live slot for this thread.
+        let cached_slot = darwin::errno::guest_location();
+        // SAFETY: the slot is this thread's and writable.
+        unsafe { *cached_slot = 123 };
+        let mut ctx = RegisterContext::new();
+        let mut mem = crate::vm::GuestView::new(Vec::new());
+        let planned = crate::abi::plan("_syscall", 0, 1);
+        crate::abi::call_planned(
+            planned,
+            "_syscall",
+            1,
+            &mut ctx,
+            &mut mem,
+            &crate::abi::NoCallbacks,
+        )
+        .unwrap();
+        assert_eq!(ctx.rax as i64, -1);
+        // A guest holding the pointer from an earlier `__error()` must already
+        // see Darwin's number, before any fresh lookup.
+        // SAFETY: as above.
+        assert_eq!(unsafe { *cached_slot }, darwin::errno::DARWIN_ENOSYS);
+        // The errno bridge hands the guest Darwin's 78, not this host's number.
+        assert_eq!(darwin::errno::guest_errno(), darwin::errno::DARWIN_ENOSYS);
     }
 }

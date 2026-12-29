@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CString, c_char, c_void};
 use std::sync::OnceLock;
 
 use microlift::arch::x86_64::context::RegisterContext;
@@ -55,6 +55,25 @@ pub fn nslog(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory)
     Ok(())
 }
 
+/// Service `NSLogv(NSString *format, va_list args)`.
+pub fn nslogv(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let Some(fmt) = cf_string_bytes(ctx.rdi) else {
+        set_int_return(ctx, 0);
+        return Ok(());
+    };
+    let (out, walked) = {
+        let describe = |obj: u64| description_bytes(obj).unwrap_or_default();
+        let mut args = VarArgs::from_list(symbol, ctx, &*mem, ctx.rsi)?.describing(&describe);
+        let out = render(&fmt, &mut args)?;
+        (out, args.list())
+    };
+    if let Some(list) = walked {
+        list.write_back(symbol, mem)?;
+    }
+    emit(&out);
+    Ok(())
+}
+
 /// Service `NSRunAlertPanel`.
 ///
 /// `NSInteger NSRunAlertPanel(NSString *title, NSString *msgFormat, NSString
@@ -79,7 +98,12 @@ pub fn run_alert_panel(
 
     if crate::frameworks::using_builtin() {
         let [default, alternate, other] = [ctx.rdx, ctx.rcx, ctx.r8].map(cf_string_bytes);
-        ctx.rax = appkit::alert::run_alert_panel(
+        let run = if symbol == "NSRunInformationalAlertPanel" {
+            appkit::alert::run_informational_alert_panel
+        } else {
+            appkit::alert::run_alert_panel
+        };
+        ctx.rax = run(
             &title,
             &out,
             default.as_deref(),
@@ -137,37 +161,92 @@ pub fn render_format(
     fmt_obj: u64,
     fixed_int: usize,
 ) -> Result<Option<Vec<u8>>> {
+    render_arguments(fmt_obj, VarArgs::new(symbol, ctx, mem, fixed_int))
+}
+
+fn render_arguments(fmt_obj: u64, args: VarArgs<'_>) -> Result<Option<Vec<u8>>> {
     let Some(fmt) = cf_string_bytes(fmt_obj) else {
         return Ok(None);
     };
     let describe = |obj: u64| description_bytes(obj).unwrap_or_default();
-    let mut args = VarArgs::with_objects(symbol, ctx, mem, fixed_int, &describe);
-    render(&fmt, &mut args).map(Some)
+    render(&fmt, &mut args.describing(&describe)).map(Some)
+}
+
+pub fn cfstring_format(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    // FIXME (ACCURACY): locale-specific format options are unsupported.
+    // Reject them before reading a va_list or modifying the target.
+    if ctx.rsi != 0 {
+        if !symbol.starts_with("CFStringAppend") {
+            ctx.rax = 0;
+        }
+        return Ok(());
+    }
+    let args = if symbol.ends_with("AndArguments") {
+        VarArgs::from_list(symbol, ctx, mem, ctx.rcx)?
+    } else {
+        VarArgs::new(symbol, ctx, mem, 3)
+    };
+    let rendered = render_arguments(ctx.rdx, args)?;
+    if symbol.starts_with("CFStringAppend") {
+        if let Some(text) = rendered {
+            append_string(ctx.rdi, &text);
+        }
+    } else {
+        ctx.rax = rendered
+            .and_then(|text| create_string(ctx.rdi, &text))
+            .unwrap_or(0);
+    }
+    Ok(())
+}
+
+fn append_string(target: u64, bytes: &[u8]) {
+    let Some(append) = dlsym("CFStringAppendCharacters") else {
+        return;
+    };
+    let units: Vec<u16> = String::from_utf8_lossy(bytes).encode_utf16().collect();
+    unsafe {
+        let append: unsafe extern "C" fn(*const c_void, *const u16, isize) =
+            core::mem::transmute(append);
+        append(
+            target as *const c_void,
+            units.as_ptr(),
+            units.len() as isize,
+        );
+    }
+}
+
+fn create_string(allocator: u64, bytes: &[u8]) -> Option<u64> {
+    let create = dlsym("CFStringCreateWithBytes")?;
+    unsafe {
+        let create: unsafe extern "C" fn(
+            *const c_void,
+            *const u8,
+            isize,
+            u32,
+            u8,
+        ) -> *const c_void = core::mem::transmute(create);
+        let string = create(
+            allocator as *const c_void,
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            UTF8,
+            0,
+        );
+        (!string.is_null()).then_some(string as u64)
+    }
 }
 
 /// Service `CFStringCreateWithFormat(allocator, formatOptions, format, ...)`.
-///
-/// FIXME (ACCURACY): the options' locale is not consulted, as `NSLog`'s is not.
 pub fn cfstring_create_with_format(
     symbol: &str,
     ctx: &mut RegisterContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let allocator = ctx.rdi;
-    let text = render_format(symbol, ctx, &*mem, ctx.rdx, 3)?;
-    ctx.rax = match (text, dlsym("CFStringCreateWithBytes")) {
-        (Some(text), Some(create)) => {
-            // SAFETY: CoreFoundation's own, called with its declared signature;
-            // it copies the bytes.
-            unsafe {
-                let f: unsafe extern "C" fn(u64, *const u8, isize, u32, u8) -> u64 =
-                    core::mem::transmute(create);
-                f(allocator, text.as_ptr(), text.len() as isize, UTF8, 0)
-            }
-        }
-        _ => 0,
-    };
-    Ok(())
+    cfstring_format(symbol, ctx, mem)
 }
 
 /// `bytes` as an autoreleased `NSString`, with every `%` doubled.
@@ -179,27 +258,12 @@ pub fn escaped_string(bytes: &[u8]) -> Option<u64> {
             escaped.push(b'%');
         }
     }
-    let create = dlsym("CFStringCreateWithBytes")?;
     let autorelease = dlsym("CFAutorelease")?;
-    // SAFETY: both are CoreFoundation's own, called with their declared
-    // signatures. A null allocator means the default one; the byte slice
-    // outlives the call, and `CFStringCreateWithBytes` copies it.
+    let string = create_string(0, &escaped)?;
     unsafe {
-        let f: unsafe extern "C" fn(*const c_void, *const u8, isize, u32, u8) -> *const c_void =
-            core::mem::transmute(create);
-        let s = f(
-            core::ptr::null(),
-            escaped.as_ptr(),
-            escaped.len() as isize,
-            UTF8,
-            0,
-        );
-        if s.is_null() {
-            return None;
-        }
         let auto: unsafe extern "C" fn(*const c_void) -> *const c_void =
             core::mem::transmute(autorelease);
-        Some(auto(s) as usize as u64)
+        Some(auto(string as *const c_void) as u64)
     }
 }
 
@@ -279,8 +343,8 @@ fn cf_string_bytes(obj: u64) -> Option<Vec<u8>> {
     if !is_kind_of(obj, "NSString") {
         return None;
     }
-    let get = dlsym("CFStringGetCString")?;
     let length = dlsym("CFStringGetLength")?;
+    let characters = dlsym("CFStringGetCharacters")?;
     // SAFETY: both are CoreFoundation's own, called with their declared
     // signatures. `obj` is a `CFStringRef` - either the host's, or a constant
     // `@"..."` in the guest's `__cfstring` whose `isa` is a bind of
@@ -289,29 +353,18 @@ fn cf_string_bytes(obj: u64) -> Option<Vec<u8>> {
     unsafe {
         let len_fn: unsafe extern "C" fn(*const c_void) -> isize = core::mem::transmute(length);
         let n = len_fn(obj as usize as *const c_void);
-        if n < 0 {
+        let count = usize::try_from(n).ok()?;
+        if count > MAX_TEXT {
             return None;
         }
-        // Four bytes per UTF-16 unit is the worst case UTF-8 needs, plus the
-        // NUL. Capped, because the string may be a guest object's own.
-        let cap = (n as usize)
-            .saturating_mul(4)
-            .saturating_add(1)
-            .min(MAX_TEXT);
-        let mut buf = vec![0u8; cap];
-        let get_fn: unsafe extern "C" fn(*const c_void, *mut c_char, isize, u32) -> u8 =
-            core::mem::transmute(get);
-        let ok = get_fn(
-            obj as usize as *const c_void,
-            buf.as_mut_ptr().cast(),
-            cap as isize,
-            UTF8,
-        );
-        if ok == 0 {
-            return None;
-        }
-        let s = CStr::from_bytes_until_nul(&buf).ok()?;
-        Some(s.to_bytes().to_vec())
+        // CFRange is passed as two CFIndex words. Reading the entire range
+        // keeps conversions following embedded U+0000 in the format.
+        let mut units = vec![0u16; count];
+        let get_chars: unsafe extern "C" fn(*const c_void, isize, isize, *mut u16) =
+            core::mem::transmute(characters);
+        get_chars(obj as usize as *const c_void, 0, n, units.as_mut_ptr());
+        let bytes = String::from_utf16_lossy(&units).into_bytes();
+        (bytes.len() <= MAX_TEXT).then_some(bytes)
     }
 }
 
@@ -355,6 +408,151 @@ fn responds_to(obj: u64, selector: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf16_format_keeps_text_after_an_embedded_nul() {
+        if !crate::frameworks::using_builtin() {
+            return;
+        }
+        foundation::bootstrap();
+        let format =
+            corefoundation::string::from_utf16(&"a\0%d".encode_utf16().collect::<Vec<_>>());
+        let mut ctx = RegisterContext::new();
+        ctx.rdx = format as u64;
+        ctx.rcx = 42;
+        cfstring_format(
+            "CFStringCreateWithFormat",
+            &mut ctx,
+            &mut native::ProcessMemory,
+        )
+        .unwrap();
+        assert_eq!(cf_string_bytes(ctx.rax).unwrap(), b"a\x0042");
+        // SAFETY: the format and created result are both owned by this test.
+        unsafe {
+            corefoundation::api::CFRelease(ctx.rax as _);
+            corefoundation::api::CFRelease(format);
+        }
+    }
+
+    #[test]
+    fn options_are_refused_before_reading_the_argument_list() {
+        let mut ctx = RegisterContext::new();
+        ctx.rax = u64::MAX;
+        ctx.rsi = std::ptr::dangling::<c_void>() as u64;
+        cfstring_format(
+            "CFStringCreateWithFormatAndArguments",
+            &mut ctx,
+            &mut native::ProcessMemory,
+        )
+        .unwrap();
+        assert_eq!(ctx.rax, 0);
+    }
+
+    #[test]
+    fn cfstring_append_formats_both_registers_and_a_guest_va_list() {
+        if !crate::frameworks::using_builtin() {
+            return;
+        }
+        foundation::bootstrap();
+        let target = corefoundation::string::new_mutable();
+        let format = corefoundation::string::from_bytes(b"%@ %d %.1f%%", false);
+        let label = corefoundation::string::from_bytes(b"item", false);
+        let mut ctx = RegisterContext::new();
+        ctx.rdi = target as u64;
+        ctx.rdx = format as u64;
+        ctx.rcx = label as u64;
+        ctx.r8 = 1;
+        ctx.xmm[0][0] = 2.5_f64.to_bits();
+        let Some(crate::shims::Resolved::Plain(append)) =
+            crate::shims::resolve("_CFStringAppendFormat")
+        else {
+            panic!("missing variadic append")
+        };
+        append(&mut ctx, &mut native::ProcessMemory).unwrap();
+
+        let registers = [0, 0, 0, label as u64, 3, 0, 4.5_f64.to_bits(), 0];
+        let arguments = [24 | (48_u64 << 32), 0, registers.as_ptr() as u64];
+        ctx.rcx = arguments.as_ptr() as u64;
+        let Some(crate::shims::Resolved::Plain(append_list)) =
+            crate::shims::resolve("_CFStringAppendFormatAndArguments")
+        else {
+            panic!("missing va_list append")
+        };
+        append_list(&mut ctx, &mut native::ProcessMemory).unwrap();
+        assert_eq!(
+            cf_string_bytes(target as u64).unwrap(),
+            b"item 1 2.5%item 3 4.5%"
+        );
+        unsafe {
+            corefoundation::api::CFRelease(label);
+            corefoundation::api::CFRelease(format);
+            corefoundation::api::CFRelease(target);
+        }
+    }
+
+    #[test]
+    fn emulated_nslogv_walks_guest_va_list_through_abi_plan() {
+        struct WritableMemory;
+        impl GuestMemory for WritableMemory {
+            fn read(&self, va: u64, out: &mut [u8]) -> std::result::Result<(), machish::Error> {
+                native::ProcessMemory.read(va, out)
+            }
+
+            fn write(&mut self, va: u64, data: &[u8]) -> std::result::Result<(), machish::Error> {
+                if va == 0 {
+                    return Err(machish::Error::Memory("a null pointer"));
+                }
+                // SAFETY: writable stack storage belonging to this test.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        va as usize as *mut u8,
+                        data.len(),
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        if !crate::frameworks::using_builtin() {
+            return;
+        }
+        foundation::bootstrap();
+        assert!(crate::shims::is_shimmed("_NSLogv"));
+
+        let format = corefoundation::string::from_bytes(b"val=%d %s", false);
+        let text = b"ok\0";
+        let registers = [42_u64, text.as_ptr() as u64, 0, 0, 0, 0];
+        let mut arguments = [0 | (48_u64 << 32), 0, registers.as_ptr() as u64];
+
+        let rendered = {
+            let args =
+                VarArgs::from_va_list("NSLogv", &native::ProcessMemory, arguments.as_ptr() as u64)
+                    .expect("valid va_list");
+            render_arguments(format as u64, args)
+                .expect("format succeeds")
+                .expect("readable CFString")
+        };
+        assert_eq!(rendered, b"val=42 ok");
+
+        let mut ctx = RegisterContext::new();
+        ctx.rdi = format as u64;
+        ctx.rsi = arguments.as_mut_ptr() as u64;
+        let planned = crate::abi::plan("_NSLogv", 0, 1);
+        crate::abi::call_planned(
+            planned,
+            "_NSLogv",
+            1,
+            &mut ctx,
+            &mut WritableMemory,
+            &crate::abi::NoCallbacks,
+        )
+        .expect("emulated _NSLogv call succeeds");
+        assert_eq!(arguments[0] as u32, 16, "two GP slots consumed");
+
+        // SAFETY: owned by this test.
+        unsafe { corefoundation::api::CFRelease(format) };
+    }
 
     /// Load Foundation, and say whether these tests can run at all.
     ///
@@ -441,8 +639,8 @@ pub mod native {
 
     use crate::abi::GuestMemory;
 
-    use super::super::printf::{VarArgs, render};
-    use super::{cf_string_bytes, description_bytes, emit};
+    use super::super::printf::VarArgs;
+    use super::{append_string, cf_string_bytes, create_string, emit, render_arguments};
 
     /// The address `_NSLog` is bound to.
     pub fn nslog() -> *const c_void {
@@ -460,6 +658,12 @@ pub mod native {
         alert_trampoline as *const c_void
     }
 
+    /// The address `_NSRunInformationalAlertPanel` is bound to by the built-in
+    /// frameworks.
+    pub fn run_informational_alert_panel() -> *const c_void {
+        informational_alert_trampoline as *const c_void
+    }
+
     /// The address `_CFStringCreateWithFormat` is bound to by the built-in
     /// frameworks.
     pub fn cfstring_create_with_format() -> *const c_void {
@@ -471,13 +675,21 @@ pub mod native {
         render_cfstring as *const c_void
     }
 
+    pub fn cfstring_append_format() -> *const c_void {
+        append_trampoline as *const c_void
+    }
+
+    pub fn cfstring_append_format_and_arguments() -> *const c_void {
+        append_cfstring as *const c_void
+    }
+
     /// This process's own memory.
     ///
     /// A native image's pointers are host pointers, and what a `%s` names is as
     /// likely to be in a host library as in the program - so there is nothing
     /// to bound the read against but the process itself. A pointer that is not
     /// mapped faults here exactly as it would inside the real `NSLog`.
-    struct ProcessMemory;
+    pub(super) struct ProcessMemory;
 
     impl GuestMemory for ProcessMemory {
         fn read(&self, va: u64, out: &mut [u8]) -> Result<(), machish::Error> {
@@ -514,14 +726,11 @@ pub mod native {
     /// the thing that stops a program.
     pub fn render_tail(symbol: &str, format: u64, tail: u64) -> Option<Vec<u8>> {
         let mem = ProcessMemory;
-        let bytes = cf_string_bytes(format)?;
-        let describe = |obj: u64| description_bytes(obj).unwrap_or_default();
         #[cfg(target_arch = "aarch64")]
-        let args: crate::abi::Result<VarArgs> = Ok(VarArgs::from_stack(symbol, &mem, tail));
+        let args = VarArgs::from_stack(symbol, &mem, tail);
         #[cfg(not(target_arch = "aarch64"))]
-        let args: crate::abi::Result<VarArgs> = VarArgs::from_va_list(symbol, &mem, tail);
-        let mut args = args.ok()?.describing(&describe);
-        render(&bytes, &mut args).ok()
+        let args = VarArgs::from_va_list(symbol, &mem, tail).ok()?;
+        render_arguments(format, args).ok()?
     }
 
     /// The arguments of a captured tail, one per conversion in `kinds`: `d`
@@ -565,17 +774,26 @@ pub mod native {
     /// CFDictionaryRef formatOptions, CFStringRef format, va_list)`, which is
     /// also where [`cfstring_trampoline`] lands with the tail it captured.
     ///
-    /// The result follows the create rule, and the options - a locale
-    /// dictionary - are not consulted, as `NSLog` does not consult one either.
+    /// FIXME (ACCURACY): reject locale options as in the register shim.
     unsafe extern "C" fn render_cfstring(
-        _allocator: u64,
-        _options: u64,
+        allocator: u64,
+        options: u64,
         format: u64,
         tail: u64,
     ) -> u64 {
-        match render_tail("CFStringCreateWithFormat", format, tail) {
-            Some(out) => corefoundation::string::from_bytes(&out, false) as usize as u64,
-            None => 0,
+        if options != 0 {
+            return 0;
+        }
+        render_tail("CFStringCreateWithFormat", format, tail)
+            .and_then(|text| create_string(allocator, &text))
+            .unwrap_or(0)
+    }
+
+    unsafe extern "C" fn append_cfstring(target: u64, options: u64, format: u64, tail: u64) {
+        if options == 0
+            && let Some(text) = render_tail("CFStringAppendFormat", format, tail)
+        {
+            append_string(target, &text);
         }
     }
 
@@ -600,6 +818,27 @@ pub mod native {
         )
     }
 
+    unsafe extern "C" fn render_informational_alert_native(
+        title: u64,
+        format: u64,
+        default_button: u64,
+        alternate_button: u64,
+        other_button: u64,
+        tail: u64,
+    ) -> i64 {
+        let title = cf_string_bytes(title).unwrap_or_default();
+        let message = render_tail("NSRunInformationalAlertPanel", format, tail).unwrap_or_default();
+        let [default, alternate, other] =
+            [default_button, alternate_button, other_button].map(cf_string_bytes);
+        appkit::alert::run_informational_alert_panel(
+            &title,
+            &message,
+            default.as_deref(),
+            alternate.as_deref(),
+            other.as_deref(),
+        )
+    }
+
     /// Darwin's AArch64 ABI passes every variadic argument on the stack, so
     /// `va_start` is the stack pointer on entry and nothing has to be spilled.
     #[cfg(target_arch = "aarch64")]
@@ -609,29 +848,6 @@ pub mod native {
             "mov x1, sp",
             "b   {render}",
             render = sym render_native,
-        )
-    }
-
-    /// The tail after three named arguments is on the stack from its start.
-    #[cfg(target_arch = "aarch64")]
-    #[unsafe(naked)]
-    unsafe extern "C" fn cfstring_trampoline() {
-        core::arch::naked_asm!(
-            "mov x3, sp",
-            "b   {render}",
-            render = sym render_cfstring,
-        )
-    }
-
-    /// Darwin puts the variadic tail after the five named arguments on the
-    /// stack. Pass that address alongside the named arguments already in x0-x4.
-    #[cfg(target_arch = "aarch64")]
-    #[unsafe(naked)]
-    unsafe extern "C" fn alert_trampoline() {
-        core::arch::naked_asm!(
-            "mov x5, sp",
-            "b   {render}",
-            render = sym render_alert_native,
         )
     }
 
@@ -680,80 +896,108 @@ pub mod native {
         )
     }
 
-    /// Build the SysV `va_list` for the tail after five named integer
-    /// arguments. Only r9 remains available to the variadic arguments.
-    #[cfg(not(target_arch = "aarch64"))]
-    #[unsafe(naked)]
-    unsafe extern "C" fn alert_trampoline() {
-        core::arch::naked_asm!(
-            "push rbp",
-            "mov  rbp, rsp",
-            "sub  rsp, 208",
-            "mov  [rsp],      rdi",
-            "mov  [rsp + 8],  rsi",
-            "mov  [rsp + 16], rdx",
-            "mov  [rsp + 24], rcx",
-            "mov  [rsp + 32], r8",
-            "mov  [rsp + 40], r9",
-            "test al, al",
-            "je   2f",
-            "movaps [rsp + 48],  xmm0",
-            "movaps [rsp + 64],  xmm1",
-            "movaps [rsp + 80],  xmm2",
-            "movaps [rsp + 96],  xmm3",
-            "movaps [rsp + 112], xmm4",
-            "movaps [rsp + 128], xmm5",
-            "movaps [rsp + 144], xmm6",
-            "movaps [rsp + 160], xmm7",
-            "2:",
-            "mov  dword ptr [rsp + 176], 40",
-            "mov  dword ptr [rsp + 180], 48",
-            "lea  rax, [rbp + 16]",
-            "mov  [rsp + 184], rax",
-            "mov  [rsp + 192], rsp",
-            "lea  r9, [rsp + 176]",
-            "call {render}",
-            "mov  rsp, rbp",
-            "pop  rbp",
-            "ret",
-            render = sym render_alert_native,
-        )
+    /// Capture the variadic tail after five named integer arguments.
+    macro_rules! alert_entry {
+        ($name:ident, $render:ident) => {
+            #[unsafe(naked)]
+            unsafe extern "C" fn $name() {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::naked_asm!(
+                    "mov x5, sp",
+                    "b   {render}",
+                    render = sym $render,
+                );
+                #[cfg(not(target_arch = "aarch64"))]
+                core::arch::naked_asm!(
+                    "push rbp",
+                    "mov  rbp, rsp",
+                    "sub  rsp, 208",
+                    "mov  [rsp],      rdi",
+                    "mov  [rsp + 8],  rsi",
+                    "mov  [rsp + 16], rdx",
+                    "mov  [rsp + 24], rcx",
+                    "mov  [rsp + 32], r8",
+                    "mov  [rsp + 40], r9",
+                    "test al, al",
+                    "je   2f",
+                    "movaps [rsp + 48],  xmm0",
+                    "movaps [rsp + 64],  xmm1",
+                    "movaps [rsp + 80],  xmm2",
+                    "movaps [rsp + 96],  xmm3",
+                    "movaps [rsp + 112], xmm4",
+                    "movaps [rsp + 128], xmm5",
+                    "movaps [rsp + 144], xmm6",
+                    "movaps [rsp + 160], xmm7",
+                    "2:",
+                    "mov  dword ptr [rsp + 176], 40",
+                    "mov  dword ptr [rsp + 180], 48",
+                    "lea  rax, [rbp + 16]",
+                    "mov  [rsp + 184], rax",
+                    "mov  [rsp + 192], rsp",
+                    "lea  r9, [rsp + 176]",
+                    "call {render}",
+                    "mov  rsp, rbp",
+                    "pop  rbp",
+                    "ret",
+                    render = sym $render,
+                );
+            }
+        };
     }
+
+    alert_entry!(alert_trampoline, render_alert_native);
+    alert_entry!(
+        informational_alert_trampoline,
+        render_informational_alert_native
+    );
 
     /// The tail after three named integer arguments, which leaves `rcx`, `r8`
     /// and `r9` to it.
-    #[cfg(not(target_arch = "aarch64"))]
-    #[unsafe(naked)]
-    unsafe extern "C" fn cfstring_trampoline() {
-        core::arch::naked_asm!(
-            "push rbp",
-            "mov  rbp, rsp",
-            "sub  rsp, 208",
-            "mov  [rsp + 24], rcx",
-            "mov  [rsp + 32], r8",
-            "mov  [rsp + 40], r9",
-            "test al, al",
-            "je   2f",
-            "movaps [rsp + 48],  xmm0",
-            "movaps [rsp + 64],  xmm1",
-            "movaps [rsp + 80],  xmm2",
-            "movaps [rsp + 96],  xmm3",
-            "movaps [rsp + 112], xmm4",
-            "movaps [rsp + 128], xmm5",
-            "movaps [rsp + 144], xmm6",
-            "movaps [rsp + 160], xmm7",
-            "2:",
-            "mov  dword ptr [rsp + 176], 24",
-            "mov  dword ptr [rsp + 180], 48",
-            "lea  rax, [rbp + 16]",
-            "mov  [rsp + 184], rax",
-            "mov  [rsp + 192], rsp",
-            "lea  rcx, [rsp + 176]",
-            "call {render}",
-            "mov  rsp, rbp",
-            "pop  rbp",
-            "ret",
-            render = sym render_cfstring,
-        )
+    macro_rules! cfstring_entry {
+        ($name:ident, $render:ident) => {
+            #[unsafe(naked)]
+            unsafe extern "C" fn $name() {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::naked_asm!(
+                    "mov x3, sp",
+                    "b   {render}",
+                    render = sym $render,
+                );
+                #[cfg(not(target_arch = "aarch64"))]
+                core::arch::naked_asm!(
+                    "push rbp",
+                    "mov  rbp, rsp",
+                    "sub  rsp, 208",
+                    "mov  [rsp + 24], rcx",
+                    "mov  [rsp + 32], r8",
+                    "mov  [rsp + 40], r9",
+                    "test al, al",
+                    "je   2f",
+                    "movaps [rsp + 48],  xmm0",
+                    "movaps [rsp + 64],  xmm1",
+                    "movaps [rsp + 80],  xmm2",
+                    "movaps [rsp + 96],  xmm3",
+                    "movaps [rsp + 112], xmm4",
+                    "movaps [rsp + 128], xmm5",
+                    "movaps [rsp + 144], xmm6",
+                    "movaps [rsp + 160], xmm7",
+                    "2:",
+                    "mov  dword ptr [rsp + 176], 24",
+                    "mov  dword ptr [rsp + 180], 48",
+                    "lea  rax, [rbp + 16]",
+                    "mov  [rsp + 184], rax",
+                    "mov  [rsp + 192], rsp",
+                    "lea  rcx, [rsp + 176]",
+                    "call {render}",
+                    "mov  rsp, rbp",
+                    "pop  rbp",
+                    "ret",
+                    render = sym $render,
+                );
+            }
+        };
     }
+
+    cfstring_entry!(cfstring_trampoline, render_cfstring);
+    cfstring_entry!(append_trampoline, append_cfstring);
 }

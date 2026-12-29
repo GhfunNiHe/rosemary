@@ -165,25 +165,8 @@ fn call_block(symbol: &str, host: u64, args: &[u64]) {
     }
 }
 
-/// `void dispatch_async(dispatch_queue_t queue, dispatch_block_t block)`
-fn dispatch_async(
-    symbol: &str,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
-    callbacks: &dyn Callbacks,
-) -> Result<()> {
-    let (queue, block) = (ctx.rdi, ctx.rsi);
-    if block == 0 {
-        return Err(bad_pointer(symbol, 0));
-    }
-    substitute_block(symbol, block, mem, callbacks)?;
-    let host = host_or_refuse(symbol)?;
-    call_block(symbol, host, &[queue, block]);
-    Ok(())
-}
-
-/// `void dispatch_sync(dispatch_queue_t queue, dispatch_block_t block)`
-fn dispatch_sync(
+/// `void dispatch_[barrier_]{async,sync}(dispatch_queue_t, dispatch_block_t)`
+fn queue_and_block(
     symbol: &str,
     ctx: &mut RegisterContext,
     mem: &mut dyn GuestMemory,
@@ -195,6 +178,82 @@ fn dispatch_sync(
     }
     substitute_block(symbol, block, mem, callbacks)?;
     call_block(symbol, host_or_refuse(symbol)?, &[queue, block]);
+    Ok(())
+}
+
+/// `dispatch_block_t dispatch_block_create(dispatch_block_flags_t flags,
+/// dispatch_block_t block)`
+fn block_create_shim(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (flags, block) = (ctx.rdi, ctx.rsi);
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+    }
+    let host = host_or_refuse(symbol)?;
+    // SAFETY: the two word-sized arguments, and a block pointer answer.
+    let f: extern "C" fn(u64, u64) -> u64 =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, u64) -> u64>(host) };
+    ctx.rax = f(flags, block);
+    Ok(())
+}
+
+/// `dispatch_block_t dispatch_block_create_with_qos_class(dispatch_block_flags_t
+/// flags, dispatch_qos_class_t qos, int relative_priority, dispatch_block_t block)`
+fn block_create_with_qos_class_shim(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (flags, qos, priority, block) = (ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx);
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+    }
+    let host = host_or_refuse(symbol)?;
+    // SAFETY: match the host's flags, QoS, signed priority and block types.
+    let f: extern "C" fn(u64, i32, i32, u64) -> u64 =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, i32, i32, u64) -> u64>(host) };
+    ctx.rax = f(flags, qos as i32, priority as i32, block);
+    Ok(())
+}
+
+/// `void dispatch_block_perform(dispatch_block_flags_t flags,
+/// dispatch_block_t block)`
+fn block_perform_shim(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (flags, block) = (ctx.rdi, ctx.rsi);
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+    }
+    call_block(symbol, host_or_refuse(symbol)?, &[flags, block]);
+    Ok(())
+}
+
+/// `void dispatch_block_notify(dispatch_block_t block, dispatch_queue_t queue,
+/// dispatch_block_t notification)`
+fn block_notify_shim(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (block, queue, notification) = (ctx.rdi, ctx.rsi, ctx.rdx);
+    if notification != 0 {
+        substitute_block(symbol, notification, mem, callbacks)?;
+    }
+    call_block(
+        symbol,
+        host_or_refuse(symbol)?,
+        &[block, queue, notification],
+    );
     Ok(())
 }
 
@@ -534,6 +593,38 @@ fn run_loop_perform_block(
     Ok(())
 }
 
+/// `NSArray *MTLCopyAllDevicesWithObserver(id *observer,
+/// void (^handler)(id<MTLDevice>, MTLDeviceNotificationName))`: the handler is
+/// a block Metal copies, so its code pointers must be thunks first.
+fn mtl_copy_all_devices_with_observer(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    call_mtl_copy_all_devices_with_observer(symbol, host_or_refuse(symbol)?, ctx, mem, callbacks)
+}
+
+fn call_mtl_copy_all_devices_with_observer(
+    symbol: &str,
+    host: u64,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (observer, handler) = (ctx.rdi, ctx.rsi);
+    if handler == 0 {
+        return Err(bad_pointer(symbol, 0));
+    }
+    substitute_block(symbol, handler, mem, callbacks)?;
+    // SAFETY: two pointer arguments and a pointer result, as in the declaration
+    // above; the block's code pointers are thunks by the line above.
+    let f: extern "C" fn(u64, u64) -> u64 =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, u64) -> u64>(host) };
+    ctx.rax = f(observer, handler);
+    Ok(())
+}
+
 /// One of this module's implementations, in the shape [`crate::shims`] wants -
 /// the wider one, carrying [`Callbacks`].
 pub type Shim = crate::signal::Shim;
@@ -544,9 +635,27 @@ pub type Shim = crate::signal::Shim;
 /// libdispatch.
 pub fn shim_for(name: &str) -> Option<Shim> {
     match name {
-        "dispatch_async" => Some(bind!(callback "dispatch_async" => dispatch_async)),
-        "dispatch_sync" => Some(bind!(callback "dispatch_sync" => dispatch_sync)),
+        "dispatch_async" => Some(bind!(callback "dispatch_async" => queue_and_block)),
+        "dispatch_sync" => Some(bind!(callback "dispatch_sync" => queue_and_block)),
+        "dispatch_barrier_async" => {
+            Some(bind!(callback "dispatch_barrier_async" => queue_and_block))
+        }
+        "dispatch_barrier_sync" => Some(bind!(callback "dispatch_barrier_sync" => queue_and_block)),
+        "dispatch_block_create" => {
+            Some(bind!(callback "dispatch_block_create" => block_create_shim))
+        }
+        "dispatch_block_create_with_qos_class" => Some(bind!(
+            callback "dispatch_block_create_with_qos_class" => block_create_with_qos_class_shim
+        )),
+        "dispatch_block_perform" => {
+            Some(bind!(callback "dispatch_block_perform" => block_perform_shim))
+        }
+        "dispatch_block_notify" => {
+            Some(bind!(callback "dispatch_block_notify" => block_notify_shim))
+        }
         "dispatch_after" => Some(bind!(callback "dispatch_after" => dispatch_after)),
+        // The same three-register shape as `dispatch_after`: iterations, queue, block.
+        "dispatch_apply" => Some(bind!(callback "dispatch_apply" => dispatch_after)),
         "dispatch_once" => Some(bind!(callback "dispatch_once" => dispatch_once)),
         "dispatch_data_create" => {
             Some(bind!(callback "dispatch_data_create" => dispatch_data_create))
@@ -594,10 +703,14 @@ pub fn shim_for(name: &str) -> Option<Shim> {
             Some(bind!(callback "xpc_dictionary_apply" => object_and_applier))
         }
         "xpc_array_apply" => Some(bind!(callback "xpc_array_apply" => object_and_applier)),
+        "dispatch_data_apply" => Some(bind!(callback "dispatch_data_apply" => object_and_applier)),
         "qsort_b" => Some(bind!(callback "qsort_b" => qsort_b)),
         "dyld_get_image_versions" => {
             Some(bind!(callback "dyld_get_image_versions" => dyld_get_image_versions))
         }
+        "MTLCopyAllDevicesWithObserver" => Some(bind!(
+            callback "MTLCopyAllDevicesWithObserver" => mtl_copy_all_devices_with_observer
+        )),
         // Both spellings.
         "_Block_copy" => Some(bind!(callback "_Block_copy" => block_copy)),
         "Block_copy" => Some(bind!(callback "Block_copy" => block_copy)),
@@ -612,24 +725,123 @@ pub fn shim_for(name: &str) -> Option<Shim> {
 mod tests {
     use super::*;
 
+    use std::cell::Cell;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BlockLayout {
+        isa: u64,
+        flags: u32,
+        reserved: u32,
+        invoke: u64,
+        descriptor: u64,
+        captured: *const Cell<(u32, u32)>,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Descriptor {
+        reserved: u64,
+        size: u64,
+        copy: u64,
+        dispose: u64,
+    }
+
+    #[test]
+    fn emulated_notify_copies_and_disposes_the_capture_once() {
+        if !darwin::libc_backend::using_builtin() || !crate::frameworks::using_builtin() {
+            // Do not hand a builtin queue to macOS libnotify.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(darwin::libc_backend::VAR, "builtin")
+                .env("ROSEMARY_OBJC", "builtin")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        const GUEST_INVOKE: u64 = 0x1000;
+        const GUEST_COPY: u64 = 0x2000;
+        const GUEST_DISPOSE: u64 = 0x3000;
+        extern "C" fn invoke(_: *mut c_void, _: i32) {}
+        unsafe extern "C" fn copy(_: *mut c_void, source: *const c_void) {
+            // SAFETY: the captured counters live through synchronous cancellation.
+            let counts = unsafe { &*(*source.cast::<BlockLayout>()).captured };
+            let (copies, disposals) = counts.get();
+            counts.set((copies + 1, disposals));
+        }
+        unsafe extern "C" fn dispose(block: *mut c_void) {
+            // SAFETY: this is the heap copy of the same literal.
+            let counts = unsafe { &*(*block.cast::<BlockLayout>()).captured };
+            let (copies, disposals) = counts.get();
+            counts.set((copies, disposals + 1));
+        }
+        struct Thunks;
+        impl Callbacks for Thunks {
+            fn substitute(&self, _: &str, va: u64) -> Result<u64> {
+                Ok(match va {
+                    GUEST_INVOKE => invoke as *const () as u64,
+                    GUEST_COPY => copy as *const () as u64,
+                    GUEST_DISPOSE => dispose as *const () as u64,
+                    _ => panic!("unexpected callback {va:#x}"),
+                })
+            }
+        }
+
+        darwin::dispatch::block::set_runtime(
+            crate::objc::host::symbol("_Block_copy").unwrap(),
+            crate::objc::host::symbol("_Block_release").unwrap(),
+        );
+        let counts = Cell::new((0, 0));
+        let mut descriptor = Descriptor {
+            size: size_of::<BlockLayout>() as u64,
+            copy: GUEST_COPY,
+            dispose: GUEST_DISPOSE,
+            ..Default::default()
+        };
+        let mut block = BlockLayout {
+            isa: block_classes()[0],
+            flags: BLOCK_HAS_COPY_DISPOSE,
+            invoke: GUEST_INVOKE,
+            descriptor: &raw mut descriptor as u64,
+            captured: &counts,
+            ..Default::default()
+        };
+        let mut id = -1i32;
+        let mut ctx = RegisterContext::new();
+        ctx.rdi = c"com.rosemary.test".as_ptr() as u64;
+        ctx.rsi = &raw mut id as u64;
+        ctx.rdx = darwin::dispatch::queue::main_queue();
+        ctx.rcx = &raw mut block as u64;
+        let mut mem = crate::vm::GuestView::new(vec![
+            ctx.rcx..ctx.rcx + descriptor.size,
+            block.descriptor..block.descriptor + size_of::<Descriptor>() as u64,
+        ]);
+        let register = darwin::symbol("notify_register_dispatch").unwrap();
+        let cancel = darwin::symbol("notify_cancel").unwrap();
+        crate::abi::call_import_with(
+            "_notify_register_dispatch",
+            0,
+            register,
+            &mut ctx,
+            &mut mem,
+            &Thunks,
+        )
+        .unwrap();
+        assert_eq!(ctx.rax, 0);
+        assert!(id > 0);
+        assert_eq!(block.invoke, invoke as *const () as u64);
+        assert_eq!(counts.get(), (1, 0));
+        ctx.rdi = id as u64;
+        crate::abi::call_import("_notify_cancel", 0, cancel, &mut ctx, &mut mem).unwrap();
+        assert_eq!(ctx.rax, 0);
+        assert_eq!(counts.get(), (1, 1));
+    }
+
     /// The layout claim, which is what a wrong answer would violate silently.
     #[test]
     fn the_offsets_are_the_blocks_abi_layout() {
-        #[repr(C)]
-        struct BlockLayout {
-            isa: u64,
-            flags: u32,
-            reserved: u32,
-            invoke: u64,
-            descriptor: u64,
-        }
-        let block = BlockLayout {
-            isa: 0,
-            flags: 0,
-            reserved: 0,
-            invoke: 0,
-            descriptor: 0,
-        };
+        let block = BlockLayout::default();
         let base = &block as *const BlockLayout as u64;
         assert_eq!(&block.flags as *const u32 as u64 - base, FLAGS_OFFSET);
         assert_eq!(&block.invoke as *const u64 as u64 - base, INVOKE_OFFSET);
@@ -643,21 +855,98 @@ mod tests {
     /// helpers live: `reserved` and `size` come first.
     #[test]
     fn the_helper_offsets_follow_reserved_and_size() {
-        #[repr(C)]
-        struct Descriptor {
-            reserved: u64,
-            size: u64,
-            copy: u64,
-            dispose: u64,
-        }
-        let d = Descriptor {
-            reserved: 0,
-            size: 0,
-            copy: 0,
-            dispose: 0,
-        };
+        let d = Descriptor::default();
         let base = &d as *const Descriptor as u64;
         assert_eq!(&d.copy as *const u64 as u64 - base, COPY_OFFSET);
         assert_eq!(&d.dispose as *const u64 as u64 - base, DISPOSE_OFFSET);
+    }
+
+    /// Callback arguments must be thunked, which an inlined fast import cannot
+    /// do: every one of these calls is classified Slow with its real index.
+    #[test]
+    fn callback_signatures_and_metal_block_shim_require_synchronized_guest_state() {
+        use crate::abi::{Classification, classify};
+        for (symbol, callbacks) in [
+            ("_AXObserverCreateWithInfoCallback", &[1][..]),
+            ("_SecKeychainAddCallback", &[0][..]),
+            ("_AudioServicesAddSystemSoundCompletion", &[3][..]),
+        ] {
+            assert_eq!(classify(0, symbol), Classification::Slow, "{symbol}");
+            let crate::abi::Lookup::Known(abi) = crate::abi::table::lookup(0, symbol) else {
+                panic!("missing callback signature: {symbol}");
+            };
+            assert_eq!(abi.callbacks, callbacks, "{symbol}");
+        }
+        assert_eq!(
+            classify(0, "_MTLCopyAllDevicesWithObserver"),
+            Classification::Slow
+        );
+        assert!(matches!(
+            crate::shims::resolve("_MTLCopyAllDevicesWithObserver"),
+            Some(crate::shims::Resolved::WithCallbacks(_))
+        ));
+    }
+
+    /// `MTLCopyAllDevicesWithObserver` rewrites the block in `rsi` before
+    /// calling the host, and reports the host's return value.
+    #[test]
+    fn mtl_copy_all_devices_with_observer_thunks_its_block() {
+        const GUEST_INVOKE: u64 = 0x1000;
+        const GUEST_COPY: u64 = 0x2000;
+        const GUEST_DISPOSE: u64 = 0x3000;
+        extern "C" fn invoke(_: *mut c_void, _: u32) {}
+        unsafe extern "C" fn copy(_: *mut c_void, _: *const c_void) {}
+        unsafe extern "C" fn dispose(_: *mut c_void) {}
+        extern "C" fn host(observer: u64, handler: u64) -> u64 {
+            // SAFETY: the guest block lives through this synchronous call.
+            let block = unsafe { &*(handler as *const BlockLayout) };
+            assert_eq!(observer, 0x4000);
+            assert_eq!(block.invoke, invoke as *const () as u64);
+            0x5000
+        }
+        struct Thunks;
+        impl Callbacks for Thunks {
+            fn substitute(&self, _: &str, va: u64) -> Result<u64> {
+                Ok(match va {
+                    GUEST_INVOKE => invoke as *const () as u64,
+                    GUEST_COPY => copy as *const () as u64,
+                    GUEST_DISPOSE => dispose as *const () as u64,
+                    _ => panic!("unexpected callback {va:#x}"),
+                })
+            }
+        }
+        let mut descriptor = Descriptor {
+            size: size_of::<BlockLayout>() as u64,
+            copy: GUEST_COPY,
+            dispose: GUEST_DISPOSE,
+            ..Default::default()
+        };
+        let mut block = BlockLayout {
+            flags: BLOCK_HAS_COPY_DISPOSE,
+            invoke: GUEST_INVOKE,
+            descriptor: &raw mut descriptor as u64,
+            ..Default::default()
+        };
+        let block_addr = &raw mut block as u64;
+        let descriptor_addr = &raw mut descriptor as u64;
+        let mut mem = crate::vm::GuestView::new(vec![
+            block_addr..block_addr + size_of::<BlockLayout>() as u64,
+            descriptor_addr..descriptor_addr + size_of::<Descriptor>() as u64,
+        ]);
+        let mut ctx = RegisterContext::new();
+        ctx.rdi = 0x4000;
+        ctx.rsi = block_addr;
+        call_mtl_copy_all_devices_with_observer(
+            "MTLCopyAllDevicesWithObserver",
+            host as *const () as u64,
+            &mut ctx,
+            &mut mem,
+            &Thunks,
+        )
+        .unwrap();
+        assert_eq!(ctx.rax, 0x5000);
+        assert_eq!(block.invoke, invoke as *const () as u64);
+        assert_eq!(descriptor.copy, copy as *const () as u64);
+        assert_eq!(descriptor.dispose, dispose as *const () as u64);
     }
 }
