@@ -62,6 +62,7 @@ pub mod thread;
 pub mod timer;
 mod timezone;
 pub mod unarchiver;
+mod undo;
 pub mod url;
 mod urlcomponents;
 pub mod urlsession;
@@ -115,6 +116,7 @@ pub fn bootstrap() {
         timezone::install();
         thread::install();
         condition::install();
+        undo::install();
         regex::install();
         operation::install();
         url::install();
@@ -348,6 +350,7 @@ pub const CLASSES: &[&str] = &[
     "NSCondition",
     "NSLock",
     "NSRecursiveLock",
+    "NSUndoManager",
     "NSRegularExpression",
     "NSTextCheckingResult",
     "NSOperation",
@@ -559,6 +562,35 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "NSUserActivityTypeBrowsingWeb",
     ),
     ("_NSUserNotificationDefaultSoundName", "DefaultSoundName"),
+    ("_NSUndoManagerCheckpointNotification", undo::CHECKPOINT),
+    (
+        "_NSUndoManagerWillCloseUndoGroupNotification",
+        undo::WILL_CLOSE_GROUP,
+    ),
+    (
+        "_NSUndoManagerDidCloseUndoGroupNotification",
+        undo::DID_CLOSE_GROUP,
+    ),
+    (
+        "_NSUndoManagerDidOpenUndoGroupNotification",
+        undo::DID_OPEN_GROUP,
+    ),
+    (
+        "_NSUndoManagerWillUndoChangeNotification",
+        undo::WILL_UNDO_CHANGE,
+    ),
+    (
+        "_NSUndoManagerDidUndoChangeNotification",
+        undo::DID_UNDO_CHANGE,
+    ),
+    (
+        "_NSUndoManagerWillRedoChangeNotification",
+        undo::WILL_REDO_CHANGE,
+    ),
+    (
+        "_NSUndoManagerDidRedoChangeNotification",
+        undo::DID_REDO_CHANGE,
+    ),
     // Archiving, errors and proxies.
     ("_NSDebugDescriptionErrorKey", "NSDebugDescription"),
     ("_NSKeyedArchiveRootObjectKey", "root"),
