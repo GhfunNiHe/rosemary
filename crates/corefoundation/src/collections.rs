@@ -581,14 +581,6 @@ impl DictionaryContents {
         Some(self.entries.swap_remove(at))
     }
 
-    /// Remove and release the pair whose key is equal to `key`.
-    pub fn discard(&mut self, key: CFTypeRef) {
-        if let Some((key, value)) = self.remove(key) {
-            self.keys.release(key);
-            self.values.release(value);
-        }
-    }
-
     /// Take out every pair. The caller owns the references the dictionary held.
     pub fn take_all(&mut self) -> Vec<(CFTypeRef, CFTypeRef)> {
         self.index.clear();

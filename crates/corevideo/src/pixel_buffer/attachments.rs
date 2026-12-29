@@ -3,7 +3,7 @@
 
 use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
-use corefoundation::collections::DictionaryContents;
+use corefoundation::collections::{self, DictionaryView};
 
 use super::{foreign, refuse_foreign, state};
 
@@ -33,34 +33,60 @@ fn index(mode: u32) -> usize {
     usize::from(mode == SHOULD_PROPAGATE)
 }
 
-fn contents<'a>(dictionary: CFTypeRef) -> &'a mut DictionaryContents {
-    // SAFETY: a dictionary `Attachments` made.
-    unsafe { corefoundation::collections::dictionary(dictionary) }
-        .expect("an attachment dictionary is a CFDictionary")
+fn contents<'a>(dictionary: CFTypeRef) -> DictionaryView<'a> {
+    // SAFETY: a dictionary `Attachments` made, under the buffer lock.
+    unsafe { collections::dictionary_view(dictionary) }.expect("an attachment dictionary")
+}
+
+struct Pair(CFTypeRef, CFTypeRef);
+
+impl Pair {
+    fn retain(key: CFTypeRef, value: CFTypeRef) -> Self {
+        let policy = Policy::from_type_callbacks();
+        Self(policy.retain(key), policy.retain(value))
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        let policy = Policy::from_type_callbacks();
+        policy.release(self.0);
+        policy.release(self.1);
+    }
+}
+
+// Pin the actual stored key, not an equal key supplied by the caller. Only
+// the owner outside the lock may perform the final release of either object.
+fn pin_old(dictionary: CFTypeRef, key: CFTypeRef, retired: &mut Vec<Pair>) {
+    if let Some(at) = unsafe { collections::dictionary_position(dictionary, key) } {
+        let (stored, value) = contents(dictionary).entries()[at];
+        retired.push(Pair::retain(stored, value));
+    }
 }
 
 impl Attachments {
-    fn dictionary(&mut self, mode: u32) -> &mut DictionaryContents {
-        let dictionary = self.by_mode[index(mode)].get_or_insert_with(|| {
+    fn dictionary(&mut self, mode: u32) -> CFTypeRef {
+        *self.by_mode[index(mode)].get_or_insert_with(|| {
             let policy = Policy::from_type_callbacks();
-            corefoundation::collections::new_dictionary(&[], policy, policy, true)
-        });
-        contents(*dictionary)
+            collections::new_dictionary(&[], policy, policy, true)
+        })
     }
 
-    fn remove(&mut self, key: CFTypeRef) {
-        for dictionary in self.by_mode.iter().flatten() {
-            contents(*dictionary).discard(key);
+    fn remove(&mut self, key: CFTypeRef, retired: &mut Vec<Pair>) {
+        for &dictionary in self.by_mode.iter().flatten() {
+            pin_old(dictionary, key, retired);
+            unsafe { collections::dictionary_discard(dictionary, key) };
         }
     }
 
-    fn set(&mut self, key: CFTypeRef, value: CFTypeRef, mode: u32) {
-        // A key has one mode at a time; setting it again moves it.
-        let other = self.by_mode[1 - index(mode)];
-        if let Some(other) = other {
-            contents(other).discard(key);
+    fn set(&mut self, pair: &Pair, mode: u32, retired: &mut Vec<Pair>) {
+        if let Some(other) = self.by_mode[1 - index(mode)] {
+            pin_old(other, pair.0, retired);
+            unsafe { collections::dictionary_discard(other, pair.0) };
         }
-        self.dictionary(mode).set(key, value);
+        let destination = self.dictionary(mode);
+        pin_old(destination, pair.0, retired);
+        unsafe { collections::dictionary_set(destination, pair.0, pair.1) };
     }
 
     fn get(&self, key: CFTypeRef) -> Option<(CFTypeRef, u32)> {
@@ -96,7 +122,9 @@ pub unsafe extern "C" fn CVBufferSetAttachment(
     if key.is_null() || value.is_null() {
         return;
     }
-    with(buffer, |a| a.set(key, value, mode));
+    let pair = Pair::retain(key, value);
+    let mut retired = Vec::new();
+    with(buffer, |a| a.set(&pair, mode, &mut retired));
 }
 
 /// `CFTypeRef CVBufferGetAttachment(CVBufferRef, CFStringRef key,
@@ -146,7 +174,8 @@ pub unsafe extern "C" fn CVBufferCopyAttachment(
 /// `void CVBufferRemoveAttachment(CVBufferRef, CFStringRef key)`
 pub unsafe extern "C" fn CVBufferRemoveAttachment(buffer: CFTypeRef, key: CFTypeRef) {
     refuse_foreign(c"CVBufferRemoveAttachment", buffer);
-    with(buffer, |a| a.remove(key));
+    let mut retired = Vec::new();
+    with(buffer, |a| a.remove(key, &mut retired));
 }
 
 /// `void CVBufferRemoveAllAttachments(CVBufferRef)`
@@ -157,13 +186,13 @@ pub unsafe extern "C" fn CVBufferRemoveAllAttachments(buffer: CFTypeRef) {
         fn(CFTypeRef) -> (),
         (buffer)
     );
+    let mut retired = Vec::new();
     with(buffer, |a| {
-        for dictionary in a.by_mode.iter().flatten() {
-            let contents = contents(*dictionary);
-            for (key, value) in contents.take_all() {
-                contents.keys.release(key);
-                contents.values.release(value);
-            }
+        for &dictionary in a.by_mode.iter().flatten() {
+            let entries = unsafe { collections::dictionary(dictionary) }
+                .expect("an attachment dictionary")
+                .take_all();
+            retired.extend(entries.into_iter().map(|(key, value)| Pair(key, value)));
         }
     });
 }
@@ -197,14 +226,16 @@ pub unsafe extern "C" fn CVBufferSetAttachments(
     mode: u32,
 ) {
     refuse_foreign(c"CVBufferSetAttachments", buffer);
-    // SAFETY: null or a dictionary the caller passed.
-    let Some(source) = (unsafe { corefoundation::collections::dictionary(dictionary) }) else {
-        return;
-    };
-    let pairs = source.entries().to_vec();
+    let mut retired = Vec::new();
+    let mut pairs = Vec::new();
     with(buffer, |a| {
-        for (key, value) in pairs {
-            a.set(key, value, mode);
+        // The input can be the other mode's get-rule dictionary.
+        let Some(source) = (unsafe { collections::dictionary_view(dictionary) }) else {
+            return;
+        };
+        pairs.extend(source.entries().iter().map(|&(k, v)| Pair::retain(k, v)));
+        for pair in &pairs {
+            a.set(pair, mode, &mut retired);
         }
     });
 }
@@ -224,28 +255,16 @@ pub unsafe extern "C" fn CVBufferPropagateAttachments(source: CFTypeRef, destina
         contents(dictionary)
             .entries()
             .iter()
-            // SAFETY: live keys and values the dictionary holds.
-            .map(|&(k, v)| unsafe {
-                (
-                    corefoundation::api::CFRetain(k),
-                    corefoundation::api::CFRetain(v),
-                )
-            })
+            .map(|&(k, v)| Pair::retain(k, v))
             .collect()
     })
     .unwrap_or_default();
+    let mut retired = Vec::new();
     with(destination, |a| {
-        for &(key, value) in &pairs {
-            a.set(key, value, SHOULD_PROPAGATE);
+        for pair in &pairs {
+            a.set(pair, SHOULD_PROPAGATE, &mut retired);
         }
     });
-    for (key, value) in pairs {
-        // SAFETY: the references taken above.
-        unsafe {
-            corefoundation::api::CFRelease(key);
-            corefoundation::api::CFRelease(value);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -295,6 +314,66 @@ mod tests {
             CVBufferRemoveAttachment(b, matrix);
             assert!(CVBufferGetAttachment(b, matrix, std::ptr::null_mut()).is_null());
             CVPixelBufferRelease(b);
+        }
+    }
+
+    #[test]
+    fn moving_the_get_dictionary_keeps_its_only_owned_pairs_alive() {
+        let buffer = create();
+        let k = corefoundation::string::from_bytes(b"moving key", false);
+        let v = corefoundation::string::from_bytes(b"moving value", false);
+        unsafe {
+            CVBufferSetAttachment(buffer, k, v, 0);
+            corefoundation::api::CFRelease(k);
+            corefoundation::api::CFRelease(v);
+            let source = CVBufferGetAttachments(buffer, 0);
+            CVBufferSetAttachments(buffer, source, SHOULD_PROPAGATE);
+            assert_eq!(corefoundation::api::CFDictionaryGetCount(source), 0);
+            let mut mode = 0;
+            assert_eq!(CVBufferGetAttachment(buffer, k, &mut mode), v);
+            assert_eq!(mode, SHOULD_PROPAGATE);
+            CVBufferSetAttachment(buffer, k, v, 0);
+            assert_eq!(CVBufferGetAttachments(buffer, 0), source);
+            CVPixelBufferRelease(buffer);
+        }
+    }
+
+    #[test]
+    fn retiring_an_attachment_allows_dealloc_to_read_the_buffer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static BUFFER: AtomicUsize = AtomicUsize::new(0);
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn dealloc(receiver: objc::object::Id, _: objc::sel::Sel) {
+            let buffer = BUFFER.load(Ordering::Acquire) as CFTypeRef;
+            if state(buffer).unwrap().attachments.try_lock().is_ok() {
+                unsafe { CVBufferGetAttachments(buffer, 0) };
+                READS.fetch_add(1, Ordering::Release);
+            }
+            objc::arc::finalize(receiver);
+        }
+        let buffer = create();
+        BUFFER.store(buffer as usize, Ordering::Release);
+        let class = corefoundation::base::register(
+            c"CVTestReentrantAttachment",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        class.replace_method(
+            objc::sel::get("dealloc"),
+            dealloc as *const std::ffi::c_void,
+            c"v16@0:8",
+        );
+        let k = key("ReentrantAttachment");
+        unsafe {
+            for _ in 0..2 {
+                let value = objc::object::create_instance(class, 0);
+                CVBufferSetAttachment(buffer, k, value.cast(), 0);
+                objc::arc::release(value);
+            }
+            CVBufferRemoveAttachment(buffer, k);
+            assert_eq!(READS.load(Ordering::Acquire), 2);
+            CVPixelBufferRelease(buffer);
         }
     }
 

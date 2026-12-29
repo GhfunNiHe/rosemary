@@ -2,6 +2,10 @@
 #![allow(non_snake_case)]
 
 pub mod pixel_buffer;
+pub use pixel_buffer::metal_texture::{
+    CVMetalTextureCacheCreate, CVMetalTextureCacheCreateTextureFromImage, CVMetalTextureCacheFlush,
+    CVMetalTextureGetTexture,
+};
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,9 +63,18 @@ type OutputCallback = unsafe extern "C" fn(
     *mut c_void,
 ) -> i32;
 
+/// `CVDisplayLinkOutputHandler`: a block rather than a function pointer.
+///
+/// `isa`, `flags`, `reserved`, then `invoke`, which is the fourth word of a
+/// block literal.
+const BLOCK_INVOKE_OFFSET: usize = 16;
+
 /// One display link.
 struct Link {
     callback: Option<OutputCallback>,
+    /// A block set by `CVDisplayLinkSetOutputHandler`, called instead of the C
+    /// callback when one is present. Blocks and callbacks are alternatives.
+    handler: *mut c_void,
     context: *mut c_void,
     /// Set while the link's thread should keep calling back. Cleared by
     /// [`CVDisplayLinkStop`], which is the thread's only stop signal.
@@ -153,6 +166,7 @@ pub unsafe extern "C" fn CVDisplayLinkCreateWithCGDisplay(
     let display = followed(display);
     let link = Arc::new(Mutex::new(Link {
         callback: None,
+        handler: std::ptr::null_mut(),
         context: std::ptr::null_mut(),
         running: None,
         display,
@@ -194,10 +208,16 @@ pub unsafe extern "C" fn CVDisplayLinkSetOutputCallback(
     let Some(link) = link_for(handle) else {
         return INVALID_ARGUMENT;
     };
-    let mut link = link.lock().unwrap_or_else(|e| e.into_inner());
-    link.callback = (!callback.is_null())
-        .then(|| unsafe { std::mem::transmute::<*mut c_void, OutputCallback>(callback) });
-    link.context = context;
+    let old_handler = {
+        let mut link = link.lock().unwrap_or_else(|e| e.into_inner());
+        link.callback = (!callback.is_null())
+            .then(|| unsafe { std::mem::transmute::<*mut c_void, OutputCallback>(callback) });
+        link.context = context;
+        std::mem::replace(&mut link.handler, std::ptr::null_mut())
+    };
+    if !old_handler.is_null() {
+        objc::block::release(old_handler);
+    }
     SUCCESS
 }
 
@@ -384,6 +404,10 @@ pub unsafe extern "C" fn CVDisplayLinkIsRunning(handle: *mut c_void) -> u8 {
     }) as u8
 }
 
+/// The host clock's ticks per second, as `CVGetHostClockFrequency` reports it:
+/// a nanosecond clock, which is the scale every [`TimeStamp`] here is built in.
+const HOST_CLOCK_FREQUENCY: f64 = 1_000_000_000.0;
+
 /// One turn of the link: build the two timestamps and call the guest.
 ///
 /// `info` is the link's handle, which is how one function serves them all.
@@ -391,21 +415,104 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
     let Some(link) = link_for(info) else {
         return;
     };
-    let (callback, context, now, output) = {
+    let (callback, handler, context, now, output) = {
         let mut guard = link.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(callback) = guard.callback else {
+        if guard.callback.is_none() && guard.handler.is_null() {
             return;
-        };
+        }
         guard.frame += 1;
         let (now, output) = guard.times();
-        (callback, guard.context, now, output)
+        let handler = if guard.handler.is_null() {
+            std::ptr::null_mut()
+        } else {
+            objc::block::copy(guard.handler)
+        };
+        (guard.callback, handler, guard.context, now, output)
     };
-    // Called with the lock released: the guest's callback may stop the link, and
-    // `CVDisplayLinkStop` takes the same lock.
     let mut flags_out = 0u64;
-    // SAFETY: `callback` is the thunk the guest's function was registered
-    // through, and the two timestamps outlive the call.
-    unsafe { callback(info, &now, &output, 0, &mut flags_out, context) };
+    if let Some(callback) = callback {
+        // SAFETY: `callback` is the thunk the guest's function was registered
+        // through, and the two timestamps outlive the call.
+        unsafe { callback(info, &now, &output, 0, &mut flags_out, context) };
+    } else if !handler.is_null() {
+        // SAFETY: `handler` is a copied block retained across this call, and
+        // the timestamps outlive the call.
+        unsafe { fire_handler(handler, info, &now, &output, &mut flags_out) };
+        objc::block::release(handler);
+    }
+}
+
+/// Call an output-handler block: `CVReturn (^)(CVDisplayLinkRef, const CVTimeStamp *,
+/// const CVTimeStamp *, CVOptionFlags, CVOptionFlags *)`.
+///
+/// # Safety
+///
+/// `handler` must be null or a block literal of that prototype.
+unsafe fn fire_handler(
+    handler: *mut c_void,
+    display_link: *mut c_void,
+    now: &TimeStamp,
+    output: *const TimeStamp,
+    flags_out: *mut u64,
+) {
+    if handler.is_null() {
+        return;
+    }
+    // SAFETY: a block literal, whose `invoke` is its fourth word.
+    let invoke = unsafe {
+        *(handler as *const u8)
+            .add(BLOCK_INVOKE_OFFSET)
+            .cast::<Option<
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const TimeStamp,
+                    *const TimeStamp,
+                    u64,
+                    *mut u64,
+                ) -> i32,
+            >>()
+    };
+    if let Some(invoke) = invoke {
+        // SAFETY: the guest passed this block as a `CVDisplayLinkOutputHandler`.
+        unsafe { invoke(handler, display_link, now, output, 0, flags_out) };
+    }
+}
+
+/// `CVReturn CVDisplayLinkSetOutputHandler(CVDisplayLinkRef, CVDisplayLinkOutputHandler)`.
+///
+/// Installs a block in place of the C callback. The block is copied onto the
+/// heap so stack blocks survive past the caller's frame, and retired blocks
+/// are released outside the link lock.
+pub unsafe extern "C" fn CVDisplayLinkSetOutputHandler(
+    handle: *mut c_void,
+    handler: *mut c_void,
+) -> i32 {
+    let Some(link) = link_for(handle) else {
+        return INVALID_ARGUMENT;
+    };
+    let copied = if handler.is_null() {
+        std::ptr::null_mut()
+    } else {
+        objc::block::copy(handler)
+    };
+    let old_handler = {
+        let mut link = link.lock().unwrap_or_else(|e| e.into_inner());
+        link.callback = None;
+        link.context = std::ptr::null_mut();
+        std::mem::replace(&mut link.handler, copied)
+    };
+    if !old_handler.is_null() {
+        objc::block::release(old_handler);
+    }
+    SUCCESS
+}
+
+/// `double CVGetHostClockFrequency(void)`.
+///
+/// The ticks per second of the clock `TimeStamp::host_time` is expressed in.
+pub extern "C" fn CVGetHostClockFrequency() -> f64 {
+    HOST_CLOCK_FREQUENCY
 }
 
 exports::exports! {
@@ -424,6 +531,12 @@ exports::exports! {
         "CVDisplayLinkRetain" => CVDisplayLinkRetain,
         "CVDisplayLinkRelease" => CVDisplayLinkRelease,
         "CVDisplayLinkIsRunning" => CVDisplayLinkIsRunning,
+        "CVDisplayLinkSetOutputHandler" => CVDisplayLinkSetOutputHandler,
+        "CVGetHostClockFrequency" => CVGetHostClockFrequency,
+        "CVMetalTextureCacheCreate" => CVMetalTextureCacheCreate,
+        "CVMetalTextureCacheCreateTextureFromImage" => CVMetalTextureCacheCreateTextureFromImage,
+        "CVMetalTextureCacheFlush" => CVMetalTextureCacheFlush,
+        "CVMetalTextureGetTexture" => CVMetalTextureGetTexture,
         "CVBufferRetain" => pixel_buffer::CVBufferRetain,
         "CVBufferRelease" => pixel_buffer::CVBufferRelease,
         "CVPixelBufferCreate" => pixel_buffer::CVPixelBufferCreate,
@@ -617,6 +730,101 @@ mod tests {
                     std::ptr::null_mut(),
                     std::ptr::null_mut()
                 ),
+                INVALID_ARGUMENT
+            );
+        }
+    }
+
+    /// `CVGetHostClockFrequency` names the ticks per second of the clock the
+    /// timestamps here are built in.
+    #[test]
+    fn the_host_clock_is_a_nanosecond_clock() {
+        assert_eq!(CVGetHostClockFrequency(), HOST_CLOCK_FREQUENCY);
+        assert_eq!(CVGetHostClockFrequency(), 1_000_000_000.0);
+    }
+
+    /// `CVDisplayLinkGetCurrentTime` fills a timestamp without waiting for a
+    /// frame, and refuses a handle or out-parameter it cannot honour.
+    #[test]
+    fn a_link_reports_its_current_time() {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: a writable slot, then a writable stamp and the handle.
+        unsafe {
+            assert_eq!(CVDisplayLinkCreateWithCGDisplay(0, &mut handle), SUCCESS);
+            assert_eq!(CVDisplayLinkStart(handle), SUCCESS);
+            let mut stamp = TimeStamp::default();
+            assert_eq!(CVDisplayLinkGetCurrentTime(handle, &mut stamp), SUCCESS);
+            assert_eq!(stamp.video_time_scale, TIME_SCALE);
+            assert!(stamp.video_refresh_period > 0);
+            assert_eq!(
+                CVDisplayLinkGetCurrentTime(handle, std::ptr::null_mut()),
+                INVALID_ARGUMENT
+            );
+            assert_eq!(
+                CVDisplayLinkGetCurrentTime(0x1 as *mut c_void, &mut stamp),
+                INVALID_ARGUMENT
+            );
+            assert_eq!(CVDisplayLinkStop(handle), SUCCESS);
+            CVDisplayLinkRelease(handle);
+        }
+    }
+
+    /// A block installed with `CVDisplayLinkSetOutputHandler` is called with the
+    /// same two timestamps a C callback receives.
+    #[test]
+    fn an_output_handler_block_receives_the_frame() {
+        use std::sync::atomic::AtomicUsize;
+        static HEARD: AtomicUsize = AtomicUsize::new(0);
+
+        #[repr(C)]
+        struct Literal {
+            isa: *const c_void,
+            flags: i32,
+            reserved: i32,
+            invoke: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const TimeStamp,
+                *const TimeStamp,
+                u64,
+                *mut u64,
+            ) -> i32,
+            descriptor: *const c_void,
+        }
+        unsafe extern "C" fn heard(
+            _block: *mut c_void,
+            _link: *mut c_void,
+            now: *const TimeStamp,
+            output: *const TimeStamp,
+            _flags: u64,
+            _flags_out: *mut u64,
+        ) -> i32 {
+            // SAFETY: the caller's two live timestamps.
+            unsafe { assert!((*output).video_time > (*now).video_time) };
+            HEARD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            SUCCESS
+        }
+        const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+        let mut literal = Literal {
+            isa: std::ptr::null(),
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke: heard,
+            descriptor: std::ptr::null(),
+        };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: a writable slot, a block literal, and the handle it was given.
+        unsafe {
+            assert_eq!(CVDisplayLinkCreateWithCGDisplay(0, &mut handle), SUCCESS);
+            assert_eq!(
+                CVDisplayLinkSetOutputHandler(handle, (&raw mut literal).cast()),
+                SUCCESS
+            );
+            fire(std::ptr::null(), handle);
+            assert_eq!(HEARD.load(std::sync::atomic::Ordering::SeqCst), 1);
+            CVDisplayLinkRelease(handle);
+            assert_eq!(
+                CVDisplayLinkSetOutputHandler(0x1 as *mut c_void, std::ptr::null_mut()),
                 INVALID_ARGUMENT
             );
         }
