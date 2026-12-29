@@ -13,6 +13,7 @@
 pub mod cgl;
 mod driver;
 mod entry;
+mod fallback;
 mod glsl;
 pub mod mipmap;
 mod names;
@@ -52,6 +53,15 @@ pub fn host_features() -> bool {
     })
 }
 
+/// Drop the mirrored GL state of a destroyed context.
+///
+/// Context handles are addresses that an allocator may reuse; keeping a
+/// destroyed context's mirror would hand its successor stale PACK and buffer
+/// bindings.
+pub fn destroy_context_state(ctx: *mut core::ffi::c_void) {
+    fallback::destroy_context_state(ctx);
+}
+
 /// Whether `name` belongs to this framework, answered or not: no host library
 /// may stand in for it, as the host's GL is not the driver SDL made the
 /// context against.
@@ -72,9 +82,9 @@ pub fn symbol(name: &str) -> Option<u64> {
 }
 
 fn gl(name: &str) -> Option<u64> {
-    if !driver::open() {
-        return None;
-    }
+    // Crate-side entry points are answered even when SDL could not open a
+    // driver: their wrappers fall back to software state rather than refusing
+    // the import. Everything else still comes from the driver once it is open.
     entry::address(name).or_else(|| driver::address(name))
 }
 
@@ -89,6 +99,19 @@ fn is_gl_function(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vao_spellings_share_the_same_dispatch_group() {
+        for name in [
+            "glGenVertexArrays",
+            "glBindVertexArray",
+            "glDeleteVertexArrays",
+        ] {
+            let core = symbol(name).expect("core VAO wrapper");
+            assert_eq!(symbol(&format!("{name}APPLE")), Some(core));
+            assert!(fallback::address(name).is_none());
+        }
+    }
 
     #[test]
     fn only_gl_functions_reach_the_driver_beyond_the_list() {
@@ -111,6 +134,105 @@ mod tests {
         for name in ["gluOrtho2D", "gluPerspective"] {
             assert!(owns(name), "{name}");
             assert_eq!(symbol(name), None, "{name}");
+        }
+    }
+
+    /// Every OpenGL symbol Microsoft Word 16.115.3 imports from the framework
+    /// is answered even when SDL could not load a GL driver.
+    #[test]
+    fn word_imports_all_resolve_without_a_driver() {
+        for name in [
+            "glActiveTexture",
+            "glAttachShader",
+            "glBindBuffer",
+            "glBindFramebuffer",
+            "glBindRenderbuffer",
+            "glBindTexture",
+            "glBindVertexArray",
+            "glBlendColor",
+            "glBlendEquation",
+            "glBlendFunc",
+            "glBlitFramebuffer",
+            "glBufferData",
+            "glBufferSubData",
+            "glCheckFramebufferStatus",
+            "glClear",
+            "glClearColor",
+            "glClearDepth",
+            "glClearStencil",
+            "glClientWaitSync",
+            "glCompileShader",
+            "glCreateProgram",
+            "glCreateShader",
+            "glCullFace",
+            "glDeleteBuffers",
+            "glDeleteFramebuffers",
+            "glDeleteProgram",
+            "glDeleteRenderbuffers",
+            "glDeleteShader",
+            "glDeleteSync",
+            "glDeleteTextures",
+            "glDeleteVertexArrays",
+            "glDepthFunc",
+            "glDepthMask",
+            "glDepthRange",
+            "glDisable",
+            "glDisableVertexAttribArray",
+            "glDrawArrays",
+            "glDrawBuffer",
+            "glDrawElements",
+            "glEnable",
+            "glEnableVertexAttribArray",
+            "glFenceSync",
+            "glFinish",
+            "glFlush",
+            "glFramebufferRenderbuffer",
+            "glFramebufferTexture2D",
+            "glFrontFace",
+            "glGenBuffers",
+            "glGenFramebuffers",
+            "glGenRenderbuffers",
+            "glGenTextures",
+            "glGenVertexArrays",
+            "glGetActiveAttrib",
+            "glGetActiveUniform",
+            "glGetAttribLocation",
+            "glGetError",
+            "glGetIntegerv",
+            "glGetProgramiv",
+            "glGetShaderiv",
+            "glGetUniformLocation",
+            "glIsEnabled",
+            "glIsSync",
+            "glLinkProgram",
+            "glPixelStoref",
+            "glPixelStorei",
+            "glReadBuffer",
+            "glReadPixels",
+            "glRenderbufferStorage",
+            "glRenderbufferStorageMultisample",
+            "glScissor",
+            "glShaderSource",
+            "glStencilFunc",
+            "glStencilMask",
+            "glStencilOp",
+            "glTexImage2D",
+            "glTexParameteri",
+            "glTexSubImage2D",
+            "glTextureRangeAPPLE",
+            "glUniform1fv",
+            "glUniform1i",
+            "glUniform2fv",
+            "glUniform3fv",
+            "glUniform4fv",
+            "glUniformMatrix4fv",
+            "glUseProgram",
+            "glVertexAttribPointer",
+            "glViewport",
+        ] {
+            assert!(owns(name), "{name}");
+            assert!(names::library(name).is_some(), "{name}");
+            assert!(symbol(name).is_some(), "{name}");
         }
     }
 }
