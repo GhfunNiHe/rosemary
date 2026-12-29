@@ -34,6 +34,23 @@ impl CMTime {
     }
 }
 
+/// `CMTimeRange`: a start and a duration, two `CMTime`s laid end to end.
+///
+/// Forty-eight bytes, and the layout is ABI: a guest reads `start` and
+/// `duration` as the same 24-byte aggregate they would pass on their own.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CMTimeRange {
+    pub start: CMTime,
+    pub duration: CMTime,
+}
+
+const _: () = {
+    assert!(size_of::<CMTimeRange>() == 48);
+    assert!(std::mem::offset_of!(CMTimeRange, start) == 0);
+    assert!(std::mem::offset_of!(CMTimeRange, duration) == 24);
+};
+
 /// Compare finite numeric times exactly without converting to f64.
 pub(crate) fn compare_numeric(a: CMTime, b: CMTime) -> Option<Ordering> {
     (a.is_numeric() && b.is_numeric()).then(|| {
@@ -227,6 +244,57 @@ pub extern "C" fn CMTimeGetSeconds(time: CMTime) -> f64 {
         return f64::NAN;
     }
     time.value as f64 / f64::from(time.timescale)
+}
+
+/// `CMTime CMTimeMakeWithSeconds(Float64 seconds, int32_t preferredTimescale)`.
+///
+/// Rounds to the nearest tick of `preferred_timescale`, ties away from zero, as
+/// CoreMedia does. A non-positive scale cannot express a time, so it yields
+/// `kCMTimeInvalid`; an infinite or out-of-range input keeps its sign as an
+/// infinite duration rather than wrapping the numerator.
+pub extern "C" fn CMTimeMakeWithSeconds(seconds: f64, preferred_timescale: i32) -> CMTime {
+    if preferred_timescale <= 0 || seconds.is_nan() {
+        return CMTime::INVALID;
+    }
+    if seconds.is_infinite() {
+        return special(if seconds > 0.0 {
+            POSITIVE_INFINITY
+        } else {
+            NEGATIVE_INFINITY
+        });
+    }
+    let mut timescale = preferred_timescale;
+    while timescale > 0 {
+        let product = seconds * f64::from(timescale);
+        let value = product.round();
+        // `i64::MAX as f64` rounds up to 2^63, which is not an i64 value.
+        if value.is_finite() && value >= i64::MIN as f64 && value < i64::MAX as f64 {
+            let result = value as i64;
+            // Compare the value read back from the tick against the input, not the
+            // product: `0.29 * 100.0` lands just below 29 but is still exact.
+            let rounded = (result as f64) / f64::from(timescale) != seconds;
+            return CMTime {
+                value: result,
+                timescale,
+                flags: VALID | if rounded { HAS_BEEN_ROUNDED } else { 0 },
+                epoch: 0,
+            };
+        }
+        timescale /= 2;
+    }
+    special(if seconds < 0.0 {
+        NEGATIVE_INFINITY
+    } else {
+        POSITIVE_INFINITY
+    })
+}
+
+/// `CMTimeRange CMTimeRangeMake(CMTime start, CMTime duration)`.
+///
+/// A range is its two endpoints as given: no validation and no normalisation,
+/// which is what lets a `[start, start+duration)` value round-trip unchanged.
+pub extern "C" fn CMTimeRangeMake(start: CMTime, duration: CMTime) -> CMTimeRange {
+    CMTimeRange { start, duration }
 }
 
 #[cfg(test)]
@@ -613,11 +681,110 @@ mod tests {
             f64::INFINITY
         );
     }
+
+    /// `CMTimeMakeWithSeconds` rounds to the nearest tick, ties away from zero,
+    /// and keeps an unrepresentable input's sign as an infinite duration.
+    #[test]
+    fn a_time_from_seconds_rounds_and_keeps_special_signs() {
+        assert_eq!(CMTimeMakeWithSeconds(1.5, 600), CMTimeMake(900, 600));
+        // 0.29 at scale 100 is exactly 29 ticks; the float product is not.
+        assert_eq!(
+            CMTimeMakeWithSeconds(0.29, 100),
+            CMTimeMake(29, 100),
+            "an exact tick must not be flagged as rounded"
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(0.5, 3),
+            CMTime {
+                flags: VALID | HAS_BEEN_ROUNDED,
+                ..CMTimeMake(2, 3)
+            },
+            "ties away from zero and records the rounding"
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(-0.5, 3),
+            CMTime {
+                flags: VALID | HAS_BEEN_ROUNDED,
+                ..CMTimeMake(-2, 3)
+            },
+            "ties away from zero and records the rounding"
+        );
+        assert_eq!(CMTimeMakeWithSeconds(1.0, 0), CMTime::INVALID);
+        assert_eq!(CMTimeMakeWithSeconds(f64::NAN, 10), CMTime::INVALID);
+        assert_eq!(
+            CMTimeMakeWithSeconds(f64::INFINITY, 10),
+            special(POSITIVE_INFINITY)
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(f64::NEG_INFINITY, 10),
+            special(NEGATIVE_INFINITY)
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(1e30, 1),
+            special(POSITIVE_INFINITY),
+            "a numerator too large for i64 is an infinite duration"
+        );
+    }
+
+    #[test]
+    fn seconds_overflow_halves_timescale_and_saturates_at_the_i64_boundary() {
+        let positive_boundary = i64::MAX as f64;
+        assert_eq!(
+            CMTimeMakeWithSeconds(positive_boundary, 1),
+            special(POSITIVE_INFINITY),
+            "2^63 is not a representable i64 numerator"
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(i64::MIN as f64, 1),
+            CMTimeMake(i64::MIN, 1),
+            "-2^63 is an exact i64 numerator"
+        );
+        let seconds = positive_boundary / 4.0;
+        assert_eq!(
+            CMTimeMakeWithSeconds(seconds, 8),
+            CMTimeMake(1_i64 << 62, 2),
+            "halve 8 -> 4 -> 2 until the numerator fits"
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(-seconds, 8),
+            CMTimeMake(i64::MIN, 4),
+            "halve 8 -> 4 where -2^63 fits exactly as i64::MIN"
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(seconds, 1),
+            CMTimeMake(1_i64 << 61, 1)
+        );
+        assert_eq!(
+            CMTimeMakeWithSeconds(0.25, 3),
+            CMTime {
+                flags: VALID | HAS_BEEN_ROUNDED,
+                ..CMTimeMake(1, 3)
+            }
+        );
+    }
+
+    /// A range is its two endpoints unchanged, in a 48-byte ABI aggregate.
+    #[test]
+    fn a_time_range_keeps_its_endpoints_and_layout() {
+        let range = CMTimeRangeMake(CMTimeMake(1, 2), CMTimeMake(3, 4));
+        assert_eq!(range.start, CMTimeMake(1, 2));
+        assert_eq!(range.duration, CMTimeMake(3, 4));
+        assert_eq!(size_of::<CMTimeRange>(), 48);
+        assert_eq!(
+            CMTimeRange::default(),
+            CMTimeRange {
+                start: CMTime::INVALID,
+                duration: CMTime::INVALID,
+            }
+        );
+    }
 }
 
 exports::exports! {
     functions {
         "CMTimeMake" => CMTimeMake,
         "CMTimeGetSeconds" => CMTimeGetSeconds,
+        "CMTimeMakeWithSeconds" => CMTimeMakeWithSeconds,
+        "CMTimeRangeMake" => CMTimeRangeMake,
     }
 }

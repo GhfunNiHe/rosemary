@@ -6,7 +6,9 @@ mod h264;
 pub mod sample_buffer;
 mod time;
 
-pub use time::{CMTime, CMTimeGetSeconds, CMTimeMake};
+pub use time::{
+    CMTime, CMTimeGetSeconds, CMTimeMake, CMTimeMakeWithSeconds, CMTimeRange, CMTimeRangeMake,
+};
 
 /// The extension keys and values, as the constant strings a guest imports.
 pub fn data_symbols() -> Vec<(String, u64)> {
