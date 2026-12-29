@@ -184,8 +184,11 @@ dependencies = [
 name = "applicationservices"
 version = "0.6.1"
 dependencies = [
+ "appkit",
  "corefoundation",
+ "darwin",
  "exports",
+ "foundation",
  "objc",
  "posix",
 ]
