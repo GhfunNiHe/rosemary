@@ -21,9 +21,6 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(any(target_os = "linux", windows))]
-use descriptors::{expirations, timer};
-
 /// Where the host keeps what is behind each filter.
 #[cfg(target_os = "linux")]
 mod host {
