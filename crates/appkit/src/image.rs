@@ -50,9 +50,9 @@ pub const INSTANCE_SIZE: usize = size_of::<Image>();
 
 /// A container this module recognises, and the size it declares.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Recognised {
-    format: &'static str,
-    size: NSSize,
+pub(crate) struct Recognised {
+    pub(crate) format: &'static str,
+    pub(crate) size: NSSize,
 }
 
 /// What `bytes` is, by its header alone.
@@ -61,7 +61,7 @@ struct Recognised {
 /// dimensions in a fixed place near the front, so the size is a read rather than
 /// an inference. A container that is not one of these is `None`, and `None` is
 /// what makes `-initWithData:` answer nil.
-fn recognise(bytes: &[u8]) -> Option<Recognised> {
+pub(crate) fn recognise(bytes: &[u8]) -> Option<Recognised> {
     let be32 = |at: usize| -> Option<u32> {
         Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
     };

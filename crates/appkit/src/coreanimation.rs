@@ -959,13 +959,7 @@ unsafe extern "C" fn background_color(receiver: Id, _sel: Sel) -> CFTypeRef {
 
 /// `-setBackgroundColor:`, a `CGColorRef`.
 unsafe extern "C" fn set_background_color(receiver: Id, _sel: Sel, color: CFTypeRef) {
-    // SAFETY: null or a `CGColor`.
-    let components = unsafe { crate::cgcontext::CGColorGetComponents(color) };
-    let background = (!components.is_null()).then(|| {
-        // SAFETY: a colour here always has four components.
-        let c = unsafe { std::slice::from_raw_parts(components, 4) };
-        [c[0], c[1], c[2], c[3]]
-    });
+    let background = crate::cgcontext::color_rgba(color);
     let retained = objc::arc::retain(color as Id) as usize;
     let old = with_node(receiver, |node| {
         node.background = background;

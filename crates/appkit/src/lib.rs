@@ -302,11 +302,6 @@ exports::exports! {
         "CGColorSpaceCopyICCData" => graphics::CGColorSpaceCopyICCData,
         "CGDisplayCopyColorSpace" => graphics::CGDisplayCopyColorSpace,
         "CGColorCreateCopyByMatchingToColorSpace" => graphics::CGColorCreateCopyByMatchingToColorSpace,
-        "CGDataProviderCopyData" => graphics::CGDataProviderCopyData,
-        "CGImageGetBitmapInfo" => graphics::CGImageGetBitmapInfo,
-        "CGImageGetBitsPerPixel" => graphics::CGImageGetBitsPerPixel,
-        "CGImageGetBytesPerRow" => graphics::CGImageGetBytesPerRow,
-        "CGImageGetDataProvider" => graphics::CGImageGetDataProvider,
         "CGColorSpaceCreatePattern" => graphics::CGColorSpaceCreatePattern,
         "CGColorSpaceGetNumberOfComponents" => graphics::CGColorSpaceGetNumberOfComponents,
         "CGColorSpaceRelease" => graphics::CGColorSpaceRelease,
@@ -328,6 +323,43 @@ exports::exports! {
         "CGImageGetBitsPerComponent" => graphics::CGImageGetBitsPerComponent,
         "CGImageGetAlphaInfo" => graphics::CGImageGetAlphaInfo,
         "CGImageGetColorSpace" => graphics::CGImageGetColorSpace,
+        "CGImageGetBitmapInfo" => graphics::CGImageGetBitmapInfo,
+        "CGImageGetBitsPerPixel" => graphics::CGImageGetBitsPerPixel,
+        "CGImageGetBytesPerRow" => graphics::CGImageGetBytesPerRow,
+        "CGImageGetDataProvider" => graphics::CGImageGetDataProvider,
+        "CGImageGetDecode" => graphics::CGImageGetDecode,
+        "CGImageGetRenderingIntent" => graphics::CGImageGetRenderingIntent,
+        "CGImageGetShouldInterpolate" => graphics::CGImageGetShouldInterpolate,
+        "CGImageCreateCopy" => graphics::CGImageCreateCopy,
+        "CGImageCreateWithJPEGDataProvider" => graphics::CGImageCreateWithJPEGDataProvider,
+        "CGImageCreateWithMask" => graphics::CGImageCreateWithMask,
+        "CGImageCreateWithMaskingColors" => graphics::CGImageCreateWithMaskingColors,
+        "CGDataProviderCopyData" => graphics::CGDataProviderCopyData,
+        "CGDataProviderCreateDirect" => graphics::CGDataProviderCreateDirect,
+        "CGDataProviderCreateSequential" => graphics::CGDataProviderCreateSequential,
+        "CGDataProviderCreateWithFilename" => graphics::CGDataProviderCreateWithFilename,
+        "CGDataProviderCreateWithURL" => graphics::CGDataProviderCreateWithURL,
+        "CGDataProviderRetain" => graphics::CGDataProviderRetain,
+        "CGDataConsumerCreate" => graphics::CGDataConsumerCreate,
+        "CGDataConsumerRelease" => graphics::CGDataConsumerRelease,
+        "CGDataConsumerRetain" => graphics::CGDataConsumerRetain,
+        "CGImageSourceCreateWithURL" => graphics::CGImageSourceCreateWithURL,
+        "CGImageSourceCreateWithDataProvider" => graphics::CGImageSourceCreateWithDataProvider,
+        "CGImageSourceCreateIncremental" => graphics::CGImageSourceCreateIncremental,
+        "CGImageSourceUpdateData" => graphics::CGImageSourceUpdateData,
+        "CGImageSourceGetCount" => graphics::CGImageSourceGetCount,
+        "CGImageSourceGetStatusAtIndex" => graphics::CGImageSourceGetStatusAtIndex,
+        "CGImageSourceGetType" => graphics::CGImageSourceGetType,
+        "CGImageSourceCopyProperties" => graphics::CGImageSourceCopyProperties,
+        "CGImageSourceCopyPropertiesAtIndex" => graphics::CGImageSourceCopyPropertiesAtIndex,
+        "CGImageSourceRemoveCacheAtIndex" => graphics::CGImageSourceRemoveCacheAtIndex,
+        "CGImageSourceCreateThumbnailAtIndex" => graphics::CGImageSourceCreateThumbnailAtIndex,
+        "CGImageDestinationCreateWithURL" => graphics::CGImageDestinationCreateWithURL,
+        "CGImageDestinationAddImage" => graphics::CGImageDestinationAddImage,
+        "CGImageDestinationSetProperties" => graphics::CGImageDestinationSetProperties,
+        "CGImageDestinationFinalize" => graphics::CGImageDestinationFinalize,
+        "CGColorSpaceCreateIndexed" => graphics::CGColorSpaceCreateIndexed,
+        "CGColorSpaceRetain" => graphics::CGColorSpaceRetain,
         "CGImageSourceCreateWithData" => graphics::CGImageSourceCreateWithData,
         "CGImageSourceCopyTypeIdentifiers" => graphics::CGImageSourceCopyTypeIdentifiers,
         "CGImageDestinationCopyTypeIdentifiers" => graphics::CGImageDestinationCopyTypeIdentifiers,
@@ -432,12 +464,50 @@ exports::exports! {
         cgfont,
         hitheme,
         launchservices,
-        cgcontext,
+        drawing,
         cgpath,
-        cgpaint,
-        windowserver,
         killring,
     }
+}
+
+mod drawing {
+    mod specialized {
+        exports::exports! {
+            functions {
+                "CGDataConsumerCreateWithCFData" => crate::graphics::CGDataConsumerCreateWithCFData,
+            }
+        }
+    }
+
+    mod general {
+        exports::group! { crate::cgcontext, crate::cgpaint, crate::windowserver }
+    }
+
+    pub const MODULE: exports::Module = exports::Module {
+        path: module_path!(),
+        names: || {
+            let mut names = specialized::names();
+            names.extend(
+                general::names()
+                    .into_iter()
+                    .filter(|name| specialized::symbol(name).is_none()),
+            );
+            names
+        },
+        symbol: |name| specialized::symbol(name).or_else(|| general::symbol(name)),
+        provide: |out| {
+            specialized::provide(out);
+            general::provide(&mut exports::Denying {
+                inner: out,
+                deny: |name| {
+                    name.strip_prefix('_')
+                        .and_then(specialized::symbol)
+                        .is_some()
+                },
+            });
+        },
+        ..general::MODULE
+    };
 }
 
 pub fn ns_app_cell() -> u64 {
@@ -720,12 +790,58 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_kUTTagClassFilenameExtension", "public.filename-extension"),
     // CoreGraphics names, passed back in as colour space names and as an
     // options key that is free to be ignored.
+    ("_kCGColorSpaceExtendedSRGB", "kCGColorSpaceExtendedSRGB"),
     (
         "_kCGColorSpaceExtendedLinearSRGB",
         "kCGColorSpaceExtendedLinearSRGB",
     ),
     // SDL's GPU swapchain table reads it whenever the OS version says it exists.
     ("_kCGColorSpaceITUR_2100_PQ", "kCGColorSpaceITUR_2100_PQ"),
+    ("_kCGColorSpaceGenericCMYK", "kCGColorSpaceGenericCMYK"),
+    ("_kCGColorSpaceGenericGray", "kCGColorSpaceGenericGray"),
+    (
+        "_kCGColorSpaceGenericRGBLinear",
+        "kCGColorSpaceGenericRGBLinear",
+    ),
+    ("_kCGImageSourceShouldCache", "kCGImageSourceShouldCache"),
+    (
+        "_kCGImageSourceShouldCacheImmediately",
+        "kCGImageSourceShouldCacheImmediately",
+    ),
+    (
+        "_kCGImageSourceCreateThumbnailFromImageAlways",
+        "kCGImageSourceCreateThumbnailFromImageAlways",
+    ),
+    (
+        "_kCGImageSourceCreateThumbnailWithTransform",
+        "kCGImageSourceCreateThumbnailWithTransform",
+    ),
+    (
+        "_kCGImageSourceThumbnailMaxPixelSize",
+        "kCGImageSourceThumbnailMaxPixelSize",
+    ),
+    (
+        "_kCGImageSourceSubsampleFactor",
+        "kCGImageSourceSubsampleFactor",
+    ),
+    (
+        "_kCGImageDestinationLossyCompressionQuality",
+        "kCGImageDestinationLossyCompressionQuality",
+    ),
+    ("_kCGImagePropertyPixelWidth", "PixelWidth"),
+    ("_kCGImagePropertyPixelHeight", "PixelHeight"),
+    ("_kCGImagePropertyOrientation", "Orientation"),
+    ("_kCGImagePropertyHasAlpha", "HasAlpha"),
+    ("_kCGImagePropertyDPIWidth", "DPIWidth"),
+    ("_kCGImagePropertyDPIHeight", "DPIHeight"),
+    ("_kCGImagePropertyGIFDictionary", "{GIF}"),
+    ("_kCGImagePropertyGIFLoopCount", "LoopCount"),
+    ("_kCGImagePropertyGIFDelayTime", "DelayTime"),
+    (
+        "_kCGImagePropertyGIFUnclampedDelayTime",
+        "UnclampedDelayTime",
+    ),
+    ("_kCGImagePropertyGIFHasGlobalColorMap", "HasGlobalColorMap"),
     (
         "_kCGDisplayShowDuplicateLowResolutionModes",
         "kCGDisplayShowDuplicateLowResolutionModes",
@@ -1407,7 +1523,6 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_kCGColorSpaceExtendedLinearITUR_2020",
         "kCGColorSpaceExtendedLinearITUR_2020",
     ),
-    ("_kCGColorSpaceExtendedSRGB", "kCGColorSpaceExtendedSRGB"),
     ("_kCGColorSpaceITUR_2100_HLG", "kCGColorSpaceITUR_2100_HLG"),
     ("_kCGDisplayStreamColorSpace", "kCGDisplayStreamColorSpace"),
     (
