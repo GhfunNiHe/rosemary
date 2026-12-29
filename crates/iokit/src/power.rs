@@ -140,6 +140,36 @@ pub unsafe extern "C" fn IOPMAssertionRelease(_assertion: u32) -> i32 {
     0
 }
 
+/// `kIOPSACPowerValue`: the type of a source that is wall power.
+const AC_POWER_VALUE: &str = "AC Power";
+
+/// `kIOPSTimeRemainingUnlimited`: the estimate for a source that does not
+/// drain, or one whose rate is not being measured.
+///
+/// Unlike the power-source-type string, this constant is a `CFTimeInterval`
+/// (`-2.0`), not a `CFStringRef`.
+const K_IOPS_TIME_REMAINING_UNLIMITED: f64 = -2.0;
+
+/// `CFStringRef IOPSGetProvidingPowerSourceType(CFTypeRef snapshot)`.
+///
+/// A host with no battery is always on wall power, which is what the power
+/// source description would say anyway. The string is a framework constant, so
+/// it is interned rather than owned: a caller compares it by identity against
+/// `kIOPSACPowerValue` and must not release it.
+pub unsafe extern "C" fn IOPSGetProvidingPowerSourceType(_snapshot: CFTypeRef) -> CFTypeRef {
+    corefoundation::base::interned_name(AC_POWER_VALUE) as usize as CFTypeRef
+}
+
+/// `CFTimeInterval IOPSGetTimeRemainingEstimate(void)`.
+///
+/// Unlimited, for the same reason: there is no battery to estimate a remaining
+/// charge from. Darwin's prototype returns the `CFTimeInterval`
+/// `kIOPSTimeRemainingUnlimited` (`-2.0`) in the floating-point register, not
+/// a string object.
+pub unsafe extern "C" fn IOPSGetTimeRemainingEstimate() -> f64 {
+    K_IOPS_TIME_REMAINING_UNLIMITED
+}
+
 exports::exports! {
     functions {
         "IOPMAssertionCreateWithDescription" => IOPMAssertionCreateWithDescription,
@@ -151,6 +181,8 @@ exports::exports! {
         "IOPSCopyPowerSourcesList" => IOPSCopyPowerSourcesList,
         "IOPSGetPowerSourceDescription" => IOPSGetPowerSourceDescription,
         "IOPSCopyExternalPowerAdapterDetails" => IOPSCopyExternalPowerAdapterDetails,
+        "IOPSGetProvidingPowerSourceType" => IOPSGetProvidingPowerSourceType,
+        "IOPSGetTimeRemainingEstimate" => IOPSGetTimeRemainingEstimate,
         "IOPSNotificationCreateRunLoopSource" => IOPSNotificationCreateRunLoopSource,
     }
 }
@@ -178,5 +210,30 @@ mod tests {
             unsafe { [IOPMAssertionRelease(first), IOPMAssertionRelease(second)] },
             [0, 0]
         );
+    }
+
+    /// The providing source is the framework's interned string constant, which
+    /// a caller compares by identity. The time-remaining estimate is the
+    /// `CFTimeInterval` `kIOPSTimeRemainingUnlimited` (`-2.0`), not a string.
+    #[test]
+    fn power_source_is_interned_and_estimate_is_unlimited_seconds() {
+        // SAFETY: these take no live arguments; null is the documented input.
+        let source = unsafe { IOPSGetProvidingPowerSourceType(std::ptr::null()) };
+        let estimate = unsafe { IOPSGetTimeRemainingEstimate() };
+        assert!(!source.is_null());
+        assert_eq!(
+            unsafe { corefoundation::string::as_string(source) }
+                .map(|s| s.utf8())
+                .as_deref(),
+            Some(AC_POWER_VALUE.as_bytes())
+        );
+        assert_eq!(estimate, K_IOPS_TIME_REMAINING_UNLIMITED);
+        assert_eq!(estimate, -2.0);
+        assert!(estimate.is_sign_negative());
+        // SAFETY: the same calls again; the interned source is identical.
+        unsafe {
+            assert_eq!(IOPSGetProvidingPowerSourceType(std::ptr::null()), source);
+            assert_eq!(IOPSGetTimeRemainingEstimate(), estimate);
+        }
     }
 }

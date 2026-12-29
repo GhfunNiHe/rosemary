@@ -19,6 +19,8 @@ const SUCCESS: IOReturn = 0;
 /// `kIOReturnNoDevice`. The honest failure for a lookup in an empty registry,
 /// and distinct from `kIOReturnError` so a caller that tells them apart can.
 const NO_DEVICE: IOReturn = 0xe000_02c0u32 as i32;
+/// `kIOReturnBadArgument`: a null or out-of-range argument.
+const BAD_ARGUMENT: IOReturn = 0xe000_02c2u32 as i32;
 
 /// Iterator handles are kept separate from the positive SDL instance ids used
 /// as synthetic `io_service_t`s.
@@ -196,6 +198,29 @@ pub unsafe extern "C" fn IOServiceGetMatchingService(_port: u32, matching: CFTyp
         consume(matching);
     }
     entry
+}
+
+/// `kern_return_t IOServiceOpen(io_service_t service, task_port_t owning_task,
+/// uint32_t type, io_connect_t *connect)`.
+///
+/// Nothing here has an in-kernel driver to connect to, so a live service is
+/// refused as unsupported rather than handed a null connection the caller would
+/// later dereference. The out-parameter is zeroed on every failure path.
+pub unsafe extern "C" fn IOServiceOpen(
+    service: IoObject,
+    _owning_task: u32,
+    _kind: u32,
+    connect: *mut IoObject,
+) -> IOReturn {
+    if connect.is_null() {
+        return BAD_ARGUMENT;
+    }
+    // SAFETY: checked non-null above.
+    unsafe { connect.write(0) };
+    match crate::api::device_for_service(service) {
+        Some(_) => UNSUPPORTED,
+        None => NO_DEVICE,
+    }
 }
 
 /// `io_object_t IOIteratorNext(io_iterator_t)`. Zero ends the loop.
@@ -684,21 +709,6 @@ pub unsafe extern "C" fn IOAllowPowerChange(
     SUCCESS
 }
 
-/// `kern_return_t IOServiceOpen(io_service_t, task_port_t, uint32_t type,
-/// io_connect_t *)`: refused, as no service here has a user client.
-pub unsafe extern "C" fn IOServiceOpen(
-    _service: IoObject,
-    _task: u32,
-    _kind: u32,
-    connection: *mut IoObject,
-) -> KernReturn {
-    if !connection.is_null() {
-        // SAFETY: the caller's out-parameter.
-        unsafe { connection.write(0) };
-    }
-    UNSUPPORTED
-}
-
 /// `kern_return_t IOServiceAuthorize(io_service_t, uint32_t options)`: refused,
 /// as [`IOServiceOpen`] would refuse what it asks leave for.
 pub extern "C" fn IOServiceAuthorize(_service: IoObject, _options: u32) -> KernReturn {
@@ -757,23 +767,6 @@ pub unsafe extern "C" fn IOServiceAddInterestNotification(
 /// `void IONotificationPortSetDispatchQueue(IONotificationPortRef,
 /// dispatch_queue_t)`: no message arrives to be sent to it.
 pub extern "C" fn IONotificationPortSetDispatchQueue(_port: *mut c_void, _queue: u64) {}
-
-/// The size of an `io_name_t`.
-const NAME_SIZE: usize = 128;
-
-/// `kern_return_t IORegistryEntryGetName(io_registry_entry_t, io_name_t)`
-pub unsafe extern "C" fn IORegistryEntryGetName(
-    entry: IoObject,
-    name: *mut [c_char; NAME_SIZE],
-) -> KernReturn {
-    if name.is_null() || crate::api::device_for_service(entry).is_none() {
-        return NO_DEVICE;
-    }
-    let class = c"IOHIDDevice".to_bytes_with_nul();
-    // SAFETY: the caller's `io_name_t`, which the literal fits.
-    unsafe { std::ptr::copy_nonoverlapping(class.as_ptr(), name.cast(), class.len()) };
-    SUCCESS
-}
 
 /// `IOHIDAccessType IOHIDCheckAccess(IOHIDRequestType)`: granted, as the
 /// devices here are opened through SDL without asking anyone.
@@ -838,6 +831,18 @@ pub unsafe extern "C" fn KextManagerCopyLoadedKextInfo(
     empty_dictionary()
 }
 
+/// `CFURLRef KextManagerCreateURLForBundleIdentifier(CFAllocatorRef,
+/// CFStringRef kextIdentifier)`.
+///
+/// No kext is loaded on a host without XNU, so no bundle identifier resolves to
+/// a URL. Null is what Darwin returns for an identifier it does not know.
+pub unsafe extern "C" fn KextManagerCreateURLForBundleIdentifier(
+    _allocator: CFTypeRef,
+    _kext_identifier: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
 /// `CFDictionaryRef IODisplayCreateInfoDictionary(io_service_t, IOOptionBits)`.
 ///
 /// Empty, which is what IOGraphicsLib answers when no display service stands
@@ -850,14 +855,57 @@ pub unsafe extern "C" fn IODisplayCreateInfoDictionary(
     empty_dictionary()
 }
 
+/// `kern_return_t IORegistryEntryGetChildIterator(io_registry_entry_t entry,
+/// const io_name_t plane, io_iterator_t *iterator)`.
+///
+/// Succeeds with an empty iterator, the same empty walk
+/// [`IORegistryEntryCreateIterator`] answers: nothing is ever added to this
+/// registry, so draining the iterator finds nothing and a caller's loop ends.
+pub unsafe extern "C" fn IORegistryEntryGetChildIterator(
+    _entry: IoObject,
+    _plane: *const c_char,
+    iterator: *mut IoObject,
+) -> KernReturn {
+    if !iterator.is_null() {
+        // SAFETY: an out parameter the caller sized.
+        unsafe { iterator.write(0) }
+    }
+    SUCCESS
+}
+
+/// `kern_return_t IORegistryEntryGetName(io_registry_entry_t entry, io_name_t name)`.
+///
+/// `io_name_t` is a caller-owned `char[128]`, always NUL-terminated even when
+/// the entry names nothing. A live HID service reports its product name, which
+/// is what the device list displays; a zeroed entry is `kIOReturnNoDevice`.
+pub unsafe extern "C" fn IORegistryEntryGetName(entry: IoObject, name: *mut c_char) -> KernReturn {
+    if !name.is_null() {
+        let device_name = crate::api::device_for_service(entry).map(|device| device.name.clone());
+        let bytes = device_name.as_deref().unwrap_or("").as_bytes();
+        // `io_name_t` holds at most 128 bytes including the terminator.
+        let length = bytes.len().min(127);
+        // SAFETY: the caller sized `name` as an `io_name_t`, which is 128 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), name, length);
+            name.add(length).write(0);
+        }
+    }
+    match entry {
+        0 => NO_DEVICE,
+        _ => SUCCESS,
+    }
+}
+
 exports::exports! {
     functions {
         "KextManagerCopyLoadedKextInfo" => KextManagerCopyLoadedKextInfo,
+        "KextManagerCreateURLForBundleIdentifier" => KextManagerCreateURLForBundleIdentifier,
         "IODisplayCreateInfoDictionary" => IODisplayCreateInfoDictionary,
         "IOServiceMatching" => IOServiceMatching,
         "IORegistryEntryIDMatching" => IORegistryEntryIDMatching,
         "IOServiceGetMatchingServices" => IOServiceGetMatchingServices,
         "IOServiceGetMatchingService" => IOServiceGetMatchingService,
+        "IOServiceOpen" => IOServiceOpen,
         "IOIteratorNext" => IOIteratorNext,
         "IOIteratorIsValid" => IOIteratorIsValid,
         "IOIteratorReset" => IOIteratorReset,
@@ -874,7 +922,6 @@ exports::exports! {
         "IORegistryEntryCreateCFProperty" => IORegistryEntryCreateCFProperty,
         "IORegistryEntryCreateCFProperties" => IORegistryEntryCreateCFProperties,
         "IORegistryEntrySearchCFProperty" => IORegistryEntrySearchCFProperty,
-        "IOServiceOpen" => IOServiceOpen,
         "IOServiceClose" => IOServiceClose,
         "IOConnectCallMethod" | "IOConnectCallStructMethod" => connect_call,
         "IOServiceAddInterestNotification" => IOServiceAddInterestNotification,
@@ -892,11 +939,89 @@ exports::exports! {
         "IOServiceNameMatching" => IOServiceNameMatching,
         "IOBSDNameMatching" => IOBSDNameMatching,
         "IORegistryEntryCreateIterator" => IORegistryEntryCreateIterator,
+        "IORegistryEntryGetChildIterator" => IORegistryEntryGetChildIterator,
         "IOObjectConformsTo" => IOObjectConformsTo,
         "IOCreatePlugInInterfaceForService" => IOCreatePlugInInterfaceForService,
         "IODestroyPlugInInterface" => IODestroyPlugInInterface,
         "IORegisterForSystemPower" => IORegisterForSystemPower,
         "IODeregisterForSystemPower" => IODeregisterForSystemPower,
         "IOAllowPowerChange" | "IOCancelPowerChange" => IOAllowPowerChange,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With no children in the registry, the child lookup reports that and
+    /// still zeroes the out-parameter, so a caller cannot mistake stale bytes
+    /// for an entry it should release.
+    #[test]
+    fn a_leaf_entry_has_no_child_entry() {
+        let mut child: IoObject = 0xdead_beef;
+        // SAFETY: a writable out-parameter, and a plane string is not consulted.
+        assert_eq!(
+            unsafe { IORegistryEntryGetChildEntry(1, c"IODeviceTree".as_ptr(), &mut child) },
+            NO_DEVICE
+        );
+        assert_eq!(child, 0);
+    }
+
+    /// The child iterator is empty and valid: draining it yields nothing, and
+    /// `IOIteratorNext` ends the caller's loop.
+    #[test]
+    fn the_child_iterator_is_empty() {
+        let mut iterator: IoObject = 0xdead_beef;
+        // SAFETY: a writable out-parameter.
+        assert_eq!(
+            unsafe { IORegistryEntryGetChildIterator(1, std::ptr::null(), &mut iterator) },
+            SUCCESS
+        );
+        assert_eq!(iterator, 0);
+        // SAFETY: `0` names no iterator, which `IOIteratorNext` answers as zero.
+        assert_eq!(unsafe { IOIteratorNext(iterator) }, 0);
+    }
+
+    /// The name is NUL-terminated and bounded: `io_name_t` is 128 bytes, and a
+    /// zeroed entry reports `kIOReturnNoDevice` rather than reading from nothing.
+    #[test]
+    fn an_entry_name_is_a_bounded_c_string() {
+        let mut name = [0x55u8; 128];
+        // SAFETY: a 128-byte buffer, which is `io_name_t`.
+        assert_eq!(
+            unsafe { IORegistryEntryGetName(1, name.as_mut_ptr().cast()) },
+            SUCCESS
+        );
+        let end = name.iter().position(|&b| b == 0).expect("terminated");
+        assert!(end <= 127);
+        assert_eq!(
+            unsafe { IORegistryEntryGetName(0, name.as_mut_ptr().cast()) },
+            NO_DEVICE
+        );
+    }
+
+    #[test]
+    fn service_open_never_leaves_a_dangling_connection() {
+        // SAFETY: a null out-parameter, rejected before it is written.
+        assert_eq!(
+            unsafe { IOServiceOpen(0, 0, 0, std::ptr::null_mut()) },
+            BAD_ARGUMENT
+        );
+        let mut connection: IoObject = 0xdead_beef;
+        // SAFETY: a writable out-parameter; this id names no live device.
+        assert_eq!(
+            unsafe { IOServiceOpen(u32::MAX, 0, 0, &mut connection) },
+            NO_DEVICE
+        );
+        assert_eq!(connection, 0);
+    }
+
+    #[test]
+    fn an_unknown_kext_has_no_url() {
+        // SAFETY: two null handles, neither read.
+        assert!(
+            unsafe { KextManagerCreateURLForBundleIdentifier(std::ptr::null(), std::ptr::null()) }
+                .is_null()
+        );
     }
 }
