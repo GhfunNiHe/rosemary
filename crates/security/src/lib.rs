@@ -1,6 +1,7 @@
 pub mod authorization;
 pub mod codesign;
 pub mod constants;
+pub mod cssm;
 pub mod file_keychain;
 pub mod keychain;
 pub mod keys;
@@ -13,6 +14,7 @@ pub mod trust;
 exports::group! {
     authorization,
     codesign,
+    cssm,
     file_keychain,
     keychain,
     keys,
@@ -55,5 +57,6 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         random.to_string(),
         corefoundation::base::global_cell(random, 0),
     ));
+    symbols.extend(cssm::data_symbols());
     symbols
 }
