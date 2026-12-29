@@ -51,7 +51,9 @@ pub use corefoundation::plist;
 pub mod pool;
 pub mod processinfo;
 pub mod proxy;
+mod regex;
 pub mod runtime;
+mod scanner;
 mod signature;
 pub mod string;
 pub mod strings;
@@ -83,6 +85,7 @@ pub fn bootstrap() {
         collections::install();
         maptable::install();
         hashtable::install();
+        scanner::install();
         enumeration::install();
         transformer::install();
         decimal::install();
@@ -112,6 +115,7 @@ pub fn bootstrap() {
         timezone::install();
         thread::install();
         condition::install();
+        regex::install();
         operation::install();
         url::install();
         urlcomponents::install();
@@ -344,6 +348,8 @@ pub const CLASSES: &[&str] = &[
     "NSCondition",
     "NSLock",
     "NSRecursiveLock",
+    "NSRegularExpression",
+    "NSTextCheckingResult",
     "NSOperation",
     "NSBlockOperation",
     "NSOperationQueue",
@@ -360,6 +366,7 @@ pub const CLASSES: &[&str] = &[
     "NSAppleEventManager",
     "NSAppleEventDescriptor",
     "NSMethodSignature",
+    "NSScanner",
 ];
 
 // Image-resident numbers and collections are published via constant::CLASSES.
