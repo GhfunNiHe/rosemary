@@ -39,12 +39,38 @@ jobs:
           name: rosemary
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
+      - name: Prepare authenticated Nix build helper
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > "$RUNNER_TEMP/nix-build.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+            printf '::add-mask::%s\n' "$auth"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            exec nix build "$@"
+          fi
+          exec nix build "$@"
+          EOF
+          chmod 700 "$RUNNER_TEMP/nix-build.sh"
+
       - name: Build
-        run: nix build --print-build-logs -o result-macos .#rosemary-${{ matrix.arch }}-darwin-archive
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nix-build.sh" --print-build-logs -o result-macos .#rosemary-${{ matrix.arch }}-darwin-archive
 
       # Not a compile: a difference means the download is not reproducible.
       - name: Check determinism
-        run: nix build --print-build-logs --rebuild .#rosemary-${{ matrix.arch }}-darwin-archive
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nix-build.sh" --print-build-logs --rebuild .#rosemary-${{ matrix.arch }}-darwin-archive
 
       - name: Collect
         id: collect

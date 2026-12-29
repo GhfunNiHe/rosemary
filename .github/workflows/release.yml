@@ -2,6 +2,7 @@ name: release
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 
@@ -10,7 +11,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   # No Nix, no dependencies: the launcher's own tests, before anything slow.
@@ -27,6 +28,8 @@ jobs:
     name: package (${{ matrix.arch }})
     needs: launcher
     runs-on: ${{ matrix.runner }}
+    env:
+      ROSEMARY_SCCACHE_DIR: /sccache
     timeout-minutes: 180
     permissions:
       contents: read
@@ -43,11 +46,32 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The store, WebKitGTK's closure included, needs more than a stock
+      # runner leaves free.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # Nix builders cannot traverse the runner's private home directory.
+      - run: sudo install -d -o "$(id -u)" -g "$(id -g)" "$ROSEMARY_SCCACHE_DIR"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.ROSEMARY_SCCACHE_DIR }}
+          key: sccache-linux-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: sccache-linux-${{ matrix.arch }}-
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+            extra-sandbox-paths = ${{ env.ROSEMARY_SCCACHE_DIR }}
             access-tokens = github.com=${{ github.token }}
+
+      # Actions restores files as the runner, but Nix builds as nixbld users.
+      - name: Allow Nix builders to update sccache
+        run: |
+          sudo chgrp -R nixbld "$ROSEMARY_SCCACHE_DIR"
+          chmod -R g+rwX "$ROSEMARY_SCCACHE_DIR"
 
       # Substitutes individual store paths on demand instead of restoring a
       # whole store snapshot, so a run fetches only what it lacks. Crane's
@@ -59,19 +83,48 @@ jobs:
           name: rosemary
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
+      - name: Prepare authenticated Nix build helper
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > "$RUNNER_TEMP/nix-build.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+            printf '::add-mask::%s\n' "$auth"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            exec nix build --impure "$@"
+          fi
+          exec nix build --impure "$@"
+          EOF
+          chmod 700 "$RUNNER_TEMP/nix-build.sh"
+
       - name: Build Rosemary Steam tool
-        run: nix build --print-build-logs -o result-steam .#rosemary-steam-tool-archive
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nix-build.sh" --print-build-logs -o result-steam .#rosemary-steam-tool-archive
 
       - name: Build Rosemary AppImage
-        run: nix build --print-build-logs -o result-appimage .#rosemary-appimage
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nix-build.sh" --print-build-logs -o result-appimage .#rosemary-appimage
 
       # Neither is a compile, and either differing means the download is not
       # reproducible: sorted entries and fixed times in the archive, and
       # SOURCE_DATE_EPOCH in the squashfs.
       - name: Check determinism
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          nix build --print-build-logs --rebuild .#rosemary-steam-tool-archive
-          nix build --print-build-logs --rebuild .#rosemary-appimage
+          set -euo pipefail
+          "$RUNNER_TEMP/nix-build.sh" --print-build-logs --rebuild .#rosemary-steam-tool-archive
+          "$RUNNER_TEMP/nix-build.sh" --print-build-logs --rebuild .#rosemary-appimage
 
       # A stock Ubuntu runner has a glibc older than the bundle's, so this
       # also exercises the bundled glibc on a machine with no Nix store

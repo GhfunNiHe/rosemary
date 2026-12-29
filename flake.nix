@@ -44,6 +44,8 @@
           portableRosemary = pkgs.callPackage ./nix/package.nix {
             inherit craneLib steamclient;
             buildType = "release";
+            # Only CI opts in with --impure and a dedicated sandbox mount.
+            sccacheDir = builtins.getEnv "ROSEMARY_SCCACHE_DIR";
             sdl3 = pkgs.sdl3.overrideAttrs (old: {
               cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DSDL_DEPS_SHARED:BOOL=TRUE" ];
               # Its suite wants to open an audio device and a display, which

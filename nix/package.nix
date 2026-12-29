@@ -15,6 +15,8 @@
 , glib-networking
 , gst_all_1
 , steamclient
+, sccache
+, sccacheDir ? ""
   # "release" or "debug"; debug keeps the extra checks that catch native-guest bugs.
 , buildType ? "release"
 }:
@@ -61,6 +63,32 @@ let
     doCheck = false;
     # Keep debug info for gdb/lldb and guest symbolication in a debug build.
     dontStrip = buildType == "debug";
+  } // lib.optionalAttrs (sccacheDir != "") {
+    # sccache updates timestamps on hits, so each builder must own its files.
+    # Crane gives the dependency build a separate -deps suffix.
+    ROSEMARY_SCCACHE_DIR = sccacheDir;
+    preBuild = ''
+      export SCCACHE_DIR="$TMPDIR/sccache"
+      mkdir -p "$SCCACHE_DIR"
+      if [ -f "$ROSEMARY_SCCACHE_DIR/$pname.tar" ]; then
+        if ! tar -xf "$ROSEMARY_SCCACHE_DIR/$pname.tar" -C "$SCCACHE_DIR"; then
+          rm -rf "$SCCACHE_DIR"/*
+        fi
+      fi
+      export SCCACHE_CACHE_SIZE=1G
+      export SCCACHE_SERVER_UDS="$TMPDIR/sccache.sock"
+      export RUSTC_WRAPPER=${lib.getExe sccache}
+      "$RUSTC_WRAPPER" --start-server
+    '';
+    postBuild = ''
+      "$RUSTC_WRAPPER" --stop-server
+      tmp="$ROSEMARY_SCCACHE_DIR/$pname.tar.$$"
+      if tar -cf "$tmp" -C "$SCCACHE_DIR" .; then
+        mv -f "$tmp" "$ROSEMARY_SCCACHE_DIR/$pname.tar"
+      else
+        rm -f "$tmp"
+      fi
+    '';
   };
 
   # Third-party crates only; see workspace.nix.
