@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::ir::{
     AddressSpace, Function, GlobalVariable, InstructionKind, Module, Operand, Terminator, Type,
@@ -210,8 +210,145 @@ pub fn specialize(
     for initializer in std::mem::take(&mut module.static_initializers) {
         run_initializer(&initializer, &mut module.globals)?;
     }
+    for entry in &mut module.entries {
+        for binding in entry
+            .outputs
+            .iter_mut()
+            .map(|output| &mut output.binding)
+            .chain(entry.inputs.iter_mut().map(|input| &mut input.binding))
+        {
+            let crate::ir::StageBinding::RenderTargetGlobal { global, source } = *binding else {
+                continue;
+            };
+            let Some(var) = module.globals.get(global as usize) else {
+                return Err(error(format!(
+                    "render target index references out-of-range global {global}"
+                )));
+            };
+            match var.initializer.as_ref() {
+                Some(Operand::Integer { value, .. }) => {
+                    let index = u32::try_from(*value).map_err(|_| {
+                        error(format!(
+                            "render target index {} from constant {} is out of range",
+                            value, var.name
+                        ))
+                    })?;
+                    *binding = crate::ir::StageBinding::RenderTarget { index, source };
+                }
+                None | Some(Operand::Undef(_)) => {}
+                Some(_) => {
+                    return Err(error(format!(
+                        "render target index constant {} is not an integer",
+                        var.name
+                    )));
+                }
+            }
+        }
+        let mut substitution = Substitution::default();
+        let mut pruned = false;
+        let mut kept = Vec::with_capacity(entry.inputs.len());
+        for mut input in std::mem::take(&mut entry.inputs) {
+            let Some(cond) = input.condition else {
+                kept.push(input);
+                continue;
+            };
+            let Some(var) = module.globals.get(cond.global as usize) else {
+                return Err(error(format!(
+                    "stage input condition references out-of-range global {}",
+                    cond.global
+                )));
+            };
+            let resolved = match var.initializer.as_ref() {
+                Some(Operand::Bool(v)) => Some(*v),
+                Some(Operand::Integer { value, .. }) => Some(*value != 0),
+                None | Some(Operand::Undef(_)) => None,
+                Some(_) => {
+                    return Err(error(format!(
+                        "stage input condition constant {} is not a boolean",
+                        var.name
+                    )));
+                }
+            };
+            match resolved {
+                None => kept.push(input),
+                Some(value) if value ^ cond.negated => {
+                    input.condition = None;
+                    kept.push(input);
+                }
+                Some(_) => {
+                    if let Some(param) = module
+                        .functions
+                        .get(entry.function)
+                        .and_then(|f| f.parameters.get(input.argument as usize))
+                    {
+                        substitution.insert(param.value, zero_operand(&param.ty));
+                        pruned = true;
+                    }
+                }
+            }
+        }
+        entry.inputs = kept;
+        if pruned && let Some(function) = module.functions.get_mut(entry.function) {
+            substitution.apply(function);
+        }
+    }
     settle_gates(module);
+    validate_fragment_outputs(module)
+}
+
+fn validate_fragment_outputs(module: &Module) -> Result<(), TranslateError> {
+    const MAX_COLOR_ATTACHMENTS: u32 = 8;
+
+    for entry in &module.entries {
+        if entry.stage != crate::ir::Stage::Fragment {
+            continue;
+        }
+        let name = module
+            .functions
+            .get(entry.function)
+            .map_or("<unknown>", |function| function.name.as_str());
+        let mut locations = BTreeSet::new();
+        for output in &entry.outputs {
+            let (index, source) = match output.binding {
+                crate::ir::StageBinding::RenderTarget { index, source } => (index, source),
+                crate::ir::StageBinding::Location { location, .. } => (location, 0),
+                // Template-only entries may still need function constant values.
+                crate::ir::StageBinding::RenderTargetGlobal { .. }
+                | crate::ir::StageBinding::Builtin(_) => continue,
+            };
+            if index >= MAX_COLOR_ATTACHMENTS {
+                return Err(error(format!(
+                    "fragment entry {name} color attachment location {index} is out of range (must be less than {MAX_COLOR_ATTACHMENTS})"
+                )));
+            }
+            // An unresolved gate may remove this output during specialization.
+            if output.gate.is_none() && !locations.insert((index, source)) {
+                return Err(error(format!(
+                    "fragment entry {name} has duplicate color attachment location {index}, source {source}"
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+fn zero_operand(ty: &Type) -> Operand {
+    match ty {
+        Type::Bool => Operand::Bool(false),
+        Type::Int { .. } => Operand::Integer {
+            ty: ty.clone(),
+            value: 0,
+        },
+        Type::Float { .. } => Operand::Float {
+            ty: ty.clone(),
+            bits: 0,
+        },
+        Type::Vector { element, lanes } => Operand::Composite {
+            ty: ty.clone(),
+            elements: vec![zero_operand(element); usize::from(*lanes)],
+        },
+        _ => Operand::Undef(ty.clone()),
+    }
 }
 
 /// Drop each argument and output whose function constant is false. One whose

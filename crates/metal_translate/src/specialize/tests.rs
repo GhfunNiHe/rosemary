@@ -323,3 +323,314 @@ fn an_initializer_which_does_more_than_compute_constants_is_rejected() {
     let error = specialize(&mut module, &FunctionConstantValues::new()).unwrap_err();
     assert!(error.to_string().contains("fragment discard"), "{error}");
 }
+
+#[test]
+fn msl_color_attribute_resolves_derived_function_constant() {
+    let source = r#"
+        constant uint rp_output_remap_mask [[ function_constant(1) ]];
+        constant const uint rp_output_remap_0 = (rp_output_remap_mask >> 0) & 0xF;
+        struct Out { float4 color [[ color(rp_output_remap_0) ]]; };
+        fragment Out frag() {
+            Out o;
+            o.color = float4(1.0);
+            return o;
+        }
+    "#;
+    let parsed = crate::msl::parse_msl(source).unwrap();
+    let reflected = crate::entry_function_constants(&parsed);
+    assert_eq!(reflected.len(), 1);
+    assert_eq!(reflected[0].len(), 1);
+    assert_eq!(reflected[0][0].index, 1);
+
+    let mut values = FunctionConstantValues::new();
+    values
+        .set_index(1, crate::MTL_DATA_TYPE_UINT, &3u32.to_le_bytes())
+        .unwrap();
+    let mut target = TargetProfile::vulkan_1_3();
+    target.shader_draw_parameters = true;
+    let translated = crate::translate_msl_specialized(
+        source,
+        &[],
+        &target,
+        &crate::PassPipeline::default(),
+        &values,
+    )
+    .unwrap();
+    assert_eq!(translated.entries.len(), 1);
+    assert!(!translated.entries[0].words.is_empty());
+}
+
+fn color_source(second_attributes: &str) -> String {
+    format!(
+        r#"
+            constant uint attachment [[function_constant(1)]];
+            constant uint derived = attachment & 15;
+            constant bool enabled [[function_constant(2)]];
+            struct Out {{
+                float4 first [[color(0), index(0)]];
+                float4 second [[{second_attributes}]];
+            }};
+            fragment Out frag() {{
+                Out out;
+                out.first = float4(1.0);
+                out.second = float4(2.0);
+                return out;
+            }}
+        "#
+    )
+}
+
+fn color_module(second: &str) -> Module {
+    let source = color_source(&format!("color({second})"));
+    crate::msl::parse_msl(&source).expect("color outputs lower before specialization")
+}
+
+fn color_values(index: u32) -> FunctionConstantValues {
+    let mut values = FunctionConstantValues::new();
+    values
+        .set_index(1, MTL_DATA_TYPE_UINT, &index.to_le_bytes())
+        .unwrap();
+    values
+}
+
+#[test]
+fn dual_source_outputs_share_a_literal_or_specialized_color_location() {
+    for location in ["0", "derived"] {
+        let source = color_source(&format!("color({location}), index(1)"));
+        let mut module = crate::msl::parse_msl(&source).unwrap();
+        specialize(&mut module, &color_values(0)).unwrap();
+        assert_eq!(
+            module.entries[0].outputs[1].binding,
+            crate::ir::StageBinding::RenderTarget {
+                index: 0,
+                source: 1,
+            }
+        );
+    }
+}
+
+#[test]
+fn invalid_blend_source_is_rejected_before_location_specialization() {
+    for location in ["0", "derived"] {
+        let source = color_source(&format!("color({location}), index(2)"));
+        let error = crate::msl::parse_msl(&source).unwrap_err();
+        assert!(error.to_string().contains("blend source"), "{error}");
+    }
+}
+
+#[test]
+fn fragment_location_conflicts_with_blend_source_zero() {
+    let mut module = color_module("0");
+    module.entries[0].outputs[0].binding = crate::ir::StageBinding::Location {
+        location: 0,
+        interpolation: None,
+    };
+    let error = specialize(&mut module, &FunctionConstantValues::new()).unwrap_err();
+    assert!(error.to_string().contains("duplicate"), "{error}");
+}
+
+#[test]
+fn gated_color_output_only_conflicts_when_enabled() {
+    let source = color_source("color(0), function_constant(enabled)");
+    let mut module = crate::msl::parse_msl(&source).unwrap();
+    specialize(&mut module, &FunctionConstantValues::new()).unwrap();
+    assert!(module.entries[0].outputs[1].gate.is_some());
+
+    let mut values = FunctionConstantValues::new();
+    values.set_index(2, MTL_DATA_TYPE_BOOL, &[0]).unwrap();
+    let mut disabled = crate::msl::parse_msl(&source).unwrap();
+    specialize(&mut disabled, &values).unwrap();
+    assert_eq!(disabled.entries[0].outputs.len(), 1);
+
+    values.set_index(2, MTL_DATA_TYPE_BOOL, &[1]).unwrap();
+    let mut enabled = crate::msl::parse_msl(&source).unwrap();
+    let error = specialize(&mut enabled, &values).unwrap_err();
+    assert!(error.to_string().contains("duplicate"), "{error}");
+}
+
+#[test]
+fn duplicate_color_locations_after_specialization_are_rejected() {
+    let error = specialize(&mut color_module("derived"), &color_values(0)).unwrap_err();
+    assert_eq!(error.diagnostics[0].phase, Phase::Specialization);
+    assert!(
+        error
+            .to_string()
+            .contains("frag has duplicate color attachment location 0"),
+        "{error}"
+    );
+}
+
+#[test]
+fn out_of_range_color_locations_after_specialization_are_rejected() {
+    let error = specialize(&mut color_module("derived"), &color_values(8)).unwrap_err();
+    assert_eq!(error.diagnostics[0].phase, Phase::Specialization);
+    assert!(
+        error
+            .to_string()
+            .contains("color attachment location 8 is out of range"),
+        "{error}"
+    );
+}
+
+#[test]
+fn literal_color_locations_are_also_validated() {
+    for (index, reason) in [("0", "duplicate"), ("8", "out of range")] {
+        let error =
+            specialize(&mut color_module(index), &FunctionConstantValues::new()).unwrap_err();
+        assert_eq!(error.diagnostics[0].phase, Phase::Specialization);
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn distinct_color_locations_at_the_limit_are_accepted() {
+    let mut module = color_module("derived");
+    specialize(&mut module, &color_values(7)).unwrap();
+    assert_eq!(
+        module.entries[0].outputs[1].binding,
+        crate::ir::StageBinding::RenderTarget {
+            index: 7,
+            source: 0,
+        }
+    );
+}
+
+#[test]
+fn undefined_color_locations_are_deferred_to_entry_validation() {
+    let mut module = color_module("derived");
+    specialize(&mut module, &FunctionConstantValues::new()).unwrap();
+    assert!(matches!(
+        module.entries[0].outputs[1].binding,
+        crate::ir::StageBinding::RenderTargetGlobal { .. }
+    ));
+}
+
+#[test]
+fn color_location_validation_does_not_restrict_vertex_varyings() {
+    let mut module = color_module("8");
+    module.entries[0].stage = Stage::Vertex;
+    for output in &mut module.entries[0].outputs {
+        let crate::ir::StageBinding::RenderTarget { index, .. } = output.binding else {
+            panic!("expected a color location");
+        };
+        output.binding = crate::ir::StageBinding::Location {
+            location: index,
+            interpolation: None,
+        };
+    }
+    specialize(&mut module, &FunctionConstantValues::new()).unwrap();
+}
+
+#[test]
+fn disabled_builtin_inputs_read_as_zero_for_both_condition_polarities() {
+    for (condition, disabled) in [("flag", 0), ("!flag", 1)] {
+        let source = format!(
+            r#"
+                constant bool flag [[function_constant(0)]];
+                fragment uint frag(uint sid [[sample_id, function_constant({condition})]]) {{
+                    return sid;
+                }}
+            "#
+        );
+        let mut module = crate::msl::parse_msl(&source).unwrap();
+        let input = &module.entries[0].inputs[0];
+        assert_eq!(input.condition.unwrap().negated, condition == "!flag");
+        assert!(input.gate.is_none());
+
+        let mut values = FunctionConstantValues::new();
+        values
+            .set_index(0, MTL_DATA_TYPE_BOOL, &[disabled])
+            .unwrap();
+        specialize(&mut module, &values).unwrap();
+        let entry = &module.entries[0];
+        assert!(entry.inputs.is_empty());
+        let block = &module.functions[entry.function].blocks[0];
+        assert!(block.instructions.iter().any(|inst| matches!(
+            &inst.kind,
+            InstructionKind::Store { value, .. } if *value == Operand::u32(0)
+        )));
+    }
+}
+
+#[test]
+fn msl_conditional_builtin_parameter_compiles_with_function_constant() {
+    let source = r#"
+        constant bool has_base_vertex_instance [[ function_constant(4) ]];
+        struct Out { float4 pos [[ position ]]; };
+        vertex Out vert(
+            uint vid [[ vertex_id ]],
+            uint base [[ base_vertex, function_constant(has_base_vertex_instance) ]]
+        ) {
+            if (has_base_vertex_instance) {
+                vid = vid - base;
+            }
+            Out o;
+            o.pos = float4(float(vid), 0.0, 0.0, 1.0);
+            return o;
+        }
+    "#;
+    // Also verify reflection sees the condition even when unused in the body.
+    let attr_only = r#"
+        constant bool has_base_vertex_instance [[ function_constant(4) ]];
+        struct Out { float4 pos [[ position ]]; };
+        vertex Out vert(
+            uint vid [[ vertex_id ]],
+            uint base [[ base_vertex, function_constant(has_base_vertex_instance) ]]
+        ) {
+            Out o;
+            o.pos = float4(float(vid), 0.0, 0.0, 1.0);
+            return o;
+        }
+    "#;
+    let parsed = crate::msl::parse_msl(attr_only).unwrap();
+    let reflected = crate::entry_function_constants(&parsed);
+    assert_eq!(reflected.len(), 1);
+    assert_eq!(reflected[0].len(), 1);
+    assert_eq!(reflected[0][0].index, 4);
+
+    // Condition == false prunes BaseVertex, so a device without DrawParameters compiles cleanly.
+    let mut disabled = FunctionConstantValues::new();
+    disabled
+        .set_index(4, crate::MTL_DATA_TYPE_BOOL, &[0])
+        .unwrap();
+    let no_draw_params = TargetProfile::vulkan_1_3();
+    assert!(!no_draw_params.shader_draw_parameters);
+    let translated_disabled = crate::translate_msl_specialized(
+        source,
+        &[],
+        &no_draw_params,
+        &crate::PassPipeline::default(),
+        &disabled,
+    )
+    .unwrap();
+    assert_eq!(translated_disabled.entries.len(), 1);
+    assert!(!translated_disabled.entries[0].words.is_empty());
+
+    // Condition == true requires DrawParameters: rejected without it, accepted with it.
+    let mut enabled = FunctionConstantValues::new();
+    enabled
+        .set_index(4, crate::MTL_DATA_TYPE_BOOL, &[1])
+        .unwrap();
+    assert!(
+        crate::translate_msl_specialized(
+            source,
+            &[],
+            &no_draw_params,
+            &crate::PassPipeline::default(),
+            &enabled,
+        )
+        .is_err()
+    );
+    let mut with_draw_params = TargetProfile::vulkan_1_3();
+    with_draw_params.shader_draw_parameters = true;
+    let translated_enabled = crate::translate_msl_specialized(
+        source,
+        &[],
+        &with_draw_params,
+        &crate::PassPipeline::default(),
+        &enabled,
+    )
+    .unwrap();
+    assert_eq!(translated_enabled.entries.len(), 1);
+    assert!(!translated_enabled.entries[0].words.is_empty());
+}

@@ -375,7 +375,21 @@ pub enum StageBinding {
         index: u32,
         source: u32,
     },
+    /// A fragment colour attachment whose index comes from a program-scope
+    /// constant global, resolved to [`Self::RenderTarget`] during specialization.
+    RenderTargetGlobal {
+        global: u32,
+        source: u32,
+    },
     Builtin(Builtin),
+}
+
+/// A boolean function-constant guard on a stage input, e.g.
+/// `[[ base_vertex, function_constant(has_base_vertex_instance) ]]`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputCondition {
+    pub global: u32,
+    pub negated: bool,
 }
 
 /// One entry-point parameter delivered by the stage rather than by a resource
@@ -389,6 +403,9 @@ pub struct StageInput {
     /// stays signless, but Vulkan matches the input's signedness against the
     /// attribute's `SINT` or `UINT` format.
     pub signed: bool,
+    /// Optional function-constant guard with an optional negation; resolved
+    /// during specialization.
+    pub condition: Option<InputCondition>,
     /// The boolean global this argument exists under; see [`StageOutput`].
     pub gate: Option<u32>,
 }

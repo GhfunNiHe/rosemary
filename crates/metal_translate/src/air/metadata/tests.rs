@@ -113,6 +113,7 @@ fn decodes_a_fragment_stage_interface_from_metadata() {
             },
             name: Some("IN_Color".to_string()),
             signed: false,
+            condition: None,
         }]
     );
     let [buffer] = interface.resources.as_slice() else {
