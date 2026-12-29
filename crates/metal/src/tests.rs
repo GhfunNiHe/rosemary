@@ -1626,6 +1626,7 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
                     },
                     name: Some("position".to_string()),
                     signed: false,
+                    condition: None,
                 }],
                 outputs: vec![ir::StageOutput {
                     field: None,

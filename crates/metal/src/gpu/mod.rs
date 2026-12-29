@@ -156,6 +156,9 @@ pub struct Gpu {
     /// does: Metal's `hasUnifiedMemory`, which decides whether a managed
     /// buffer needs a copy of its own in device memory.
     pub(crate) unified_memory: bool,
+    /// Whether 32-bit-per-channel color formats support multisampled images:
+    /// Metal's `supports32BitMSAA`.
+    pub(crate) supports_32bit_msaa: bool,
     /// Whether an image in memory the driver has only just handed over reads as zeros,
     /// as Metal promises and Vulkan does not.
     fresh_images_are_zero: bool,
@@ -965,6 +968,32 @@ impl Gpu {
         #[cfg(test)]
         let unified_memory = unified_memory
             && !TEST_WITHOUT_UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Acquire);
+        let supports_32bit_msaa = [
+            vk::Format::R32_SFLOAT,
+            vk::Format::R32G32_SFLOAT,
+            vk::Format::R32G32B32A32_SFLOAT,
+            vk::Format::R32_UINT,
+            vk::Format::R32G32_UINT,
+            vk::Format::R32G32B32A32_UINT,
+            vk::Format::R32_SINT,
+            vk::Format::R32G32_SINT,
+            vk::Format::R32G32B32A32_SINT,
+        ]
+        .into_iter()
+        .all(|format| {
+            // SAFETY: the physical device belongs to this live instance.
+            unsafe {
+                instance.get_physical_device_image_format_properties(
+                    physical,
+                    format,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageCreateFlags::empty(),
+                )
+            }
+            .is_ok_and(|props| !(props.sample_counts & !vk::SampleCountFlags::TYPE_1).is_empty())
+        });
 
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut versions = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
@@ -1035,6 +1064,7 @@ impl Gpu {
             memory,
             limits: properties.limits,
             unified_memory,
+            supports_32bit_msaa,
             fresh_images_are_zero,
             memory_budget,
             layouts: Mutex::new(HashMap::new()),
