@@ -183,6 +183,12 @@ macro_rules! cbsig {
 /// As [`sig`], for a function that can run guest code; see
 /// [`FunctionAbi::reenters_guest`].
 macro_rules! rsig {
+    ([$($cb:literal),* $(,)?], $name:literal, $ret:expr $(, $arg:expr)* $(,)?) => {
+        FunctionAbi {
+            reenters_guest: true,
+            ..cbsig!([$($cb),*], $name, $ret $(, $arg)*)
+        }
+    };
     ($name:literal, $ret:expr $(, $arg:expr)* $(,)?) => {
         FunctionAbi {
             name: $name,
@@ -256,6 +262,15 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
     let date = || structure(&[I32, I8, I8, I8, I8, F64]);
     use Shape::Scalar as S;
 
+    // Swift MetadataResponse returns metadata and state in separate integer registers.
+    add(
+        &[
+            "$s7SwiftUI5ColorV13RGBColorSpaceOMa",
+            "$s7SwiftUI11ColorSchemeOMa",
+            "$s7SwiftUI17EnvironmentValuesVMa",
+        ],
+        vec![structure(&[P, U64]), S(P)],
+    );
     add(&["__sincosf_stret"], vec![structure(&[F32; 2]), S(F32)]);
     add(&["__sincos_stret"], vec![point(), S(F64)]);
     add(
@@ -440,6 +455,16 @@ fn aggregate_signatures() -> Vec<AggregateAbi> {
         &["CAFrameRateRangeMake"],
         vec![structure(&[F32; 3]), S(F32), S(F32), S(F32)],
     );
+    add(
+        &["CTFramesetterSuggestFrameSizeWithConstraints"],
+        vec![point(), S(P), S(I64), S(I64), S(P), point(), S(P)],
+    );
+    add(&["CMTimeMakeWithSeconds"], vec![cm_time(), S(F64), S(I32)]);
+    let cm_time_range = || structure(&[I64, I32, U32, I64, I64, I32, U32, I64]);
+    add(
+        &["CMTimeRangeMake"],
+        vec![cm_time_range(), cm_time(), cm_time()],
+    );
     rows
 }
 
@@ -563,6 +588,23 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("AudioComponentFindNext", P, P, P),
     sig!("AudioComponentInstanceDispose", I32, P),
     sig!("AudioComponentInstanceNew", I32, P, P),
+    cbsig!([3], "AudioComponentRegister", P, P, P, U32, P),
+    sig!("AudioFileClose", I32, P),
+    sig!("AudioFileGetProperty", I32, P, U32, P, P),
+    sig!("AudioFileGetPropertyInfo", I32, P, U32, P, P),
+    cbsig!(
+        [1, 2, 3, 4],
+        "AudioFileOpenWithCallbacks",
+        I32,
+        P,
+        P,
+        P,
+        P,
+        P,
+        U32,
+        P
+    ),
+    rsig!("AudioFileReadPacketData", I32, P, BOOL, P, P, I64, P, P),
     //
     // The render callback is installed as an `AURenderCallbackStruct`
     // property rather than as an argument, so `AudioUnitSetProperty` is an
@@ -585,6 +627,30 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `AudioUnit` takes one inside a structure - so `cbsig!` describes it and
     // the thunk is made at the seam.
     sig!("AudioQueueAllocateBuffer", I32, P, U32, P),
+    sig!(
+        "AudioQueueAllocateBufferWithPacketDescriptions",
+        I32,
+        P,
+        U32,
+        U32,
+        P
+    ),
+    sig!(
+        "AudioQueueEnqueueBufferWithParameters",
+        I32,
+        P,
+        P,
+        U32,
+        P,
+        U32,
+        U32,
+        U32,
+        P,
+        P,
+        P
+    ),
+    rsig!("AudioQueueOfflineRender", I32, P, P, P, U32),
+    sig!("AudioQueueSetOfflineRenderFormat", I32, P, P, P),
     sig!("AudioQueueDispose", I32, P, BOOL),
     sig!("AudioQueueEnqueueBuffer", I32, P, P, U32, P),
     sig!("AudioQueueFlush", I32, P),
@@ -598,7 +664,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("AudioUnitGetProperty", I32, P, U32, U32, U32, P, P),
     sig!("AudioUnitGetPropertyInfo", I32, P, U32, U32, U32, P, P),
     sig!("AudioUnitInitialize", I32, P),
-    sig!("AudioUnitRender", I32, P, P, P, U32, U32, P),
+    rsig!("AudioUnitRender", I32, P, P, P, U32, U32, P),
     sig!("AudioUnitSetProperty", I32, P, U32, U32, U32, P, U32),
     sig!("AudioUnitUninitialize", I32, P),
     //
@@ -615,6 +681,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // AudioUnit *out)` - both outputs optional.
     sig!("AUGraphNodeInfo", I32, P, I32, P, P),
     sig!("AUGraphOpen", I32, P),
+    sig!("AUGraphClose", I32, P),
+    sig!("AUGraphRemoveNode", I32, P, I32),
+    // The shim substitutes the proc inside AURenderCallbackStruct.
+    rsig!("AUGraphSetNodeInputCallback", I32, P, I32, U32, P),
     sig!("AUGraphStart", I32, P),
     sig!("AUGraphStop", I32, P),
     // `AUGraphUpdate(AUGraph, Boolean *isUpdated)`, whose second argument is an
@@ -677,6 +747,20 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CCCryptorFinal", I32, P, P, U64, P),
     sig!("CCCryptorGetOutputLength", U64, P, U64, BOOL),
     sig!("CCCryptorReset", I32, P, P),
+    sig!("CC_MD4", P, P, U32, P),
+    sig!(
+        "CCKeyDerivationPBKDF",
+        I32,
+        U32,
+        P,
+        U64,
+        P,
+        U64,
+        U32,
+        U32,
+        P,
+        U64
+    ),
     sig!("CC_MD5", P, P, U32, P),
     sig!("CC_MD5_Final", I32, P, P),
     sig!("CC_MD5_Init", I32, P),
@@ -717,6 +801,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFArrayRemoveAllValues", V, P),
     sig!("CFArrayExchangeValuesAtIndices", V, P, I64, I64),
     cbsig!([3], "CFArraySortValues", V, P, I64, I64, P, P),
+    cbsig!([4], "CFArrayBSearchValues", I64, P, I64, I64, P, P, P),
+    // `CFIndex CFArrayGetFirstIndexOfValue(CFArrayRef, CFRange, const void *)`,
+    // with the range flattened.
+    sig!("CFArrayGetFirstIndexOfValue", I64, P, I64, I64, P),
     sig!("CFArrayGetCount", I64, P),
     sig!("CFArrayGetTypeID", U64),
     sig!("CFArrayGetValueAtIndex", P, P, I64),
@@ -726,6 +814,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // inside the mirror rather than `rosemary`'s.
     sig!("CFBundleCopyExecutableURL", P, P),
     sig!("CFBundleCopyPrivateFrameworksURL", P, P),
+    sig!("CFBundleCopySharedSupportURL", P, P),
     sig!("CFBundleCopyBundleLocalizations", P, P),
     sig!("CFBundleCopyPreferredLocalizationsFromArray", P, P),
     sig!("CFBundleCopyLocalizationsForPreferences", P, P, P),
@@ -753,6 +842,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // process-wide constant. A guest branching on `CFGetTypeID(x) ==
     // CFStringGetTypeID()` works only while both come from the host's own.
     sig!("CFBagGetTypeID", U64),
+    sig!("CFBagCreateMutable", P, P, I64, P),
+    sig!("CFBagAddValue", V, P, P),
+    sig!("CFBagContainsValue", BOOL, P, P),
+    sig!("CFBagRemoveValue", V, P, P),
+    sig!("CFBagRemoveAllValues", V, P),
+    sig!("CFBagGetCount", I64, P),
+    sig!("CFBagGetCountOfValue", I64, P, P),
+    sig!("CFBagGetValue", P, P, P),
     sig!("CFBooleanGetTypeID", U64),
     sig!("CFDateGetTypeID", U64),
     sig!("CFNullGetTypeID", U64),
@@ -790,6 +887,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFBooleanGetValue", BOOL, P),
     sig!("CFDateCreate", P, P, F64),
     sig!("CFDateGetAbsoluteTime", F64, P),
+    sig!("CFDateGetTimeIntervalSinceDate", F64, P, P),
     sig!("CFAllocatorGetDefault", P),
     sig!("CFAllocatorGetTypeID", U64),
     // `CFDataRef CFDataCreate(CFAllocatorRef, const UInt8 *, CFIndex)` - the
@@ -808,21 +906,24 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFDataReplaceBytes", V, P, I64, I64, P, I64),
     sig!("CFDataGetLength", I64, P),
     sig!("CFDataGetTypeID", U64),
-    sig!("CFDictionaryAddValue", V, P, P, P),
-    cbsig!([1], "CFDictionaryApplyFunction", V, P, P, P),
-    sig!("CFDictionaryContainsKey", BOOL, P, P),
+    // Even a lookup can run the dictionary's stored hash and equality callbacks.
+    rsig!("CFDictionaryAddValue", V, P, P, P),
+    rsig!([1], "CFDictionaryApplyFunction", V, P, P, P),
+    rsig!("CFDictionaryContainsKey", BOOL, P, P),
+    rsig!("CFDictionaryContainsValue", BOOL, P, P),
     sig!("CFDictionaryGetCount", I64, P),
     sig!("CFDictionaryCreate", P, P, P, P, I64, P, P),
     sig!("CFDictionaryCreateMutable", P, P, I64, P, P),
-    sig!("CFDictionaryCreateCopy", P, P, P),
-    sig!("CFDictionaryCreateMutableCopy", P, P, I64, P),
-    sig!("CFDictionaryGetCountOfKey", I64, P, P),
+    rsig!("CFDictionaryCreateCopy", P, P, P),
+    rsig!("CFDictionaryCreateMutableCopy", P, P, I64, P),
+    rsig!("CFDictionaryGetCountOfKey", I64, P, P),
     sig!("CFDictionaryGetTypeID", U64),
-    sig!("CFDictionaryGetValue", P, P, P),
-    sig!("CFDictionaryGetValueIfPresent", BOOL, P, P, P),
-    sig!("CFDictionarySetValue", V, P, P, P),
-    sig!("CFDictionaryReplaceValue", V, P, P, P),
-    sig!("CFEqual", BOOL, P, P),
+    rsig!("CFDictionaryGetValue", P, P, P),
+    rsig!("CFDictionaryGetValueIfPresent", BOOL, P, P, P),
+    rsig!("CFDictionarySetValue", V, P, P, P),
+    rsig!("CFDictionaryRemoveValue", V, P, P),
+    rsig!("CFDictionaryReplaceValue", V, P, P, P),
+    rsig!("CFEqual", BOOL, P, P),
     sig!("CFGetTypeID", U64, P),
     sig!("CFHTTPAuthenticationCopyMethod", P, P),
     sig!("CFHTTPAuthenticationCopyRealm", P, P),
@@ -843,6 +944,20 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFLocaleCopyAvailableLocaleIdentifiers", P),
     sig!("CFLocaleGetIdentifier", P, P),
     sig!("CFLocaleGetValue", P, P, P),
+    sig!("CFLocaleCreate", P, P, P),
+    sig!("CFLocaleGetWindowsLocaleCodeFromLocaleIdentifier", U32, P),
+    sig!(
+        "CFLocaleCreateLocaleIdentifierFromWindowsLocaleCode",
+        P,
+        P,
+        U32
+    ),
+    sig!("CFStringTokenizerGetTypeID", U64),
+    sig!("CFStringTokenizerCreate", P, P, P, I64, I64, U64, P),
+    sig!("CFStringTokenizerSetString", V, P, P, I64, I64),
+    sig!("CFStringTokenizerGoToTokenAtIndex", U64, P, I64),
+    sig!("CFStringTokenizerAdvanceToNextToken", U64, P),
+    sig!("CFStringTokenizerCopyBestStringLanguage", P, P, I64, I64),
     sig!("CFNetworkCopySystemProxySettings", P),
     //
     // The callback is argument two and the host calls it on whatever thread
@@ -863,14 +978,16 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFNotificationCenterGetDistributedCenter", P),
     sig!("CFNotificationCenterGetLocalCenter", P),
     sig!("notify_post", U32, P),
+    // Releasing the last handler can synchronously run its dispose helper.
+    rsig!("notify_cancel", U32, I32),
     sig!("notify_register_check", U32, P, P),
+    // The block shim thunks the handler before its copy helper can run.
+    rsig!("notify_register_dispatch", U32, P, P, P, P),
     sig!("notify_register_plain", U32, P, P),
-    sig!("notify_register_dispatch", U32, P, P, P, P),
     sig!("notify_register_signal", U32, P, I32, P),
     sig!("notify_register_mach_port", U32, P, P, I32, P),
     sig!("notify_register_file_descriptor", U32, P, P, I32, P),
     sig!("notify_check", U32, I32, P),
-    sig!("notify_cancel", U32, I32),
     sig!("notify_get_state", U32, I32, P),
     sig!("notify_set_state", U32, I32, U64),
     sig!("notify_monitor_file", U32, I32, P, I32),
@@ -885,8 +1002,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("MTLRemoveDeviceObserver", V, P),
     sig!("MTLCopyAllDevicesWithObserver", P, P, P),
     sig!("CTFontCopyVariationAxesInternal", P, P),
-    sig!("CTFontDescriptorCopyAttributes", P, P),
-    sig!("CTFontDescriptorCopyLocalizedAttribute", P, P, P, P),
     sig!("CTFontDescriptorGetTypeID", I64),
     sig!("CTFontDescriptorIsSystemUIFont", I32, P),
     sig!(
@@ -955,7 +1070,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     ),
     sig!("AXUIElementSetAttributeValue", I32, P, P, P),
     sig!("AXUIElementPerformAction", I32, P, P),
-    sig!("AXObserverCreateWithInfoCallback", I32, I32, P, P),
+    cbsig!([1], "AXObserverCreateWithInfoCallback", I32, I32, P, P),
     sig!("AXObserverAddNotification", I32, P, P, P, P),
     sig!("AXObserverGetRunLoopSource", P, P),
     sig!("SetApplicationIsDaemon", I32, U8),
@@ -1002,7 +1117,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("responsibility_get_pid_responsible_for_pid", I32, I32),
     sig!("_dirhelper", P, I32, P, U64),
     sig!("getmntinfo_r_np", I32, P, I32),
-    sig!("SecKeychainAddCallback", I32, P, U32, P),
+    cbsig!([0], "SecKeychainAddCallback", I32, P, U32, P),
     sig!("SecKeychainCopyDefault", I32, P),
     sig!("SecKeychainGetStatus", I32, P, P),
     sig!("SecKeychainItemCopyKeychain", I32, P, P),
@@ -1028,9 +1143,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SecAccessControlCreateWithFlags", P, P, P, U64, P),
     sig!("SecAccessCopyACLList", I32, P, P),
     sig!("SecAccessCreate", I32, P, P, P),
-    sig!("SecCertificateGetTypeID", U64),
     sig!("SecPolicyGetTypeID", U64),
-    sig!("SecTrustCopyCertificateChain", P, P),
     sig!("SecCodeCopyGuestWithAttributes", I32, P, P, U32, P),
     sig!("SecCodeCopySigningInformation", I32, P, U32, P),
     sig!("SecCodeSignerCreate", I32, P, U32, P),
@@ -1117,7 +1230,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("IOPMCopyCPUPowerStatus", I32, P),
     sig!("IORegistryEntryGetName", I32, U32, P),
     sig!("IOServiceClose", I32, U32),
-    sig!("IOServiceOpen", I32, U32, U32, U32, P),
     cbsig!(
         [3],
         "IOServiceAddInterestNotification",
@@ -1147,6 +1259,35 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFNumberGetTypeID", U64),
     // `Boolean` is an `unsigned char`, not an `int`.
     sig!("CFNumberGetValue", U8, P, I64, P),
+    // Number formatters are toll-free bridged with `NSNumberFormatter`, so
+    // these are implemented by the Foundation crate and called from C too.
+    sig!("CFNumberFormatterGetTypeID", U64),
+    rsig!("CFNumberFormatterCreate", P, P, P, I64),
+    // Bridged property and conversion calls can invoke guest Objective-C methods.
+    rsig!("CFNumberFormatterCopyProperty", P, P, P),
+    rsig!("CFNumberFormatterSetProperty", V, P, P, P),
+    rsig!("CFNumberFormatterCreateStringWithNumber", P, P, P, P),
+    rsig!("CFNumberFormatterCreateStringWithValue", P, P, P, I64, P),
+    rsig!(
+        "CFNumberFormatterCreateNumberFromString",
+        P,
+        P,
+        P,
+        P,
+        P,
+        U64
+    ),
+    rsig!("CFNumberFormatterGetValueFromString", BOOL, P, P, P, I64, P),
+    // The date formatter and calendar C interfaces are exported by Foundation
+    // for the same reason the number formatter is.
+    sig!("CFDateFormatterCreate", P, P, P, I64, I64),
+    sig!("CFDateFormatterGetFormat", P, P),
+    sig!("CFDateFormatterCreateStringWithDate", P, P, P, P),
+    sig!("CFDateFormatterCreateStringWithAbsoluteTime", P, P, P, F64),
+    sig!("CFDateFormatterSetFormat", V, P, P),
+    sig!("CFDateFormatterCopyProperty", P, P, P),
+    sig!("CFCalendarCopyCurrent", P),
+    sig!("CFLocaleCopyDisplayNameForPropertyValue", P, P, P, P),
     //
     // The two `GetApp*Value` forms take a `Boolean *keyExistsAndHasValidFormat`
     // out-parameter, which the guest may pass as null and which the host writes
@@ -1164,10 +1305,16 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFPreferencesGetAppBooleanValue", U8, P, P, P),
     sig!("CFPreferencesGetAppIntegerValue", I64, P, P, P),
     sig!("CFPreferencesAppValueIsForced", U8, P, P),
+    sig!("CFPreferencesSetAppValue", V, P, P, P),
+    sig!("CFPreferencesSetValue", V, P, P, P, P, P),
+    sig!("CFPreferencesAppSynchronize", U8, P),
     sig!("CFReadStreamCopyError", P, P),
     sig!("CFReadStreamCopyProperty", P, P, P),
     sig!("CFReadStreamCreateForHTTPRequest", P, P, P),
     sig!("CFReadStreamCreateForStreamedHTTPRequest", P, P, P, P),
+    sig!("CFReadStreamCreateWithFile", P, P, P),
+    sig!("CFReadStreamClose", V, P),
+    sig!("CFPropertyListCreateWithStream", P, P, P, I64, U64, P, P),
     sig!("CFReadStreamHasBytesAvailable", U8, P),
     sig!("CFReadStreamOpen", U8, P),
     // The client callback is guest code the host calls back on the run loop;
@@ -1176,7 +1323,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // conventionally leaves null.
     cbsig!([2], "CFReadStreamSetClient", U8, P, U64, P, P),
     sig!("CFReadStreamSetProperty", U8, P, P, P),
-    sig!("CFRelease", V, P),
+    rsig!("CFRelease", V, P),
     sig!("CFRetain", P, P),
     sig!("CFLocaleGetSystem", P),
     sig!("CFRunLoopAddObserver", V, P, P, P),
@@ -1187,11 +1334,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFRunLoopGetMain", P),
     sig!("CFRunLoopGetNextTimerFireDate", F64, P, P),
     // `void CFRunLoopRun(void)` - no parameters.
-    sig!("CFRunLoopRun", V),
+    rsig!("CFRunLoopRun", V),
     // `CFTimeInterval` is a `double`, so this is the first entry in the table
     // whose second argument is floating-point while its first and third are not
     // - exactly the shape the two independent register counters exist for.
-    sig!("CFRunLoopRunInMode", I32, P, F64, U8),
+    rsig!("CFRunLoopRunInMode", I32, P, F64, U8),
     sig!("CFRunLoopSourceSignal", V, P),
     sig!("CFRunLoopSourceInvalidate", V, P),
     sig!("CFRunLoopSourceIsValid", U8, P),
@@ -1285,11 +1432,16 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `void CFArrayGetValues(CFArrayRef, CFRange, const void **)`, flattened.
     sig!("CFArrayGetValues", V, P, I64, I64, P),
     sig!("CFStringConvertEncodingToIANACharSetName", P, U32),
+    sig!("CFStringConvertEncodingToWindowsCodepage", U32, U32),
     sig!("CFStringConvertEncodingToNSStringEncoding", U64, U32),
     sig!("CFPropertyListCreateDeepCopy", P, P, P, U64),
+    sig!("CFBundleCopyBuiltInPlugInsURL", P, P),
     sig!("CFBundleCopyInfoDictionaryInDirectory", P, P),
     sig!("CFBundleCopyInfoDictionaryForURL", P, P),
+    sig!("CFBundleGetPackageInfo", V, P, P, P),
     sig!("CFBundleGetPackageInfoInDirectory", U8, P, P, P),
+    sig!("CFBundleCopyExecutableArchitectures", P, P),
+    sig!("CFBundleCopyExecutableArchitecturesForURL", P, P),
     sig!("CFBundleIsArchitectureLoadable", U8, I32),
     sig!("CFStringConvertIANACharSetNameToEncoding", U32, P),
     sig!("CFStringConvertNSStringEncodingToEncoding", U32, U64),
@@ -1297,6 +1449,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFStringCreateWithCharacters", P, P, P, I64),
     sig!("CFStringCreateWithCharactersNoCopy", P, P, P, I64, P),
     sig!("CFStringCreateWithCString", P, P, P, U32),
+    sig!("CFStringCreateWithPascalString", P, P, P, U32),
+    vsig!("CFStringCreateWithFormat", P, P, P, P),
+    sig!("CFStringCreateWithFormatAndArguments", P, P, P, P, P),
     // `CFStringRef CFStringCreateWithBytes(CFAllocatorRef, const UInt8 *bytes,
     // CFIndex numBytes, CFStringEncoding, Boolean isExternalRepresentation)`.
     sig!("CFStringCreateWithBytes", P, P, P, I64, U32, BOOL),
@@ -1305,6 +1460,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // AMD64 and AAPCS64 agree on passing one in two consecutive integer
     // registers.
     sig!("CFStringGetBytes", I64, P, I64, I64, U32, U8, U8, P, I64, P),
+    sig!("CFStringCreateFromExternalRepresentation", P, P, P, U32),
     sig!("CFStringCreateExternalRepresentation", P, P, P, U32, U8),
     // A `UniChar` is a `UInt16`.
     sig!("CFStringGetCharacterAtIndex", U16, P, I64),
@@ -1333,8 +1489,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFStringGetIntValue", I32, P),
     sig!("CFStringGetDoubleValue", F64, P),
     sig!("CFStringAppend", V, P, P),
+    vsig!("CFStringAppendFormat", V, P, P, P),
+    sig!("CFStringAppendFormatAndArguments", V, P, P, P, P),
     sig!("CFStringInsert", V, P, I64, P),
     sig!("CFStringDelete", V, P, I64, I64),
+    sig!("CFStringTrim", V, P, P),
+    sig!("CFStringTrimWhitespace", V, P),
     // `CFRange` by value, flattened, as `CFStringGetBytes` settled.
     sig!("CFStringReplace", V, P, I64, I64, P),
     sig!("CFStringReplaceAll", V, P, P),
@@ -1386,6 +1546,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFURLCopyAbsoluteURL", P, P),
     sig!("CFURLCopyPath", P, P),
     sig!("CFURLCopyLastPathComponent", P, P),
+    sig!("CFURLCopyPathExtension", P, P),
+    sig!("CFURLCreateFileReferenceURL", P, P, P, P),
     sig!("CFURLCopyScheme", P, P),
     sig!("CFURLCopyHostName", P, P),
     sig!("CFURLGetPortNumber", I32, P),
@@ -1416,6 +1578,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFURLCreateCopyDeletingPathExtension", P, P, P),
     sig!("CFURLGetFileSystemRepresentation", U8, P, U8, P, I64),
     sig!("CFUUIDCreate", P, P),
+    sig!("CFUUIDCreateFromString", P, P, P),
     sig!("CFUUIDCreateString", P, P, P),
     //
     // Everything SDL3's Cocoa backend asks about a screen: which displays
@@ -1466,8 +1629,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGGradientCreateWithColors", P, P, P, P),
     sig!("CGGradientRelease", V, P),
     sig!("CGGradientRetain", P, P),
-    sig!("CTLineGetGlyphRuns", P, P),
-    sig!("CTRunGetGlyphCount", I64, P),
     sig!("sandbox_init", I32, P, U64, P),
     sig!("sandbox_init_with_parameters", I32, P, U64, P, P),
     sig!("sandbox_free_error", V, P),
@@ -2090,6 +2251,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     ),
     sig!("IOServiceGetMatchingServices", I32, U32, P, P),
     sig!("IOServiceMatching", P, P),
+    sig!("IOServiceOpen", I32, U32, U32, U32, P),
+    sig!("IOHIDGetAccelerationWithKey", I32, U32, P, P),
+    sig!("IOHIDSetAccelerationWithKey", I32, U32, P, F64),
+    sig!("KextManagerCreateURLForBundleIdentifier", P, P, P),
     sig!("KextManagerCopyLoadedKextInfo", P, P, P),
     sig!("clGetPlatformIDs", I32, U32, P, P),
     sig!("clGetPlatformInfo", I32, P, U32, U64, P, P),
@@ -2151,26 +2316,73 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `OSStatus TECGetTextEncodingFromInternetName(TextEncoding *,
     // ConstStr255Param)`.
     sig!("TECGetTextEncodingFromInternetName", I32, P, P),
+    sig!("TECGetTextEncodingInternetName", I32, U32, P),
     sig!("TECCreateConverter", I32, P, U32, U32),
     sig!("TECDisposeConverter", I32, P),
     sig!("TECClearConverterContextInfo", I32, P),
     // `OSStatus TECConvertText(TECObjectRef, const UInt8 *, ByteCount,
     // ByteCount *, UInt8 *, ByteCount, ByteCount *)`.
     sig!("TECConvertText", I32, P, P, U64, P, P, U64, P),
+    sig!("TECFlushText", I32, P, P, U64, P),
+    sig!("TECCountAvailableSniffers", I32, P),
+    sig!("TECGetAvailableSniffers", I32, P, U64, P),
+    sig!("TECCreateSniffer", I32, P, P, U64),
+    sig!("TECDisposeSniffer", I32, P),
+    sig!(
+        "TECSniffTextEncoding",
+        I32,
+        P,
+        P,
+        U64,
+        P,
+        U64,
+        P,
+        U64,
+        P,
+        U64
+    ),
     sig!("UCCreateCollator", I32, P, U32, U32, P),
     sig!("UCDisposeCollator", I32, P),
     sig!("UCCompareText", I32, P, P, U64, P, U64, P, P),
     sig!("UCGetCollationKey", I32, P, P, U64, U64, P, P),
     sig!("UCCompareCollationKeys", I32, P, U64, P, U64, P, P),
+    sig!("UCConvertCFAbsoluteTimeToUTCDateTime", I32, F64, P),
+    sig!("UCConvertUTCDateTimeToCFAbsoluteTime", I32, P, P),
+    sig!("UCConvertCFAbsoluteTimeToLongDateTime", I32, F64, P),
+    sig!("UCConvertLongDateTimeToCFAbsoluteTime", I32, I64, P),
     // The handler is a guest function the Apple Event Manager calls when an
     // event arrives, so it crosses as a thunk; removal names the same one.
     cbsig!([2], "AEInstallEventHandler", I16, U32, U32, P, P, U8),
     cbsig!([2], "AERemoveEventHandler", I16, U32, U32, P, U8),
+    cbsig!([1], "AEInstallSpecialHandler", I16, U32, P, U8),
+    cbsig!([1], "AERemoveSpecialHandler", I16, U32, P, U8),
+    sig!("AEGetSpecialHandler", I16, U32, P, U8),
+    sig!("AEInitializeDesc", V, P),
+    sig!("AECheckIsRecord", BOOL, P),
     sig!("AECreateDesc", I16, U32, P, I64, P),
     sig!("AEDisposeDesc", I16, P),
-    sig!("AESendMessage", I32, P, P, I32, I64),
+    sig!("AEDuplicateDesc", I16, P, P),
+    sig!("AECoerceDesc", I16, P, U32, P),
+    sig!("AECreateList", I16, P, I64, U8, P),
+    sig!("AECreateAppleEvent", I16, U32, U32, P, I16, I32, P),
+    sig!("AECountItems", I16, P, P),
+    sig!("AEPutDesc", I16, P, I64, P),
+    sig!("AEPutPtr", I16, P, I64, U32, P, I64),
+    sig!("AEGetNthDesc", I16, P, I64, U32, P, P),
+    sig!("AEGetNthPtr", I16, P, I64, U32, P, P, P, I64, P),
+    sig!("AEPutParamDesc", I16, P, U32, P),
+    sig!("AEPutParamPtr", I16, P, U32, U32, P, I64),
+    sig!("AEGetParamDesc", I16, P, U32, U32, P),
+    sig!("AEGetParamPtr", I16, P, U32, U32, P, P, I64, P),
+    sig!("AEDeleteParam", I16, P, U32),
+    sig!("AESizeOfParam", I16, P, U32, P, P),
+    sig!("AEGetAttributeDesc", I16, P, U32, U32, P),
+    sig!("AEGetAttributePtr", I16, P, U32, U32, P, P, I64, P),
     sig!("AEGetDescDataSize", I64, P),
     sig!("AEGetDescData", I16, P, P, I64),
+    sig!("AEObjectInit", I16),
+    sig!("AESendMessage", I32, P, P, I32, I64),
+    sig!("CreateObjSpecifier", I16, U32, P, U32, P, U8, P),
     // `OSStatus FSPathMakeRef(const UInt8 *, FSRef *, Boolean *)`, and the
     // reverse - `OSStatus FSRefMakePath(const FSRef *, UInt8 *, UInt32)`.
     sig!("FSPathMakeRef", I32, P, P, P),
@@ -2181,6 +2393,13 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // FSCatalogInfo *, HFSUniStr255 *, FSSpec *, FSRef *)`.
     sig!("FSGetCatalogInfo", I32, P, U32, P, P, P, P),
     sig!("FSCreateFileUnicode", I32, P, U64, P, U32, P, P, P),
+    sig!("FSCreateDirectoryUnicode", I16, P, U64, P, U32, P, P, P, P),
+    sig!("FSMakeFSRefUnicode", I16, P, U64, P, U32, P),
+    sig!("FSRenameUnicode", I16, P, U64, P, U32, P),
+    sig!("FSMoveObjectToTrashSync", I32, P, P, U32),
+    sig!("FSOpenFork", I16, P, U64, P, U8, P),
+    sig!("FSWriteFork", I16, I16, U16, I64, U64, P, P),
+    sig!("FSCloseFork", I16, I16),
     sig!("FSCompareFSRefs", I32, P, P),
     sig!("FSExchangeObjects", I32, P, P),
     sig!("FSIsAliasFile", I32, P, P, P),
@@ -2194,6 +2413,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("MPCurrentTaskID", P),
     sig!("MPTaskIsPreemptive", U8, P),
     sig!("CSCopyMachineName", P),
+    sig!("CSIdentityGetUUID", P, P),
+    sig!("CSIdentityQueryCopyResults", P, P),
+    sig!("CSIdentityQueryCreateForCurrentUser", P, P),
+    sig!("CSIdentityQueryExecute", BOOL, P, U64, P),
     sig!("GetCurrentProcess", I32, P),
     sig!("GetFrontProcess", I32, P),
     sig!("GetProcessBundleLocation", I32, P, P),
@@ -2228,6 +2451,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // high-level `TextToUnicodeInfo`/`UnicodeToTextInfo` objects, both beside
     // the `TEC*` converter in `coreservices::textencoding`.
     sig!("GetTextEncodingBase", U32, U32),
+    sig!("GetTextEncodingVariant", U32, U32),
+    sig!("GetTextEncodingFormat", U32, U32),
     sig!("CharacterByteType", I16, P, I16, I16),
     sig!("NumToString", V, I64, P),
     sig!("GetScriptManagerVariable", I64, I16),
@@ -2282,9 +2507,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `NSLog` takes an `NSString` format, not a C one, so even the rendering
     // path the `printf` family uses needs a conversion first.
     vsig!("NSLog", V, P),
+    sig!("NSLogv", V, P, P),
     // Shimmed, and listed for the reason `NSLog` is. The format is the *second*
     // argument, so the entry names five pointers before the tail.
     vsig!("NSRunAlertPanel", I64, P, P, P, P, P),
+    vsig!("NSRunInformationalAlertPanel", I64, P, P, P, P, P),
     sig!("NSHomeDirectory", P),
     sig!("NSHomeDirectoryForUser", P, P),
     sig!("NSUserName", P),
@@ -2315,6 +2542,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("OSAtomicCompareAndSwapIntBarrier", BOOL, I32, I32, P),
     sig!("OSAtomicCompareAndSwapPtr", BOOL, P, P, P),
     sig!("OSAtomicCompareAndSwapPtrBarrier", BOOL, P, P, P),
+    sig!("OSAtomicDecrement32Barrier", I32, P),
+    sig!("OSAtomicDequeue", P, P, U64),
+    sig!("OSAtomicEnqueue", V, P, P, U64),
+    sig!("OSAtomicIncrement32Barrier", I32, P),
     sig!("OSMemoryBarrier", V),
     // `OSSpinLock` is a bare `int32_t` the guest allocates itself, and the
     // host's implementation operates on it in place - the same arrangement as
@@ -2345,9 +2576,126 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SecItemCopyMatching", I32, P, P),
     sig!("SecItemDelete", I32, P),
     sig!("SecItemUpdate", I32, P, P),
+    sig!("CSSM_Terminate", I32),
     sig!("SecCertificateCreateWithData", P, P, P),
-    sig!("SecCertificateCopySubjectSummary", P, P),
     sig!("SecPolicyCreateBasicX509", P),
+    sig!(
+        "CSSM_ModuleAttach",
+        I32,
+        P,
+        P,
+        P,
+        U32,
+        U32,
+        U32,
+        U32,
+        P,
+        U32,
+        P,
+        P
+    ),
+    // The rest of `security::cssm`'s exports, reconciled against Apple's
+    // `OSX/libsecurity_cssm/lib/cssmapi.h` and `oidsalg.c`.
+    sig!("CSSM_Init", I32, P, U32, P, U32, P, P),
+    cbsig!([2], "CSSM_ModuleLoad", I32, P, U32, P, P),
+    cbsig!([1], "CSSM_ModuleUnload", I32, P, P, P),
+    sig!("CSSM_ModuleDetach", I32, U64),
+    sig!("CSSM_GetAPIMemoryFunctions", I32, U64, P),
+    sig!("CSSM_CSP_CreateDigestContext", I32, U64, U32, P),
+    sig!(
+        "CSSM_CSP_CreateSymmetricContext",
+        I32,
+        U64,
+        U32,
+        U32,
+        P,
+        P,
+        P,
+        U32,
+        P,
+        P
+    ),
+    sig!(
+        "CSSM_CSP_CreateAsymmetricContext",
+        I32,
+        U64,
+        U32,
+        P,
+        P,
+        U32,
+        P
+    ),
+    sig!("CSSM_CSP_CreateSignatureContext", I32, U64, U32, P, P, P),
+    sig!(
+        "CSSM_CSP_CreateKeyGenContext",
+        I32,
+        U64,
+        U32,
+        U32,
+        P,
+        P,
+        P,
+        P,
+        P,
+        P
+    ),
+    sig!("CSSM_DigestDataInit", I32, U64),
+    sig!("CSSM_DigestDataUpdate", I32, U64, P, U32),
+    sig!("CSSM_DigestDataFinal", I32, U64, P),
+    sig!("CSSM_DigestData", I32, U64, P, U32, P),
+    sig!("CSSM_DeleteContext", I32, U64),
+    sig!("CSSM_EncryptData", I32, U64, P, U32, P, U32, P, P),
+    sig!("CSSM_DecryptData", I32, U64, P, U32, P, U32, P, P),
+    sig!("CSSM_SignData", I32, U64, P, U32, U32, P),
+    sig!("CSSM_VerifyData", I32, U64, P, U32, U32, P),
+    sig!("CSSM_GenerateKey", I32, U64, U32, U32, P, P, P),
+    sig!("CSSM_FreeKey", I32, U64, P, P, I32),
+    sig!("CSSM_WrapKey", I32, U64, P, P, P, P),
+    sig!("CSSM_UnwrapKey", I32, U64, P, P, U32, U32, P, P, P, P),
+    sig!("cssmAlgToOid", P, U32),
+    sig!("cssmOidToAlg", BOOL, P, P),
+    // Host allocator callbacks returned to guests by `CSSM_GetAPIMemoryFunctions`
+    // and registered via `dyld::describe_host_function`.
+    sig!("rosemary_cssm_malloc", P, U64, P),
+    sig!("rosemary_cssm_free", V, P, P),
+    sig!("rosemary_cssm_realloc", P, P, U64, P),
+    sig!("rosemary_cssm_calloc", P, U64, U64, P),
+    sig!("SecCertificateCopyCommonName", I32, P, P),
+    sig!("SecCertificateCopyLongDescription", P, P, P, P),
+    sig!("SecTrustCopyPublicKey", P, P),
+    sig!("SecPKCS12Import", I32, P, P, P),
+    sig!("SSLContextGetTypeID", U64),
+    sig!("SSLCreateContext", P, P, I32, I32),
+    cbsig!([1, 2], "SSLSetIOFuncs", I32, P, P, P),
+    sig!("SSLSetConnection", I32, P, P),
+    sig!("SSLGetConnection", I32, P, P),
+    sig!("SSLSetSessionOption", I32, P, I32, U8),
+    sig!("SSLGetSessionOption", I32, P, I32, P),
+    sig!("SSLSetProtocolVersionMin", I32, P, I32),
+    sig!("SSLSetProtocolVersionMax", I32, P, I32),
+    sig!("SSLGetProtocolVersionMin", I32, P, P),
+    sig!("SSLGetProtocolVersionMax", I32, P, P),
+    sig!("SSLSetPeerDomainName", I32, P, P, U64),
+    sig!("SSLSetPeerID", I32, P, P, U64),
+    sig!("SSLSetALPNProtocols", I32, P, P),
+    sig!("SSLCopyALPNProtocols", I32, P, P),
+    sig!("SSLGetNumberSupportedCiphers", I32, P, P),
+    sig!("SSLGetSupportedCiphers", I32, P, P, P),
+    sig!("SSLGetEnabledCiphers", I32, P, P, P),
+    sig!("SSLSetEnabledCiphers", I32, P, P, U64),
+    sig!("SSLSetDiffieHellmanParams", I32, P, P, U64),
+    sig!("SSLSetClientSideAuthenticate", I32, P, I32),
+    sig!("SSLSetCertificate", I32, P, P),
+    rsig!("SSLHandshake", I32, P),
+    rsig!("SSLRead", I32, P, P, U64, P),
+    rsig!("SSLWrite", I32, P, P, U64, P),
+    rsig!("SSLClose", I32, P),
+    sig!("SSLGetSessionState", I32, P, P),
+    sig!("SSLGetBufferedReadSize", I32, P, P),
+    sig!("SSLGetNegotiatedCipher", I32, P, P),
+    sig!("SSLGetNegotiatedProtocolVersion", I32, P, P),
+    sig!("SSLCopyPeerTrust", I32, P, P),
+    sig!("SecTrustCopyCertificateChain", P, P),
     sig!("SecPolicyCreateSSL", P, BOOL, P),
     sig!("SecTrustCreateWithCertificates", I32, P, P, P),
     sig!("SecTrustSetOptions", I32, P, U32),
@@ -2386,16 +2734,35 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // Unity's networking asks the system for its trust anchors before it
     // validates anything, and copies each certificate's DER out to hand to
     // whichever TLS implementation it was built against.
+    sig!("SecCertificateAddToKeychain", I32, P, P),
     sig!("SecCertificateCopyData", P, P),
+    sig!("SecCertificateCopyKey", P, P),
+    sig!("SecCertificateCopyNormalizedIssuerContent", P, P),
+    sig!("SecCertificateCopyNormalizedIssuerSequence", P, P),
+    sig!("SecCertificateCopyPublicKey", I32, P, P),
+    sig!("SecCertificateCopySerialNumber", P, P, P),
+    sig!("SecCertificateCopySerialNumberData", P, P, P),
+    sig!("SecCertificateCopySubjectSummary", P, P),
+    sig!("SecCertificateCopyValues", P, P, P, P),
     sig!("SecCertificateGetData", I32, P, P),
+    sig!("SecCertificateGetTypeID", U64),
     sig!("SecKeychainItemCopyContent", I32, P, P, P, P, P),
     sig!("SecKeychainItemFreeContent", I32, P, P),
     sig!("SecKeychainOpen", I32, P, P),
     sig!("SecKeychainSearchCopyNext", I32, P, P),
     sig!("SecKeychainSearchCreateFromAttributes", I32, P, U32, P, P),
     sig!("SecTrustCopyAnchorCertificates", I32, P),
+    sig!("SecTrustCopyExceptions", P, P),
+    sig!("SecTrustCopyResult", P, P),
+    sig!("SecTrustGetResult", I32, P, P, P, P),
+    sig!("SecTrustGetTrustResult", I32, P, P),
+    sig!("SecTrustGetTypeID", U64),
+    sig!("SecTrustSetExceptions", BOOL, P, P),
+    sig!("SecTrustSetNetworkFetchAllowed", I32, P, U8),
     sig!("SecTrustSettingsCopyCertificates", I32, U32, P),
     sig!("SecTrustSettingsCopyTrustSettings", I32, P, U32, P),
+    sig!("SecTrustedApplicationCreateFromPath", I32, P, P),
+    sig!("SecTrustedApplicationCreateFromRequirement", I32, P, P, P),
     sig!("SecPolicyCopyProperties", P, P),
     sig!("SecStaticCodeCreateWithPath", I32, P, U64, P),
     sig!("SecRequirementCreateWithString", I32, P, U64, P),
@@ -2631,7 +2998,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `void *tlv_allocate(tlv_descriptor *)`: the slow path of this runtime's
     // guest-code `tlv_get_addr`. See `crate::tls`.
     sig!("rosemary_tlv_allocate", P, P),
-    // The builtin objc runtime's default `objc_setHook_*` hooks, which a guest
+    // The builtin objc runtime's default hooks, which a guest
     // calls as the hook it replaced. See `objc::default_hooks`.
     sig!("rosemary_objc_default_exception_preprocessor", P, P),
     sig!("rosemary_objc_default_getClass_hook", U8, P, P),
@@ -2823,7 +3190,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("dirname", P, P),
     sig!("dirname_r", P, P, P),
     sig!("dispatch_activate", V, P),
-    sig!("dispatch_queue_attr_make_with_qos_class", P, P, U32, I32),
     sig!("dispatch_get_context", P, P),
     sig!("dispatch_get_global_queue", P, I64, U64),
     sig!("_dispatch_is_fork_of_multithreaded_parent", BOOL),
@@ -3838,6 +4204,35 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("mach_host_self", U32),
     // The three Mach IPC calls `libsteam_api.dylib` makes to talk to the Steam
     // client. They need no translation at all.
+    sig!("exception_raise", I32, U32, U32, U32, I32, P, U32),
+    sig!(
+        "exception_raise_state",
+        I32,
+        U32,
+        I32,
+        P,
+        U32,
+        P,
+        P,
+        U32,
+        P,
+        P
+    ),
+    sig!(
+        "exception_raise_state_identity",
+        I32,
+        U32,
+        U32,
+        U32,
+        I32,
+        P,
+        U32,
+        P,
+        P,
+        U32,
+        P,
+        P
+    ),
     sig!("mach_msg", I32, P, I32, U32, U32, U32, U32, U32),
     sig!("mach_msg_destroy", V, P),
     sig!("mach_msg_send", I32, P),
@@ -4251,6 +4646,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("recvfrom", I64, I32, P, U64, I32, P, P),
     sig!("recvmsg", I64, I32, P, I32),
     sig!("remove", I32, P),
+    rsig!("removefile", I32, P, P, U32),
     sig!("rename", I32, P, P),
     sig!("renameat", I32, I32, P, I32, P),
     // Rosemary's own extension API, exported only when
@@ -4648,7 +5044,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("AudioHardwareGetProperty", I32, U32, P, P),
     sig!("AudioHardwareAddPropertyListener", I32, U32, P, P),
     sig!("AudioHardwareRemovePropertyListener", I32, U32, P),
-    sig!(
+    cbsig!(
+        [3],
         "AudioServicesAddSystemSoundCompletion",
         I32,
         U32,
@@ -4714,6 +5111,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CMBlockBufferCopyDataBytes", I32, P, U64, U64, P),
     sig!("CMBlockBufferReplaceDataBytes", I32, P, P, U64, U64),
     sig!("CMCopyDictionaryOfAttachments", P, P, P, U32),
+    sig!("CMAudioFormatDescriptionGetStreamBasicDescription", P, P),
     sig!("CMFormatDescriptionEqual", BOOL, P, P),
     sig!("CMFormatDescriptionGetExtension", P, P, P),
     sig!("CMFormatDescriptionGetExtensions", P, P),
@@ -4818,7 +5216,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         P
     ),
     sig!("CVMetalTextureCacheCreate", I32, P, P, P, P, P),
-    sig!(
+    sig!("CVMetalTextureCacheFlush", V, P, U64),
+    rsig!(
         "CVMetalTextureCacheCreateTextureFromImage",
         I32,
         P,
@@ -4951,8 +5350,37 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("NSColorSpaceFromDepth", P, I32),
     sig!("NSBestDepth", I32, P, I64, I64, BOOL, P),
     sig!("CGEventSourceKeyState", BOOL, I32, U16),
+    sig!("CGEventSourceButtonState", BOOL, I32, U32),
+    sig!("UTCreateStringForOSType", P, U32),
+    sig!("UTGetOSTypeFromString", U32, P),
     sig!("UTTypeConformsTo", BOOL, P, P),
+    sig!("UTTypeCopyDeclaration", P, P),
     sig!("UTTypeCopyDescription", P, P),
+    sig!("UTTypeEqual", BOOL, P, P),
+    sig!("LSCopyApplicationURLsForBundleIdentifier", P, P, P),
+    sig!("LSCopyDefaultApplicationURLForURL", P, P, U32, P),
+    sig!("LSCopyItemInfoForRef", I32, P, U32, P),
+    sig!("LSCopyItemInfoForURL", I32, P, U32, P),
+    sig!("LSGetExtensionInfo", I32, U64, P, P),
+    sig!("LSOpenFSRef", I32, P, P),
+    sig!("LSCopyAllRoleHandlersForContentType", P, P, U32),
+    sig!("LSCopyApplicationURLsForURL", P, P, U32),
+    sig!("LSRegisterURL", I32, P, BOOL),
+    sig!("LSSharedFileListCreate", P, P, P, P),
+    sig!("LSSharedFileListCopySnapshot", P, P, P),
+    sig!("LSSharedFileListItemRemove", I32, P, P),
+    sig!("LSSharedFileListItemCopyDisplayName", P, P),
+    sig!("LSSharedFileListItemCopyResolvedURL", P, P, U32, P),
+    sig!("LSCopyDefaultHandlerForURLScheme", P, P),
+    sig!("LSCopyAllHandlersForURLScheme", P, P),
+    sig!("LSSetDefaultHandlerForURLScheme", I32, P, P),
+    sig!("LSSetDefaultRoleHandlerForContentType", I32, P, U32, P),
+    sig!("LSGetApplicationForURL", I32, P, U32, P, P),
+    sig!("LSFindApplicationForInfo", I32, U32, P, P, P, P),
+    sig!("LSGetApplicationForInfo", I32, U32, U32, P, U32, P, P),
+    sig!("LSCopyApplicationForMIMEType", I32, P, U32, P),
+    sig!("LSOpenCFURLRef", I32, P, P),
+    sig!("LSOpenFromURLSpec", I32, P, P),
     // `CFDictionaryRef _CFCopySystemVersionDictionary(void)` - private CF, and
     // the same question [`crate::compat`] answers for the SDK gates.
     sig!("_CFCopySystemVersionDictionary", P),
@@ -4961,8 +5389,33 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // and a bare function, rather than a literal carrying both.
     cbsig!([2], "dispatch_async_f", V, P, P, P),
     cbsig!([2], "dispatch_sync_f", V, P, P, P),
+    cbsig!([2], "dispatch_barrier_async_f", V, P, P, P),
+    cbsig!([2], "dispatch_barrier_sync_f", V, P, P, P),
     cbsig!([3], "dispatch_after_f", V, U64, P, P, P),
     cbsig!([1], "dispatch_set_finalizer_f", V, P, P),
+    sig!("dispatch_set_target_queue", V, P, P),
+    sig!("dispatch_get_current_queue", P),
+    sig!("dispatch_assert_queue", V, P),
+    sig!("dispatch_assert_queue_not", V, P),
+    cbsig!([3], "dispatch_queue_set_specific", V, P, P, P, P),
+    sig!("dispatch_get_specific", P, P),
+    sig!("dispatch_apply", V, U64, P, P),
+    sig!("dispatch_walltime", U64, P, I64),
+    sig!("dispatch_data_create_concat", P, P, P),
+    sig!("dispatch_data_create_subrange", P, P, U64, U64),
+    sig!("dispatch_data_apply", BOOL, P, P),
+    sig!("dispatch_queue_attr_make_with_qos_class", P, P, I32, I32),
+    sig!("dispatch_queue_get_qos_class", I32, P, P),
+    // `dispatch_block_create` and `_with_qos_class` return a block that the
+    // caller passes back to `dispatch_block_cancel` and friends, so the block
+    // never crosses back into the guest's code space.
+    sig!("dispatch_block_create", P, U64, P),
+    sig!("dispatch_block_create_with_qos_class", P, U64, I32, I32, P),
+    sig!("dispatch_block_cancel", V, P),
+    sig!("dispatch_block_testcancel", I64, P),
+    sig!("dispatch_block_perform", V, U64, P),
+    sig!("dispatch_block_wait", I64, P, U64),
+    sig!("dispatch_block_notify", V, P, P, P),
     sig!("dispatch_group_enter", V, P),
     sig!("dispatch_group_leave", V, P),
     sig!("dispatch_queue_get_label", P, P),
@@ -5348,15 +5801,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFLocaleCopyPreferredLanguages", P),
     sig!("CFLocaleCreateComponentsFromLocaleIdentifier", P, P, P),
     sig!("CFStringCreateCopy", P, P, P),
-    sig!("CFUUIDCreateFromString", P, P, P),
-    sig!("CFURLCopyPathExtension", P, P),
     sig!("CFArrayContainsValue", BOOL, P, I64, I64, P),
-    sig!("CFArrayGetFirstIndexOfValue", I64, P, I64, I64, P),
     sig!("CFArraySetValueAtIndex", V, P, I64, P),
     sig!("CFArrayCreateMutableCopy", P, P, I64, P),
     sig!("CFDataCreateMutable", P, P, I64),
     sig!("CFDictionaryGetKeysAndValues", V, P, P, P),
-    sig!("CFDictionaryRemoveValue", V, P, P),
     sig!("CFMachPortCreateRunLoopSource", P, P, P, I64),
     sig!("CFStringCreateWithCStringNoCopy", P, P, P, U32, P),
     sig!("asctime", P, P),
@@ -5379,8 +5828,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("times", U64, P),
     sig!("dispatch_retain", V, P),
     sig!("memset_pattern4", V, P, P, U64),
-    sig!("OSAtomicDecrement32Barrier", I32, P),
-    sig!("OSAtomicIncrement32Barrier", I32, P),
     sig!("if_nameindex", P),
     sig!("if_freenameindex", V, P),
     // `<resolv.h>` renames `res_query` and `res_getservers` to these.
@@ -5501,7 +5948,172 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("PMPaperGetPPDPaperName", I32, P, P),
     sig!("PMRelease", I32, P),
     sig!("PMSessionDefaultPageFormat", I32, P, P),
-    vsig!("CFStringCreateWithFormat", P, P, P, P),
+    // CoreText
+    sig!("CTFontCopyDisplayName", P, P),
+    sig!("CTFontCopySupportedLanguages", P, P),
+    sig!(
+        "CTFontCreateWithFontDescriptorAndOptions",
+        P,
+        P,
+        F64,
+        P,
+        U32
+    ),
+    sig!("CTFontDescriptorCopyAttributes", P, P),
+    sig!("CTFontDescriptorCopyLocalizedAttribute", P, P, P, P),
+    sig!("CTFontDescriptorCreateCopyWithVariation", P, P, P, F64),
+    sig!("CTFontGetGlyphWithName", U16, P, P),
+    sig!("CTFontGetStringEncoding", U32, P),
+    sig!("CTFontGetVerticalTranslationsForGlyphs", V, P, P, P, I64),
+    sig!("CTFontManagerCopyAvailablePostScriptNames", P),
+    sig!("CTFontManagerRegisterGraphicsFont", BOOL, P, P),
+    sig!("CTFontManagerUnregisterGraphicsFont", BOOL, P, P),
+    sig!("CTFrameDraw", V, P, P),
+    sig!("CTFrameGetLines", P, P),
+    sig!("CTFramesetterCreateFrame", P, P, I64, I64, P, P),
+    sig!("CTFramesetterCreateWithAttributedString", P, P),
+    sig!("CTLineCreateTruncatedLine", P, P, F64, U32, P),
+    sig!("CTLineGetGlyphRuns", P, P),
+    sig!("CTRunGetAttributes", P, P),
+    sig!("CTRunGetGlyphCount", I64, P),
+    sig!("CTRunGetStatus", U32, P),
+    sig!("CTRunGetStringIndicesPtr", P, P),
+    // CFNetwork / CFHTTP
+    sig!("CFHTTPMessageCreateEmpty", P, P, U8),
+    sig!("CFHTTPMessageGetTypeID", U64),
+    sig!("CFHTTPMessageCopyHeaderFieldValue", P, P, P),
+    sig!("CFHTTPMessageCopyRequestMethod", P, P),
+    sig!("CFHTTPMessageCopyRequestURL", P, P),
+    sig!("CFHTTPMessageAppendBytes", U8, P, P, I64),
+    sig!("CFHTTPMessageSetBody", V, P, P),
+    sig!("CFHTTPMessageCopyBody", P, P),
+    sig!("CFHTTPMessageCopySerializedMessage", P, P),
+    sig!("CFHTTPAuthenticationGetTypeID", U64),
+    // CoreFoundation and SystemConfiguration
+    rsig!("CFDictionaryRemoveAllValues", V, P),
+    sig!("CFStringGetPascalString", BOOL, P, P, I64, U32),
+    sig!(
+        "CFStringCreateArrayWithFindResults",
+        P,
+        P,
+        P,
+        P,
+        I64,
+        I64,
+        U64
+    ),
+    sig!("CFErrorCreate", P, P, P, I64, P),
+    sig!("CFURLCanBeDecomposed", BOOL, P),
+    sig!("CFWriteStreamGetTypeID", U64),
+    sig!("CFWriteStreamCreateWithFile", P, P, P),
+    sig!("CFWriteStreamOpen", U8, P),
+    sig!("CFWriteStreamClose", V, P),
+    sig!("CFWriteStreamWrite", I64, P, P, I64),
+    sig!("CFWriteStreamGetStatus", I64, P),
+    sig!("CFWriteStreamCanAcceptBytes", U8, P),
+    sig!("CFWriteStreamCopyError", P, P),
+    vsig!("SCDynamicStoreKeyCreate", P, P, P),
+    // libSystem and CommonCrypto
+    sig!("iswascii", I32, I32),
+    sig!("os_signpost_id_make_with_pointer", U64, P, P),
+    sig!("DNSServiceSetDispatchQueue", I32, P, P),
+    sig!("mach_vm_page_query", I32, U32, U64, P, P),
+    cbsig!([4], "bsearch_b", P, P, P, U64, U64, P),
+    vsig!("syscall", I32, I32),
+    sig!("CCHmacInit", V, P, U32, P, U64),
+    sig!("CCHmacUpdate", V, P, P, U64),
+    sig!("CCHmacFinal", V, P, P),
+    sig!("CCHmac", V, U32, P, U64, P, U64, P),
+    // CFNetwork and CFHost
+    sig!("CFHostGetTypeID", U64),
+    sig!("CFHostCreateWithName", P, P, P),
+    rsig!([1], "CFHostSetClient", U8, P, P, P),
+    sig!("CFHostScheduleWithRunLoop", V, P, P, P),
+    rsig!("CFHostUnscheduleFromRunLoop", V, P, P, P),
+    rsig!("CFHostStartInfoResolution", U8, P, I32, P),
+    rsig!("CFHostCancelInfoResolution", V, P, I32),
+    sig!("CFHostGetAddressing", P, P, P),
+    sig!("CFStreamCreatePairWithSocketToCFHost", V, P, P, I32, P, P),
+    // IOKit and CoreVideo
+    sig!("IORegistryEntryGetChildIterator", I32, U32, P, P),
+    sig!("IOPSGetProvidingPowerSourceType", P, P),
+    sig!("IOPSGetTimeRemainingEstimate", F64),
+    sig!("CVGetHostClockFrequency", F64),
+    sig!("CVDisplayLinkSetOutputHandler", I32, P, P),
+    // ApplicationServices: PrintCore, HIShape, and Process Manager
+    sig!("PMCopyPageFormat", I32, P, P),
+    sig!("PMCopyPrintSettings", I32, P, P),
+    sig!("PMCreatePageFormatWithPMPaper", I32, P, P),
+    sig!("PMCreatePrintSettings", I32, P),
+    sig!("PMGetAdjustedPageRect", I32, P, P),
+    sig!("PMGetAdjustedPaperRect", I32, P, P),
+    sig!("PMGetCopies", I32, P, P),
+    sig!("PMGetOrientation", I32, P, P),
+    sig!("PMGetScale", I32, P, P),
+    sig!("PMGetUnadjustedPageRect", I32, P, P),
+    sig!("PMGetUnadjustedPaperRect", I32, P, P),
+    sig!("PMPageFormatCreateDataRepresentation", I32, P, P, U32),
+    sig!("PMPageFormatCreateWithDataRepresentation", I32, P, P),
+    sig!("PMPaperCreateCustom", I32, P, P, P, F64, F64, P, P),
+    sig!("PMPaperCreateLocalizedName", I32, P, P, P),
+    sig!("PMPaperGetHeight", I32, P, P),
+    sig!("PMPaperGetMargins", I32, P, P),
+    sig!("PMPaperGetPrinterID", I32, P, P),
+    sig!("PMPaperGetWidth", I32, P, P),
+    sig!("PMPrintSettingsSetJobName", I32, P, P),
+    sig!("PMPrinterCreateFromPrinterID", P, P),
+    sig!("PMPrinterGetID", P, P),
+    sig!("PMPrinterGetOutputResolution", I32, P, P, P),
+    sig!("PMPrinterGetPaperList", I32, P, P),
+    sig!("PMRetain", I32, P),
+    sig!("PMSessionBeginCGDocumentNoDialog", I32, P, P, P),
+    sig!("PMSessionBeginPageNoDialog", I32, P, P, P),
+    sig!("PMSessionCopyDestinationFormat", I32, P, P, P),
+    sig!("PMSessionCopyDestinationLocation", I32, P, P, P),
+    sig!("PMSessionCreatePageFormatList", I32, P, P, P),
+    sig!("PMSessionDefaultPrintSettings", I32, P, P),
+    sig!("PMSessionEndDocumentNoDialog", I32, P),
+    sig!("PMSessionEndPageNoDialog", I32, P),
+    sig!("PMSessionError", I32, P),
+    sig!("PMSessionGetCGGraphicsContext", I32, P, P),
+    sig!("PMSessionGetCurrentPrinter", I32, P, P),
+    sig!("PMSessionGetDestinationType", I32, P, P, P),
+    sig!("PMSessionSetCurrentPMPrinter", I32, P, P),
+    sig!("PMSessionSetDestination", I32, P, P, U16, P, P),
+    sig!("PMSessionSetError", I32, P, I32),
+    sig!("PMSessionValidatePageFormat", I32, P, P, P),
+    sig!("PMSessionValidatePrintSettings", I32, P, P, P),
+    sig!("PMSetCopies", I32, P, U32, BOOL),
+    sig!("PMSetFirstPage", I32, P, U32, BOOL),
+    sig!("PMSetLastPage", I32, P, U32, BOOL),
+    sig!("PMSetOrientation", I32, P, U16, BOOL),
+    sig!("PMSetPageFormatExtendedData", I32, P, U32, U32, P),
+    sig!("PMSetScale", I32, P, F64),
+    sig!("HIShapeCreateIntersection", P, P, P),
+    sig!("HIShapeCreateWithRect", P, P),
+    sig!("HIShapeIsEmpty", BOOL, P),
+    sig!("GetProcessForPID", I16, I32, P),
+    sig!("ProcessInformationCopyDictionary", P, P, U32),
+    // SwiftUI
+    sig!("$s7SwiftUI5ColorVyACSo7NSColorCcfC", P, P),
+    sig!("$s7SwiftUI5ColorV02nsC0ACSo7NSColorC_tcfC", P, P),
+    sig!("$s7SwiftUI5ColorVyACSo10CGColorRefacfC", P, P),
+    sig!("$s7SwiftUI5ColorV5blackACvgZ", P),
+    sig!("$s7SwiftUI5ColorV5clearACvgZ", P),
+    sig!("$s7SwiftUI5ColorV7opacityyACSdF", P, P, F64),
+    sig!(
+        "$s7SwiftUI5ColorV_3red5green4blue7opacityA2C13RGBColorSpaceO_S4dtcfC",
+        P,
+        P,
+        F64,
+        F64,
+        F64,
+        F64
+    ),
+    sig!("$s7SwiftUI5ColorV2eeoiySbAC_ACtFZ", BOOL, P, P),
+    sig!("$s7SwiftUI5ColorV4hash4intoys6HasherVz_tF", V, P, P),
+    sig!("$sSo7NSColorC7SwiftUIEyAbC5ColorVcfC", P, P),
+    sig!("$s7SwiftUI11ColorSchemeO2eeoiySbAC_ACtFZ", BOOL, P, P),
     // Steam Overlay API
     sig!("ValveHookScreenshots", V, P, BOOL),
 ];
@@ -5541,6 +6153,7 @@ const LONG_DOUBLE: &str =
 /// Symbols that are described and deliberately not callable, in no particular
 /// order for the same reason as [`SIGNATURES`].
 pub static REFUSED: &[(&str, &str)] = &[
+    ("CFStringTokenizerGetCurrentTokenRange", AGGREGATE),
     // Seventeen parameters: an allocator and the sixteen bytes of a UUID.
     (
         "CFUUIDGetConstantUUIDWithBytes",
@@ -5706,8 +6319,41 @@ pub static REFUSED: &[(&str, &str)] = &[
     ("kCFStreamSSLPeerName", DATA),
     ("kCFStreamSSLValidatesCertificateChain", DATA),
     ("kCFTypeArrayCallBacks", DATA),
+    ("kSecMatchPolicy", DATA),
+    ("kSecUseAuthenticationUI", DATA),
+    ("kSecUseAuthenticationUISkip", DATA),
+    ("kUTExportedTypeDeclarationsKey", DATA),
+    ("kUTImportedTypeDeclarationsKey", DATA),
     ("kUTTagClassFilenameExtension", DATA),
     ("kUTTagClassMIMEType", DATA),
+    ("kUTTagClassNSPasteboardType", DATA),
+    ("kUTTagClassOSType", DATA),
+    ("kUTTypeBMP", DATA),
+    ("kUTTypeFileURL", DATA),
+    ("kUTTypeFlatRTFD", DATA),
+    ("kUTTypeGIF", DATA),
+    ("kUTTypeHTML", DATA),
+    ("kUTTypeICO", DATA),
+    ("kUTTypeIconFileKey", DATA),
+    ("kUTTypeIdentifierKey", DATA),
+    ("kUTTypeJPEG", DATA),
+    ("kUTTypeJPEG2000", DATA),
+    ("kUTTypePDF", DATA),
+    ("kUTTypePICT", DATA),
+    ("kUTTypePNG", DATA),
+    ("kUTTypePlainText", DATA),
+    ("kUTTypeRTF", DATA),
+    ("kUTTypeRTFD", DATA),
+    ("kUTTypeTIFF", DATA),
+    ("kUTTypeTagSpecificationKey", DATA),
+    ("kUTTypeText", DATA),
+    ("kUTTypeURL", DATA),
+    ("kUTTypeUTF16ExternalPlainText", DATA),
+    ("kUTTypeUTF16PlainText", DATA),
+    ("kUTTypeUTF8PlainText", DATA),
+    ("kUTTypeWebArchive", DATA),
+    ("UTTagClassFilenameExtension", DATA),
+    ("UTTagClassMIMEType", DATA),
     ("ldiv", AGGREGATE),
     ("makecontext", CONTEXT),
     ("optarg", DATA),
@@ -5765,6 +6411,284 @@ pub static REFUSED: &[(&str, &str)] = &[
 mod tests {
     use super::*;
 
+    #[test]
+    fn audio_callbacks_distinguish_direct_pointers_from_stored_procs() {
+        for (name, indices, reentrant) in [
+            ("AudioFileOpenWithCallbacks", &[1u8, 2, 3, 4][..], false),
+            ("AudioFileReadPacketData", &[][..], true),
+            ("AUGraphSetNodeInputCallback", &[][..], true),
+            ("AudioComponentRegister", &[3][..], false),
+        ] {
+            let Lookup::Known(abi) = lookup(0, name) else {
+                panic!("missing {name}")
+            };
+            assert_eq!(abi.callbacks, indices, "{name}");
+            assert_eq!(abi.reenters_guest, reentrant, "{name}");
+        }
+    }
+
+    #[test]
+    fn audited_darwin_signatures_match_sdk_types() {
+        let cases: &[(&str, &[T])] = &[
+            (
+                "CFNumberFormatterCreateNumberFromString",
+                &[P, P, P, P, P, U64],
+            ),
+            ("PMRetain", &[I32, P]),
+            ("CC_MD4", &[P, P, U32, P]),
+            (
+                "CCKeyDerivationPBKDF",
+                &[I32, U32, P, U64, P, U64, U32, U32, P, U64],
+            ),
+            (
+                "CSSM_ModuleAttach",
+                &[I32, P, P, P, U32, U32, U32, U32, P, U32, P, P],
+            ),
+            ("SecCertificateCopyCommonName", &[I32, P, P]),
+            ("SecTrustGetCertificateAtIndex", &[P, P, I64]),
+            ("SecTrustCopyCertificateChain", &[P, P]),
+            ("dispatch_queue_get_qos_class", &[I32, P, P]),
+        ];
+        for &(name, types) in cases {
+            let Lookup::Known(abi) = lookup(0, name) else {
+                panic!("missing signature: {name}");
+            };
+            assert_eq!(abi.types, types, "{name}");
+            let Lookup::Known(prefixed) = lookup(0, &format!("_{name}")) else {
+                panic!("missing Mach-O signature: {name}");
+            };
+            assert_eq!(prefixed, abi);
+            assert!(crate::abi::marshal::is_marshallable(abi), "{name}");
+        }
+        let Lookup::Known(abi) = lookup(0, "dispatch_queue_set_specific") else {
+            panic!("missing queue-specific signature");
+        };
+        assert_eq!(abi.types, &[V, P, P, P, P]);
+        assert_eq!(abi.callbacks, &[3]);
+    }
+
+    #[test]
+    fn security_transport_trust_and_cssm_exports_have_marshallable_abi_signatures() {
+        struct Collector(Vec<String>);
+        impl exports::Exports for Collector {
+            fn function(&mut self, symbol: &str, _address: u64) {
+                self.0.push(symbol.to_string());
+            }
+            fn data(&mut self, _symbol: &str, _address: u64) {}
+            fn null(&mut self, _symbol: &str) {}
+        }
+
+        // Every exported transport, trust, and CSSM symbol must resolve in the ABI table.
+        let mut collector = Collector(Vec::new());
+        security::transport::provide(&mut collector);
+        security::trust::provide(&mut collector);
+        security::cssm::provide(&mut collector);
+        assert!(collector.0.iter().any(|s| s == "_SSLGetEnabledCiphers"));
+
+        for symbol in &collector.0 {
+            let bare = symbol.strip_prefix('_').unwrap_or(symbol);
+            let Lookup::Known(abi) = lookup(0, bare) else {
+                panic!("missing Security ABI signature for {bare}");
+            };
+            let Lookup::Known(prefixed) = lookup(0, symbol) else {
+                panic!("missing Mach-O Security ABI signature for {symbol}");
+            };
+            assert_eq!(prefixed, abi, "{symbol}");
+            assert!(crate::abi::marshal::is_marshallable(abi), "{symbol}");
+        }
+
+        // Independently assert exact Apple Darwin CSSM prototypes (from
+        // `OSX/libsecurity_cssm/lib/cssmapi.h` and `oidsalg.c`) plus the 4
+        // bridged CSSM API allocator callbacks.
+        let cssm_cases: &[(&str, &[T])] = &[
+            ("CSSM_Init", &[I32, P, U32, P, U32, P, P]),
+            ("CSSM_Terminate", &[I32]),
+            ("CSSM_ModuleLoad", &[I32, P, U32, P, P]),
+            ("CSSM_ModuleUnload", &[I32, P, P, P]),
+            (
+                "CSSM_ModuleAttach",
+                &[I32, P, P, P, U32, U32, U32, U32, P, U32, P, P],
+            ),
+            ("CSSM_ModuleDetach", &[I32, U64]),
+            ("CSSM_GetAPIMemoryFunctions", &[I32, U64, P]),
+            ("CSSM_CSP_CreateDigestContext", &[I32, U64, U32, P]),
+            (
+                "CSSM_CSP_CreateSymmetricContext",
+                &[I32, U64, U32, U32, P, P, P, U32, P, P],
+            ),
+            (
+                "CSSM_CSP_CreateAsymmetricContext",
+                &[I32, U64, U32, P, P, U32, P],
+            ),
+            ("CSSM_CSP_CreateSignatureContext", &[I32, U64, U32, P, P, P]),
+            (
+                "CSSM_CSP_CreateKeyGenContext",
+                &[I32, U64, U32, U32, P, P, P, P, P, P],
+            ),
+            ("CSSM_DigestDataInit", &[I32, U64]),
+            ("CSSM_DigestDataUpdate", &[I32, U64, P, U32]),
+            ("CSSM_DigestDataFinal", &[I32, U64, P]),
+            ("CSSM_DigestData", &[I32, U64, P, U32, P]),
+            ("CSSM_DeleteContext", &[I32, U64]),
+            ("CSSM_EncryptData", &[I32, U64, P, U32, P, U32, P, P]),
+            ("CSSM_DecryptData", &[I32, U64, P, U32, P, U32, P, P]),
+            ("CSSM_SignData", &[I32, U64, P, U32, U32, P]),
+            ("CSSM_VerifyData", &[I32, U64, P, U32, U32, P]),
+            ("CSSM_GenerateKey", &[I32, U64, U32, U32, P, P, P]),
+            ("CSSM_FreeKey", &[I32, U64, P, P, I32]),
+            ("CSSM_WrapKey", &[I32, U64, P, P, P, P]),
+            ("CSSM_UnwrapKey", &[I32, U64, P, P, U32, U32, P, P, P, P]),
+            ("cssmAlgToOid", &[P, U32]),
+            ("cssmOidToAlg", &[BOOL, P, P]),
+            ("rosemary_cssm_malloc", &[P, U64, P]),
+            ("rosemary_cssm_free", &[V, P, P]),
+            ("rosemary_cssm_realloc", &[P, P, U64, P]),
+            ("rosemary_cssm_calloc", &[P, U64, U64, P]),
+            ("SSLGetEnabledCiphers", &[I32, P, P, P]),
+            (
+                "SecTrustedApplicationCreateFromRequirement",
+                &[I32, P, P, P],
+            ),
+            ("NSLogv", &[V, P, P]),
+            ("CFBundleCopyBuiltInPlugInsURL", &[P, P]),
+            ("CFBundleGetPackageInfo", &[V, P, P, P]),
+            ("CFBundleCopyExecutableArchitectures", &[P, P]),
+            ("CFBundleCopyExecutableArchitecturesForURL", &[P, P]),
+        ];
+
+        let mut cssm_only = Collector(Vec::new());
+        security::cssm::provide(&mut cssm_only);
+        assert_eq!(cssm_only.0.len(), 27, "expected all 27 CSSM exports");
+
+        for &(name, expected) in cssm_cases {
+            let Lookup::Known(abi) = lookup(0, name) else {
+                panic!("missing ABI signature for {name}");
+            };
+            assert_eq!(abi.types, expected, "ABI mismatch for {name}");
+            assert!(crate::abi::marshal::is_marshallable(abi), "{name}");
+        }
+        let Lookup::Known(load_abi) = lookup(0, "CSSM_ModuleLoad") else {
+            panic!("missing CSSM_ModuleLoad");
+        };
+        assert_eq!(load_abi.callbacks, &[2]);
+        let Lookup::Known(unload_abi) = lookup(0, "CSSM_ModuleUnload") else {
+            panic!("missing CSSM_ModuleUnload");
+        };
+        assert_eq!(unload_abi.callbacks, &[1]);
+    }
+
+    #[test]
+    fn swiftui_metadata_accessors_return_both_response_words() {
+        for symbol in [
+            "_$s7SwiftUI5ColorV13RGBColorSpaceOMa",
+            "_$s7SwiftUI11ColorSchemeOMa",
+            "_$s7SwiftUI17EnvironmentValuesVMa",
+        ] {
+            let Lookup::Aggregate(abi) = lookup(0, symbol) else {
+                panic!("missing metadata response: {symbol}");
+            };
+            assert_eq!(
+                abi.shapes,
+                [
+                    Shape::Struct(Aggregate::from_fields(&[P, U64])),
+                    Shape::Scalar(P)
+                ],
+                "{symbol}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_cf_callbacks_require_synchronized_guest_state() {
+        use crate::abi::{Classification, classify};
+        for symbol in [
+            "_CFDictionaryGetValue",
+            "_CFDictionaryGetValueIfPresent",
+            "_CFDictionaryContainsKey",
+            "_CFDictionaryContainsValue",
+            "_CFDictionaryGetCountOfKey",
+            "_CFDictionarySetValue",
+            "_CFDictionaryAddValue",
+            "_CFDictionaryReplaceValue",
+            "_CFDictionaryRemoveValue",
+            "_CFDictionaryRemoveAllValues",
+            "_CFDictionaryCreateCopy",
+            "_CFDictionaryCreateMutableCopy",
+            "_CFDictionaryApplyFunction",
+            "_CFEqual",
+            "_CFRelease",
+            "_CFRunLoopRun",
+            "_CFRunLoopRunInMode",
+            "_CFHostSetClient",
+            "_CFHostStartInfoResolution",
+            "_CFHostCancelInfoResolution",
+            "_CFHostUnscheduleFromRunLoop",
+        ] {
+            assert_eq!(classify(0, symbol), Classification::Slow, "{symbol}");
+        }
+        for symbol in ["_CFDictionaryApplyFunction", "_CFHostSetClient"] {
+            let Lookup::Known(abi) = lookup(0, symbol) else {
+                panic!("missing callback signature: {symbol}");
+            };
+            assert!(abi.reenters_guest, "{symbol}");
+            assert_eq!(abi.callbacks, &[1], "{symbol}");
+        }
+    }
+
+    #[test]
+    fn notify_block_copy_and_dispose_require_synchronized_guest_state() {
+        use crate::abi::{Classification, classify};
+        for symbol in ["_notify_register_dispatch", "_notify_cancel"] {
+            assert_eq!(classify(0, symbol), Classification::Slow, "{symbol}");
+        }
+    }
+
+    #[test]
+    fn number_formatter_reentry_requires_synchronized_guest_state() {
+        use crate::abi::{Classification, classify};
+        for symbol in [
+            "_CFNumberFormatterCreate",
+            "_CFNumberFormatterCopyProperty",
+            "_CFNumberFormatterSetProperty",
+            "_CFNumberFormatterCreateStringWithNumber",
+            "_CFNumberFormatterCreateStringWithValue",
+            "_CFNumberFormatterCreateNumberFromString",
+            "_CFNumberFormatterGetValueFromString",
+        ] {
+            assert_eq!(classify(0, symbol), Classification::Slow, "{symbol}");
+        }
+    }
+
+    #[test]
+    fn formatter_parse_marshalling_preserves_the_fifth_argument() {
+        struct NoMemory;
+        impl crate::abi::GuestMemory for NoMemory {
+            fn read(&self, _: u64, _: &mut [u8]) -> core::result::Result<(), machish::Error> {
+                panic!("register-only call must not read memory");
+            }
+            fn write(&mut self, _: u64, _: &[u8]) -> core::result::Result<(), machish::Error> {
+                panic!("register-only call must not write memory");
+            }
+        }
+        extern "C" fn parse(a: u64, f: u64, s: u64, range: u64, options: u64) -> u64 {
+            u64::from([a, f, s, range, options] == [11, 22, 33, 44, 0x1234_5678_9abc_def0])
+        }
+        let Lookup::Known(abi) = lookup(0, "_CFNumberFormatterCreateNumberFromString") else {
+            panic!("missing formatter parse signature");
+        };
+        let mut ctx = microlift::arch::x86_64::context::RegisterContext::new();
+        [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8] = [11, 22, 33, 44, 0x1234_5678_9abc_def0];
+        crate::abi::marshal::call(
+            abi.name,
+            abi,
+            parse as *const () as u64,
+            &mut ctx,
+            &NoMemory,
+        )
+        .unwrap();
+        assert_eq!(ctx.rax, 1);
+    }
+
     /// Every signature in the table can actually be called.
     #[test]
     fn every_signature_is_one_the_marshaller_can_place() {
@@ -5816,12 +6740,16 @@ mod tests {
         const SPLIT_AGGREGATES: &[&str] = &[
             "CFArrayApplyFunction",
             "CFArraySortValues",
+            "CFArrayBSearchValues",
+            "CFArrayGetFirstIndexOfValue",
             "CFDataDeleteBytes",
             "CFDataReplaceBytes",
             "CFStringGetBytes",
             "CFStringCompareWithOptions",
             "CFStringFindWithOptions",
             "CFStringFindWithOptionsAndLocale",
+            "CFStringTokenizerCreate",
+            "CFStringTokenizerSetString",
             "CFArrayGetValues",
             "CFStringCreateWithSubstring",
             "CFStringGetCharacters",

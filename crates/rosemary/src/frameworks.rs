@@ -71,15 +71,14 @@ const SWIFT_FOUNDATION: &str = "/usr/lib/swift/libswiftFoundation.dylib";
 // against a real install. A row standing for several frameworks - AppKit with
 // CoreGraphics - answers for all of them wherever any one is linked.
 
-/// A framework of the `unavailable` crate. Its few functions are published with
-/// each, all under names of their own.
+/// These frameworks share one function provider but own separate constants.
 macro_rules! unavailable {
     ($leaf:literal) => {
         Framework {
             leaf: $leaf,
             version: 'A',
             umbrellas: &[],
-            provide: Some(unavailable::provide),
+            provide: None,
             data: Some(|| unavailable::constants::of($leaf)),
             symbol: Some(unavailable::symbol),
             links: Links {
@@ -100,9 +99,9 @@ static FRAMEWORKS: &[Framework] = &[
         leaf: "CoreFoundation",
         version: 'A',
         umbrellas: &[],
-        provide: Some(corefoundation::provide),
+        provide: Some(corefoundation_exports::provide),
         data: Some(corefoundation_data),
-        symbol: Some(corefoundation::symbol),
+        symbol: Some(corefoundation_symbol),
         links: Links {
             reexports: &[],
             dependencies: &[LIBOBJC, LIBSYSTEM],
@@ -112,9 +111,9 @@ static FRAMEWORKS: &[Framework] = &[
         leaf: "Foundation",
         version: 'C',
         umbrellas: &[],
-        provide: Some(foundation::provide),
+        provide: Some(provide_foundation),
         data: Some(foundation::data_symbols),
-        symbol: Some(foundation::symbol),
+        symbol: Some(foundation_symbol),
         links: Links {
             reexports: &[SWIFT_FOUNDATION],
             dependencies: &[
@@ -219,7 +218,7 @@ static FRAMEWORKS: &[Framework] = &[
         ],
         provide: Some(appkit::provide),
         data: Some(appkit::data_symbols),
-        symbol: Some(appkit::symbol),
+        symbol: Some(appkit_symbol),
         links: Links {
             reexports: &[],
             dependencies: &[
@@ -244,9 +243,9 @@ static FRAMEWORKS: &[Framework] = &[
         leaf: "CoreText",
         version: 'A',
         umbrellas: &[],
-        provide: Some(coretext::provide),
+        provide: Some(provide_coretext),
         data: Some(coretext::data_symbols),
-        symbol: Some(coretext::symbol),
+        symbol: Some(coretext_symbol),
         links: Links {
             reexports: &[],
             dependencies: &[
@@ -277,7 +276,7 @@ static FRAMEWORKS: &[Framework] = &[
         version: 'A',
         umbrellas: &["Carbon"],
         provide: Some(coreservices::provide),
-        data: Some(coreservices::launch::data_symbols),
+        data: Some(coreservices_data),
         symbol: Some(coreservices::symbol),
         links: Links {
             reexports: &[],
@@ -306,6 +305,18 @@ static FRAMEWORKS: &[Framework] = &[
                 LIBOBJC,
                 LIBSYSTEM,
             ],
+        },
+    },
+    Framework {
+        leaf: "AudioUnit",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: None,
+        symbol: None,
+        links: Links {
+            reexports: &[framework!("AudioToolbox"), framework!("CoreAudio")],
+            dependencies: &[framework!("CoreFoundation"), LIBSYSTEM],
         },
     },
     Framework {
@@ -459,9 +470,9 @@ static FRAMEWORKS: &[Framework] = &[
         leaf: "Security",
         version: 'A',
         umbrellas: &[],
-        provide: Some(security::provide),
+        provide: Some(provide_security),
         data: Some(security::data_symbols),
-        symbol: Some(security::symbol),
+        symbol: Some(security_symbol),
         links: Links {
             reexports: &[],
             dependencies: &[
@@ -492,6 +503,23 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "GameKit",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(gamekit::data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
         leaf: "WebKit",
         version: 'A',
         umbrellas: &[],
@@ -504,6 +532,25 @@ static FRAMEWORKS: &[Framework] = &[
                 framework!("AppKit"),
                 framework!("Foundation"),
                 framework!("CoreFoundation"),
+                LIBOBJC,
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
+        leaf: "SwiftUI",
+        version: 'A',
+        umbrellas: &[],
+        provide: Some(swiftui::provide),
+        data: None,
+        symbol: Some(swiftui::symbol),
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("AppKit"),
+                framework!("Foundation"),
+                framework!("CoreFoundation"),
+                framework!("CoreText"),
                 LIBOBJC,
                 LIBSYSTEM,
             ],
@@ -531,7 +578,10 @@ static FRAMEWORKS: &[Framework] = &[
     unavailable!("Accessibility"),
     unavailable!("ScreenCaptureKit"),
     unavailable!("AVFAudio"),
-    unavailable!("AuthenticationServices"),
+    Framework {
+        data: Some(authentication_services_data),
+        ..unavailable!("AuthenticationServices")
+    },
     unavailable!("CoreBluetooth"),
     unavailable!("CoreHaptics"),
     unavailable!("CoreImage"),
@@ -772,10 +822,15 @@ pub fn provider() -> SyntheticDylib {
     // Before anything is published: `kCFNull` is the `NSNull` singleton, and
     // `NSNull` is Foundation's class.
     foundation::bootstrap();
-    let out = &mut exports::Denying {
+    provide_frameworks(&mut exports::Denying {
         inner: &mut lib,
         deny: withheld,
-    };
+    });
+    lib
+}
+
+fn provide_frameworks(out: &mut dyn Exports) {
+    unavailable::provide(out);
     for framework in FRAMEWORKS {
         if let Some(provide) = framework.provide {
             provide(out);
@@ -789,7 +844,6 @@ pub fn provider() -> SyntheticDylib {
     for (name, addr) in shimmed() {
         out.function(&format!("_{name}"), addr as usize as u64);
     }
-    lib
 }
 
 /// AVFoundation's string constants.
@@ -913,6 +967,16 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "CVImageBufferCGColorSpace",
     ),
     ("_kCVImageBufferCleanApertureKey", "CVCleanAperture"),
+    ("_kCVImageBufferCleanApertureWidthKey", "Width"),
+    ("_kCVImageBufferCleanApertureHeightKey", "Height"),
+    (
+        "_kCVImageBufferCleanApertureHorizontalOffsetKey",
+        "HorizontalOffset",
+    ),
+    (
+        "_kCVImageBufferCleanApertureVerticalOffsetKey",
+        "VerticalOffset",
+    ),
     ("_kCVImageBufferPixelAspectRatioKey", "CVPixelAspectRatio"),
     (
         "_kCVImageBufferPixelAspectRatioHorizontalSpacingKey",
@@ -973,21 +1037,15 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "_kCVPixelBufferPoolAllocationThresholdKey",
         "kCVPixelBufferPoolAllocationThresholdKey",
     ),
-    // Clean aperture, colour and pixel-format keys.
+    (
+        "_kCVMetalTextureCacheMaximumTextureAgeKey",
+        "MaximumTextureAge",
+    ),
+    // Colour and pixel-format keys.
     (
         "_kCVImageBufferAmbientViewingEnvironmentKey",
         "AmbientViewingEnvironment",
     ),
-    ("_kCVImageBufferCleanApertureHeightKey", "Height"),
-    (
-        "_kCVImageBufferCleanApertureHorizontalOffsetKey",
-        "HorizontalOffset",
-    ),
-    (
-        "_kCVImageBufferCleanApertureVerticalOffsetKey",
-        "VerticalOffset",
-    ),
-    ("_kCVImageBufferCleanApertureWidthKey", "Width"),
     ("_kCVImageBufferColorPrimaries_DCI_P3", "DCI_P3"),
     ("_kCVImageBufferColorPrimaries_P3_D65", "P3_D65"),
     (
@@ -1073,11 +1131,36 @@ fn cm_time_constants() -> Vec<(String, u64)> {
         .clone()
 }
 
+mod corefoundation_exports {
+    use crate::shims::nslog::native;
+
+    exports::exports! {
+        functions {
+            "CFStringCreateWithFormat" => native::cfstring_create_with_format(),
+            "CFStringCreateWithFormatAndArguments" => native::cfstring_create_with_format_and_arguments(),
+            "CFStringAppendFormat" => native::cfstring_append_format(),
+            "CFStringAppendFormatAndArguments" => native::cfstring_append_format_and_arguments(),
+        }
+        groups { corefoundation }
+    }
+}
+
 fn corefoundation_data() -> Vec<(String, u64)> {
     let mut out = corefoundation::data_symbols();
     out.extend(corefoundation::base::string_globals(
         CF_USER_NOTIFICATION_CONSTANTS,
     ));
+    out
+}
+
+fn coreservices_data() -> Vec<(String, u64)> {
+    let mut out = coreservices::data_symbols();
+    // Launch Services also lists the application and bundle UTIs.
+    for (name, address) in coreservices::launch::data_symbols() {
+        if !out.iter().any(|(key, _)| key == &name) {
+            out.push((name, address));
+        }
+    }
     out
 }
 
@@ -1091,10 +1174,100 @@ fn corevideo_data() -> Vec<(String, u64)> {
     corefoundation::base::string_globals(CV_CONSTANTS)
 }
 
+fn authentication_services_data() -> Vec<(String, u64)> {
+    // FIXME (ACCURACY): use distinct operation identifiers for equality and
+    // copying. Their raw strings still need checking against Darwin.
+    let mut out = unavailable::constants::of("AuthenticationServices");
+    out.extend(corefoundation::base::named_string_globals(&[
+        "ASAuthorizationOperationLogin",
+        "ASAuthorizationOperationRefresh",
+    ]));
+    out
+}
+
+/// Publish Security.framework and describe CSSM's host allocator callbacks so
+/// emulated guests can invoke the pointers returned by `CSSM_GetAPIMemoryFunctions`.
+fn provide_security(out: &mut dyn exports::Exports) {
+    security::provide(out);
+    register_cssm_memory_funcs();
+}
+
+fn security_symbol(name: &str) -> Option<u64> {
+    register_cssm_memory_funcs();
+    security::symbol(name)
+}
+
+fn register_cssm_memory_funcs() {
+    for (name, addr) in security::cssm::memory_func_symbols() {
+        crate::dyld::describe_host_function(addr, name);
+    }
+}
+
 fn avfoundation_data() -> Vec<(String, u64)> {
     let mut out = avfoundation::data_symbols();
     out.extend(corefoundation::base::string_globals(AV_CONSTANTS));
     out
+}
+
+fn corefoundation_symbol(name: &str) -> Option<u64> {
+    corefoundation_exports::symbol(name).or_else(|| {
+        // `CFBundle*` functions live in Foundation's bundle module alongside
+        // `NSBundle`, but on Darwin they are exported by CoreFoundation.
+        name.starts_with("CFBundle")
+            .then(|| foundation::symbol(name))
+            .flatten()
+    })
+}
+
+fn provide_foundation(out: &mut dyn Exports) {
+    // CoreFoundation handles both NSError and its own CFError instances.
+    foundation::provide(&mut exports::Denying {
+        inner: out,
+        deny: |name| name == "_CFErrorGetDomain",
+    });
+}
+
+fn foundation_symbol(name: &str) -> Option<u64> {
+    if name == "CFErrorGetDomain" {
+        return corefoundation_exports::symbol(name);
+    }
+    foundation::symbol(name).or_else(|| match name {
+        "NSLog" => Some(crate::shims::nslog::native::nslog() as usize as u64),
+        "NSLogv" => Some(crate::shims::nslog::native::nslogv() as usize as u64),
+        _ => None,
+    })
+}
+
+// The line and run implementations live with AppKit's text layout.
+fn appkit_text_symbol(name: &str) -> Option<u64> {
+    name.starts_with("CT")
+        .then(|| appkit::symbol(name))
+        .flatten()
+}
+
+fn provide_coretext(out: &mut dyn Exports) {
+    coretext::provide(&mut exports::Denying {
+        inner: out,
+        deny: |name| {
+            name.strip_prefix('_')
+                .and_then(appkit_text_symbol)
+                .is_some()
+        },
+    });
+}
+
+fn coretext_symbol(name: &str) -> Option<u64> {
+    appkit_text_symbol(name).or_else(|| coretext::symbol(name))
+}
+
+fn appkit_symbol(name: &str) -> Option<u64> {
+    appkit::symbol(name).or_else(|| match name {
+        "NSRunAlertPanel" => Some(crate::shims::nslog::native::run_alert_panel() as usize as u64),
+        "NSRunInformationalAlertPanel" => {
+            Some(crate::shims::nslog::native::run_informational_alert_panel() as usize as u64)
+        }
+        _ => None,
+    })
 }
 
 fn shimmed() -> Vec<(&'static str, *const ())> {
@@ -1106,12 +1279,8 @@ fn shimmed() -> Vec<(&'static str, *const ())> {
             crate::shims::nslog::native::run_alert_panel() as *const (),
         ),
         (
-            "CFStringCreateWithFormat",
-            crate::shims::nslog::native::cfstring_create_with_format() as *const (),
-        ),
-        (
-            "CFStringCreateWithFormatAndArguments",
-            crate::shims::nslog::native::cfstring_create_with_format_and_arguments() as *const (),
+            "NSRunInformationalAlertPanel",
+            crate::shims::nslog::native::run_informational_alert_panel() as *const (),
         ),
     ]
 }
@@ -1241,7 +1410,8 @@ pub fn deny_host_frameworks(provider: &mut NativeDylibProvider) {
         return;
     }
     for prefix in [
-        "_CF", "_NS", "_kCF", "_kNS", "_SC", "_kSC", "_CN", "_kCN", "_GC", "_kGC", "_Web",
+        "_CF", "_NS", "_kCF", "_kNS", "_SC", "_kSC", "_CN", "_kCN", "_GC", "_kGC", "_GK", "_kGK",
+        "_Web",
     ] {
         provider.deny_prefix(prefix);
     }
@@ -1406,16 +1576,7 @@ mod tests {
     fn published() -> exports::Recording {
         let mut out = exports::Recording::default();
         foundation::bootstrap();
-        for framework in FRAMEWORKS {
-            if let Some(provide) = framework.provide {
-                provide(&mut out);
-            }
-            if let Some(data) = framework.data {
-                for (name, addr) in data() {
-                    out.data(&name, addr);
-                }
-            }
-        }
+        provide_frameworks(&mut out);
         out
     }
 
@@ -1560,5 +1721,171 @@ mod tests {
                 assert_eq!(answer(bare), Some(*address), "{}: {mach_o}", framework.leaf);
             }
         }
+    }
+
+    #[test]
+    fn cssm_api_memory_functions_are_callable_through_the_abi_bridge() {
+        use microlift::arch::x86_64::context::RegisterContext;
+
+        let mut out = exports::Recording::default();
+        provide_security(&mut out);
+
+        let mut module = 0usize;
+        let mut funcs = [0u64; 5];
+        // SAFETY: attaching the runtime CSP and querying its 5-word memory table.
+        unsafe {
+            assert_eq!(
+                security::cssm::CSSM_ModuleAttach(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    &mut module,
+                ),
+                0
+            );
+            assert_eq!(
+                security::cssm::CSSM_GetAPIMemoryFunctions(
+                    module,
+                    funcs.as_mut_ptr().cast::<security::cssm::MemoryFuncs>(),
+                ),
+                0
+            );
+        }
+
+        let [malloc_addr, free_addr, realloc_addr, calloc_addr, alloc_ref] = funcs;
+        assert_ne!(alloc_ref, 0);
+
+        let call_indirect = |addr: u64, rdi: u64, rsi: u64, rdx: u64| -> u64 {
+            let site = crate::dyld::import_by_target(addr)
+                .unwrap_or_else(|| panic!("unregistered CSSM memory callback {addr:#x}"));
+            let planned = crate::abi::plan(&site.symbol, 0, site.resolved);
+            let mut ctx = RegisterContext::new();
+            ctx.rdi = rdi;
+            ctx.rsi = rsi;
+            ctx.rdx = rdx;
+            let mut mem = crate::vm::GuestView::new(Vec::new());
+            crate::abi::call_planned(
+                planned,
+                &site.symbol,
+                site.resolved,
+                &mut ctx,
+                &mut mem,
+                &crate::abi::NoCallbacks,
+            )
+            .expect("CSSM allocator bridge call succeeds");
+            ctx.rax
+        };
+
+        let ptr = call_indirect(malloc_addr, 32, alloc_ref, 0);
+        assert_ne!(ptr, 0);
+        // SAFETY: 32 bytes allocated by `api_malloc` above.
+        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0x5a, 32) };
+
+        let grown = call_indirect(realloc_addr, ptr, 64, alloc_ref);
+        assert_ne!(grown, 0);
+        // SAFETY: first 32 bytes preserved across `api_realloc`.
+        let preserved = unsafe { std::slice::from_raw_parts(grown as *const u8, 32) };
+        assert!(preserved.iter().all(|&b| b == 0x5a));
+        call_indirect(free_addr, grown, alloc_ref, 0);
+
+        let zeroed = call_indirect(calloc_addr, 4, 16, alloc_ref);
+        assert_ne!(zeroed, 0);
+        // SAFETY: 64 zero-initialized bytes from `api_calloc`.
+        let bytes = unsafe { std::slice::from_raw_parts(zeroed as *const u8, 64) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        call_indirect(free_addr, zeroed, alloc_ref, 0);
+
+        assert_eq!(security::cssm::CSSM_ModuleDetach(module), 0);
+    }
+
+    #[test]
+    fn scoped_framework_lookup_resolves_cfbundle_and_panel_shims() {
+        if !using_builtin() {
+            return;
+        }
+        install();
+        foundation::bootstrap();
+
+        let row_of = |leaf: &str| {
+            FRAMEWORKS
+                .iter()
+                .position(|f| f.leaf == leaf)
+                .unwrap_or_else(|| panic!("missing framework row {leaf}"))
+        };
+        let cf_row = row_of("CoreFoundation");
+        let foundation_row = row_of("Foundation");
+        let appkit_row = row_of("AppKit");
+
+        let cf = darwin::images::open(Some("CoreFoundation")).expect("CoreFoundation handle");
+        let foundation = darwin::images::open(Some("Foundation")).expect("Foundation handle");
+
+        let mut recorded = exports::Recording::default();
+        foundation::provide(&mut recorded);
+        let cfbundle_names: Vec<&str> = recorded
+            .functions
+            .iter()
+            .filter_map(|(sym, _)| sym.strip_prefix('_'))
+            .filter(|name| name.starts_with("CFBundle"))
+            .collect();
+        assert!(
+            cfbundle_names.contains(&"CFBundleCopyInfoDictionaryForURL")
+                && cfbundle_names.contains(&"CFBundleGetPackageInfoInDirectory")
+                && cfbundle_names.contains(&"CFBundleCopyBuiltInPlugInsURL")
+                && cfbundle_names.contains(&"CFBundleGetPackageInfo")
+                && cfbundle_names.contains(&"CFBundleCopyExecutableArchitectures")
+                && cfbundle_names.contains(&"CFBundleCopyExecutableArchitecturesForURL")
+        );
+        for name in cfbundle_names {
+            assert_eq!(
+                framework_symbol(cf_row, name),
+                foundation::symbol(name),
+                "CoreFoundation resolver must answer {name}"
+            );
+            assert_eq!(
+                darwin::images::symbol(cf, name),
+                darwin::images::symbol(foundation, name),
+                "CoreFoundation handle must resolve {name}"
+            );
+            assert!(darwin::images::symbol(cf, name).is_some());
+            let crate::abi::table::Lookup::Known(abi) = crate::abi::table::lookup(0, name) else {
+                panic!("missing ABI signature for scoped CoreFoundation symbol {name}");
+            };
+            assert!(crate::abi::marshal::is_marshallable(abi), "{name}");
+        }
+
+        let appkit = darwin::images::open(Some("AppKit")).expect("AppKit handle");
+        assert_eq!(
+            framework_symbol(appkit_row, "NSRunAlertPanel"),
+            Some(crate::shims::nslog::native::run_alert_panel() as usize as u64)
+        );
+        assert_eq!(
+            framework_symbol(appkit_row, "NSRunInformationalAlertPanel"),
+            Some(crate::shims::nslog::native::run_informational_alert_panel() as usize as u64)
+        );
+        assert!(darwin::images::symbol(appkit, "NSRunAlertPanel").is_some());
+        assert!(darwin::images::symbol(appkit, "NSRunInformationalAlertPanel").is_some());
+
+        assert_eq!(
+            framework_symbol(foundation_row, "NSLog"),
+            Some(crate::shims::nslog::native::nslog() as usize as u64)
+        );
+        assert_eq!(
+            framework_symbol(foundation_row, "NSLogv"),
+            Some(crate::shims::nslog::native::nslogv() as usize as u64)
+        );
+        assert!(darwin::images::symbol(foundation, "NSLog").is_some());
+        assert!(darwin::images::symbol(foundation, "NSLogv").is_some());
+        assert!(crate::shims::is_shimmed("_NSLogv"));
+        assert!(matches!(
+            crate::abi::table::lookup(0, "NSLogv"),
+            crate::abi::table::Lookup::Known(_)
+        ));
     }
 }

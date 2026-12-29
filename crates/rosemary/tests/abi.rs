@@ -1346,8 +1346,13 @@ fn inset_rect_returns_the_guest_buffer_and_writes_all_four_doubles() {
     assert_eq!(ctx.rax, dest);
     let mut bytes = [0; 32];
     AddressSpace::read(&mem, dest, &mut bytes).unwrap();
-    for (chunk, expected) in bytes.chunks_exact(8).zip([12.0_f64, 23.0, 26.0, 34.0]) {
-        assert_eq!(chunk, expected.to_le_bytes());
+    for (chunk, expected) in bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip([12.0_f64, 23.0, 26.0, 34.0])
+    {
+        assert_eq!(*chunk, expected.to_le_bytes());
     }
 }
 
