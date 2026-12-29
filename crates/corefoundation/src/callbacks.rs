@@ -24,20 +24,20 @@ pub struct KeyCallBacks {
     pub hash: Option<unsafe extern "C" fn(CFTypeRef) -> usize>,
 }
 
-unsafe extern "C" fn retain(_allocator: *const c_void, value: CFTypeRef) -> CFTypeRef {
+pub unsafe extern "C" fn retain(_allocator: *const c_void, value: CFTypeRef) -> CFTypeRef {
     // SAFETY: `kCFType*CallBacks` says the values are CoreFoundation objects.
     unsafe { crate::api::CFRetain(value) }
 }
 
-unsafe extern "C" fn release(_allocator: *const c_void, value: CFTypeRef) {
+pub unsafe extern "C" fn release(_allocator: *const c_void, value: CFTypeRef) {
     unsafe { crate::api::CFRelease(value) }
 }
 
-unsafe extern "C" fn equal(a: CFTypeRef, b: CFTypeRef) -> u8 {
+pub unsafe extern "C" fn equal(a: CFTypeRef, b: CFTypeRef) -> u8 {
     unsafe { crate::api::CFEqual(a, b) }
 }
 
-unsafe extern "C" fn hash(value: CFTypeRef) -> usize {
+pub unsafe extern "C" fn hash(value: CFTypeRef) -> usize {
     unsafe { crate::api::CFHash(value) }
 }
 
@@ -172,6 +172,25 @@ impl Policy {
             // SAFETY: a callback the caller supplied, called as it declared it.
             Some(f) => unsafe { f(value) },
             None => value as usize,
+        }
+    }
+
+    /// Lookup hashes foreign keys before comparing them.
+    pub fn comparable_with(&self, other: &Policy) -> bool {
+        self.values_comparable_with(other)
+            && match (self.hash, other.hash) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+                _ => false,
+            }
+    }
+
+    /// Values are compared directly, without a hash lookup.
+    pub fn values_comparable_with(&self, other: &Policy) -> bool {
+        match (self.equal, other.equal) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+            _ => false,
         }
     }
 }

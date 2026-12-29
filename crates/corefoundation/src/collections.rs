@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use hashbrown::HashTable;
 
@@ -34,6 +34,8 @@ pub struct ArrayContents {
     /// is a field, and a mutation of an immutable array is refused *by name*
     /// rather than quietly allowed - which is what Apple's raise amounts to.
     pub mutable: bool,
+    /// Find-result pointers stay valid even after the source array is released.
+    pub(crate) storage: Arc<[crate::api::CFRange]>,
 }
 
 impl Drop for ArrayContents {
@@ -47,9 +49,14 @@ impl Drop for ArrayContents {
 pub fn array_class() -> &'static Class {
     static CLASS: OnceLock<usize> = OnceLock::new();
     let p = *CLASS.get_or_init(|| {
-        objc::class::ptr(register::<ArrayContents>(
+        // Literal arrays also report the type of NSArray, without inheriting mutation.
+        let base = crate::base::abstract_class(c"NSArray", None);
+        crate::base::note_type_class(base);
+        let mutable = crate::base::abstract_class(c"NSMutableArray", Some(base));
+        objc::class::ptr(crate::boxed::register::<ArrayContents>(
             c"__NSCFArray",
-            crate::base::mutable_pair(c"NSArray", c"NSMutableArray"),
+            Some(mutable),
+            false,
         )) as usize
     });
     // SAFETY: a leaked `Class` this crate registered.
@@ -65,6 +72,59 @@ pub fn new_array(values: &[CFTypeRef], policy: Policy, mutable: bool) -> CFTypeR
             values,
             policy,
             mutable,
+            storage: Arc::from([]),
+        },
+    )
+}
+
+/// Build an immutable array of pointers to `ranges`, which it keeps alive.
+///
+/// The elements are not objects: they are addresses of the `CFRange`s copied
+/// into the array's own storage, which is what
+/// `CFStringCreateArrayWithFindResults` documents and what its caller reads
+/// with `CFArrayGetValueAtIndex`. The null policy is what stops the array
+/// trying to retain, release or compare them as objects.
+pub fn new_range_array(ranges: &[crate::api::CFRange]) -> CFTypeRef {
+    let storage: Arc<[crate::api::CFRange]> = Arc::from(ranges);
+    let values: Vec<CFTypeRef> = storage
+        .iter()
+        .map(|range| range as *const crate::api::CFRange as CFTypeRef)
+        .collect();
+    make(
+        array_class(),
+        ArrayContents {
+            values,
+            policy: Policy::NONE,
+            mutable: false,
+            storage,
+        },
+    )
+}
+
+/// Copy values and their backing without treating raw pointers as objects.
+///
+/// # Safety
+///
+/// `object` must be null or a live array.
+pub unsafe fn copy_array(object: CFTypeRef, mutable: bool) -> CFTypeRef {
+    let snapshot = if let Some(a) =
+        unsafe { crate::boxed::contents_ref::<ArrayContents>(object, array_class()) }
+    {
+        (a.values.clone(), a.policy, Arc::clone(&a.storage))
+    } else if let Some(a) = unsafe { array_view(object) } {
+        (a.values.to_vec(), a.policy, Arc::from([]))
+    } else {
+        return std::ptr::null();
+    };
+    let (values, policy, storage) = snapshot;
+    let values = values.into_iter().map(|v| policy.retain(v)).collect();
+    make(
+        array_class(),
+        ArrayContents {
+            values,
+            policy,
+            mutable,
+            storage,
         },
     )
 }
@@ -77,6 +137,50 @@ pub unsafe fn array<'a>(object: CFTypeRef) -> Option<&'a mut ArrayContents> {
         None => unsafe { crate::literal::array(object) },
         found => found,
     }
+}
+
+/// Clang's `__objc_arrayobj` points into `__objc_arraydata` in the same image.
+#[repr(C)]
+pub struct ConstantArray {
+    pub isa: *const Class,
+    pub count: usize,
+    pub objects: *const CFTypeRef,
+}
+
+pub struct ArrayView<'a> {
+    pub values: &'a [CFTypeRef],
+    pub policy: Policy,
+}
+
+/// Borrow a heap or image-backed array without taking ownership of its elements.
+///
+/// # Safety
+///
+/// `object` must be null or a live object. Its storage must remain valid and
+/// unmodified for `'a`.
+pub unsafe fn array_view<'a>(object: CFTypeRef) -> Option<ArrayView<'a>> {
+    if let Some(array) =
+        unsafe { crate::boxed::contents_ref::<ArrayContents>(object, array_class()) }
+    {
+        return Some(ArrayView {
+            values: &array.values,
+            policy: array.policy,
+        });
+    }
+    if unsafe { crate::base::class_of(object) }?.name_str() != "NSConstantArray" {
+        return None;
+    }
+    // SAFETY: the image supplies exactly `count` pointers for a nonempty literal.
+    let array = unsafe { &*object.cast::<ConstantArray>() };
+    let values = if array.count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(array.objects, array.count) }
+    };
+    Some(ArrayView {
+        values,
+        policy: Policy::from_type_callbacks(),
+    })
 }
 
 //
@@ -224,6 +328,146 @@ impl SetContents {
     }
 }
 
+/// A bag entry: one held reference and how many times the caller added it.
+struct BagEntry {
+    value: CFTypeRef,
+    count: usize,
+}
+
+/// A multiset with one retained representative per distinct value. Equal
+/// insertions only increase its count; equality is defined by the callbacks.
+pub struct BagContents {
+    entries: Vec<BagEntry>,
+    index: HashIndex,
+    pub policy: Policy,
+}
+
+impl Drop for BagContents {
+    fn drop(&mut self) {
+        let policy = self.policy;
+        for value in self.take_all() {
+            policy.release(value);
+        }
+    }
+}
+
+impl BagContents {
+    pub fn new(policy: Policy) -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashIndex::default(),
+            policy,
+        }
+    }
+
+    /// The number of *distinct* values, not the sum of their counts.
+    pub fn distinct_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The total number of occurrences.
+    pub fn len(&self) -> usize {
+        self.entries.iter().map(|entry| entry.count).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn count_of(&self, value: CFTypeRef) -> usize {
+        let hash = HashIndex::mix(self.policy.hash(value));
+        self.find(value, hash)
+            .map_or(0, |at| self.entries[at].count)
+    }
+
+    fn find(&self, value: CFTypeRef, hash: u64) -> Option<usize> {
+        let policy = self.policy;
+        self.index
+            .find(hash, |at| policy.equal(self.entries[at].value, value))
+    }
+
+    /// The member equal to `value`, or null.
+    pub fn member(&self, value: CFTypeRef) -> CFTypeRef {
+        let hash = HashIndex::mix(self.policy.hash(value));
+        self.find(value, hash)
+            .map_or(std::ptr::null(), |at| self.entries[at].value)
+    }
+
+    pub fn contains(&self, value: CFTypeRef) -> bool {
+        !self.member(value).is_null()
+    }
+
+    /// Add an occurrence, retaining `value` only if no equal member is present.
+    pub fn insert(&mut self, value: CFTypeRef) {
+        let hash = HashIndex::mix(self.policy.hash(value));
+        if let Some(at) = self.find(value, hash) {
+            self.entries[at].count += 1;
+        } else {
+            let value = self.policy.retain(value);
+            self.entries.push(BagEntry { value, count: 1 });
+            self.index.push(hash);
+        }
+    }
+
+    /// Remove one occurrence, returning the held reference only for the last.
+    pub fn remove(&mut self, value: CFTypeRef) -> Option<CFTypeRef> {
+        let hash = HashIndex::mix(self.policy.hash(value));
+        let at = self.find(value, hash)?;
+        if self.entries[at].count > 1 {
+            self.entries[at].count -= 1;
+            return None;
+        }
+        self.index.swap_remove(at);
+        Some(self.entries.swap_remove(at).value)
+    }
+
+    /// Remove every occurrence of `value`, returning its one held reference.
+    pub fn remove_all_of(&mut self, value: CFTypeRef) -> Option<CFTypeRef> {
+        let hash = HashIndex::mix(self.policy.hash(value));
+        let at = self.find(value, hash)?;
+        self.index.swap_remove(at);
+        Some(self.entries.swap_remove(at).value)
+    }
+
+    /// Remove all entries, returning one owned reference per distinct value.
+    pub fn take_all(&mut self) -> Vec<CFTypeRef> {
+        self.index.clear();
+        self.entries.drain(..).map(|entry| entry.value).collect()
+    }
+
+    /// Each value, once per occurrence, in storage order.
+    pub fn values(&self) -> Vec<CFTypeRef> {
+        self.entries
+            .iter()
+            .flat_map(|entry| std::iter::repeat_n(entry.value, entry.count))
+            .collect()
+    }
+}
+
+pub fn bag_class() -> &'static Class {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+    let p = *CLASS.get_or_init(|| {
+        objc::class::ptr(register::<BagContents>(
+            c"__NSCFBag",
+            crate::base::mutable_pair(c"NSBag", c"NSMutableBag"),
+        )) as usize
+    });
+    // SAFETY: a leaked `Class` this crate registered.
+    unsafe { &*(p as *const Class) }
+}
+
+/// Build an empty bag with `policy`.
+pub fn new_bag(policy: Policy) -> CFTypeRef {
+    make(bag_class(), BagContents::new(policy))
+}
+
+/// # Safety
+///
+/// As [`contents`].
+pub unsafe fn bag<'a>(object: CFTypeRef) -> Option<&'a mut BagContents> {
+    unsafe { contents(object, bag_class()) }
+}
+
 pub fn set_class() -> &'static Class {
     static CLASS: OnceLock<usize> = OnceLock::new();
     let p = *CLASS.get_or_init(|| {
@@ -337,8 +581,7 @@ impl DictionaryContents {
         Some(self.entries.swap_remove(at))
     }
 
-    /// Remove and release the pair whose key is equal to `key`. The pair is out
-    /// of the dictionary before a release can run guest code.
+    /// Remove and release the pair whose key is equal to `key`.
     pub fn discard(&mut self, key: CFTypeRef) {
         if let Some((key, value)) = self.remove(key) {
             self.keys.release(key);
@@ -356,9 +599,17 @@ impl DictionaryContents {
 pub fn dictionary_class() -> &'static Class {
     static CLASS: OnceLock<usize> = OnceLock::new();
     let p = *CLASS.get_or_init(|| {
-        objc::class::ptr(register::<DictionaryContents>(
+        // `NSDictionary` is the type, not `NSMutableDictionary`: a constant or
+        // guest-emitted dictionary reports `CFDictionaryGetTypeID()` because it
+        // descends from `NSDictionary`, and the heap dictionary has to report
+        // the same one.
+        let base = crate::base::abstract_class(c"NSDictionary", None);
+        crate::base::note_type_class(base);
+        let mutable = crate::base::abstract_class(c"NSMutableDictionary", Some(base));
+        objc::class::ptr(crate::boxed::register::<DictionaryContents>(
             c"__NSCFDictionary",
-            crate::base::mutable_pair(c"NSDictionary", c"NSMutableDictionary"),
+            Some(mutable),
+            false,
         )) as usize
     });
     // SAFETY: a leaked `Class` this crate registered.
@@ -386,6 +637,212 @@ pub unsafe fn dictionary<'a>(object: CFTypeRef) -> Option<&'a mut DictionaryCont
         None => unsafe { crate::literal::dictionary(object) },
         found => found,
     }
+}
+
+/// A shared borrow of a heap dictionary, for the queries that only read.
+///
+/// A read-only question still went through [`dictionary`], which hands out
+/// `&mut`; two threads reading one dictionary, or a read inside a callback a
+/// release ran, then held two `&mut` to the same contents, which is undefined
+/// even though neither writes. Mirrors [`ArrayView`].
+pub struct DictionaryView<'a> {
+    contents: &'a DictionaryContents,
+}
+
+impl DictionaryView<'_> {
+    pub fn entries(&self) -> &[(CFTypeRef, CFTypeRef)] {
+        self.contents.entries()
+    }
+
+    pub fn len(&self) -> usize {
+        self.contents.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.contents.is_empty()
+    }
+
+    pub fn get(&self, key: CFTypeRef) -> Option<CFTypeRef> {
+        self.contents.get(key)
+    }
+
+    pub fn keys(&self) -> Policy {
+        self.contents.keys
+    }
+
+    pub fn values(&self) -> Policy {
+        self.contents.values
+    }
+
+    /// Whether the object was created mutable. A field set at creation, so
+    /// reading it through a shared borrow is as sound as any other field.
+    pub fn mutable(&self) -> bool {
+        self.contents.mutable
+    }
+}
+
+/// Borrow a heap dictionary's contents without claiming exclusive access.
+///
+/// # Safety
+///
+/// `object` must be null or a live object. Its contents must remain valid and
+/// unmodified for `'a`.
+pub unsafe fn dictionary_view<'a>(object: CFTypeRef) -> Option<DictionaryView<'a>> {
+    let contents =
+        unsafe { crate::boxed::contents_ref::<DictionaryContents>(object, dictionary_class()) }?;
+    Some(DictionaryView { contents })
+}
+
+/// Find a key without borrowing the dictionary across callbacks.
+///
+/// # Safety
+///
+/// `object` must be a live dictionary; callbacks must not mutate its keys.
+pub unsafe fn dictionary_position(object: CFTypeRef, key: CFTypeRef) -> Option<usize> {
+    let policy = unsafe { dictionary_view(object) }?.keys();
+    let hash = HashIndex::mix(policy.hash(key));
+    let candidates: Vec<_> = {
+        let view = unsafe { dictionary_view(object) }?;
+        view.contents
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| view.contents.index.hashes[*at] == hash)
+            .map(|(at, &(stored, _))| (at, stored))
+            .collect()
+    };
+    candidates
+        .into_iter()
+        .find_map(|(at, stored)| policy.equal(stored, key).then_some(at))
+}
+
+/// Mutate only between callbacks, so callbacks can read the same dictionary.
+///
+/// # Safety
+///
+/// As [`dictionary_position`].
+pub unsafe fn dictionary_set(object: CFTypeRef, key: CFTypeRef, value: CFTypeRef) {
+    let Some((keys, values)) = (unsafe { dictionary_view(object) })
+        .filter(|d| d.mutable())
+        .map(|d| (d.keys(), d.values()))
+    else {
+        return;
+    };
+    let value = values.retain(value);
+    if let Some(at) = unsafe { dictionary_position(object, key) } {
+        let old = {
+            let d = unsafe { dictionary(object) }.expect("a dictionary");
+            std::mem::replace(&mut d.entries[at].1, value)
+        };
+        values.release(old);
+    } else {
+        let key = keys.retain(key);
+        let hash = HashIndex::mix(keys.hash(key));
+        let d = unsafe { dictionary(object) }.expect("a dictionary");
+        d.entries.push((key, value));
+        d.index.push(hash);
+    }
+}
+
+/// # Safety
+///
+/// As [`dictionary_position`].
+pub unsafe fn dictionary_discard(object: CFTypeRef, key: CFTypeRef) {
+    if !unsafe { dictionary_view(object) }.is_some_and(|d| d.mutable()) {
+        return;
+    }
+    let Some(at) = (unsafe { dictionary_position(object, key) }) else {
+        return;
+    };
+    let (key, value, keys, values) = {
+        let d = unsafe { dictionary(object) }.expect("a dictionary");
+        d.index.swap_remove(at);
+        let (key, value) = d.entries.swap_remove(at);
+        (key, value, d.keys, d.values)
+    };
+    keys.release(key);
+    values.release(value);
+}
+
+/// Remove all entries before invoking any release callback.
+///
+/// # Safety
+///
+/// `object` must be null or a live dictionary.
+pub unsafe fn dictionary_remove_all(object: CFTypeRef) {
+    let Some((entries, keys, values)) =
+        (unsafe { dictionary(object) })
+            .filter(|d| d.mutable)
+            .map(|d| {
+                let (keys, values) = (d.keys, d.values);
+                (d.take_all(), keys, values)
+            })
+    else {
+        return;
+    };
+    for (key, value) in entries {
+        keys.release(key);
+        values.release(value);
+    }
+}
+
+/// The compiler's constant dictionary layout, as `Foundation` registers
+/// `NSConstantDictionary`. Read here so `CFDictionary*` APIs see `@{ ... }`
+/// literals without copying.
+#[repr(C)]
+struct ConstantDictionary {
+    isa: *const Class,
+    _options: usize,
+    count: usize,
+    keys: *const CFTypeRef,
+    objects: *const CFTypeRef,
+}
+
+/// The `(keys, objects)` slices of a compiler-emitted `NSConstantDictionary`.
+///
+/// # Safety
+///
+/// `object` must be null or an object this runtime allocated or bound.
+pub unsafe fn constant_dictionary<'a>(
+    object: CFTypeRef,
+) -> Option<(&'a [CFTypeRef], &'a [CFTypeRef])> {
+    let class = unsafe { crate::base::class_of(object) }?;
+    let constant = objc::class::lookup(c"NSConstantDictionary")?;
+    if !class.chain().any(|c| std::ptr::eq(c, constant)) {
+        return None;
+    }
+    // SAFETY: an `NSConstantDictionary` has Clang's 5-word layout.
+    let dict = unsafe { &*(object as *const ConstantDictionary) };
+    let slice = |ptr: *const CFTypeRef, count: usize| -> &'a [CFTypeRef] {
+        if count == 0 || ptr.is_null() {
+            &[]
+        } else {
+            // SAFETY: Clang emits `count` object pointers in image data.
+            unsafe { std::slice::from_raw_parts(ptr, count) }
+        }
+    };
+    Some((
+        slice(dict.keys, dict.count),
+        slice(dict.objects, dict.count),
+    ))
+}
+
+/// Look up `key` in a compiler-emitted `NSConstantDictionary`.
+///
+/// # Safety
+///
+/// `object` and `key` must be null or objects this runtime allocated or bound.
+pub unsafe fn constant_dictionary_get(object: CFTypeRef, key: CFTypeRef) -> Option<CFTypeRef> {
+    if key.is_null() {
+        return None;
+    }
+    let (keys, objects) = unsafe { constant_dictionary(object) }?;
+    for (&candidate, &value) in keys.iter().zip(objects.iter()) {
+        if candidate == key || unsafe { crate::api::CFEqual(candidate, key) } != 0 {
+            return Some(value);
+        }
+    }
+    None
 }
 
 //
@@ -685,6 +1142,16 @@ pub fn new_data(bytes: Vec<u8>) -> CFTypeRef {
     make(data_class(), bytes)
 }
 
+/// The bytes of a data object, shared between readers.
+///
+/// # Safety
+///
+/// `object` must be null or a live object, unmodified for `'a`.
+pub unsafe fn data_ref<'a>(object: CFTypeRef) -> Option<&'a [u8]> {
+    // SAFETY: data_class stores a Vec<u8>, shared for the caller's borrow.
+    unsafe { crate::boxed::contents_ref::<Vec<u8>>(object, data_class()) }.map(Vec::as_slice)
+}
+
 /// # Safety
 ///
 /// As [`contents`].
@@ -700,6 +1167,19 @@ pub fn at(index: CFIndex, len: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_readers_share_the_same_bytes() {
+        let data = new_data(vec![1, 2, 3]);
+        // SAFETY: the object stays live and immutable across both borrows.
+        unsafe {
+            let first = data_ref(data).unwrap();
+            let second = data_ref(data).unwrap();
+            assert!(std::ptr::eq(first, second));
+            assert_eq!(first, &[1, 2, 3]);
+            crate::api::CFRelease(data);
+        }
+    }
 
     /// Plain integers posing as pointers, which `Policy::NONE` never reads.
     fn token(n: usize) -> CFTypeRef {
@@ -761,5 +1241,32 @@ mod tests {
         assert_eq!(set.member(token(5)), Some(token(3)));
         assert_eq!(set.member(token(2)), None);
         assert_eq!(set.values(), &[token(3)]);
+    }
+}
+
+#[cfg(test)]
+mod bag_tests {
+    use super::*;
+
+    #[test]
+    fn removing_all_occurrences_preserves_the_other_indexed_entries() {
+        let values = [0u8; 3];
+        let [first, second, third] = values
+            .each_ref()
+            .map(|value| std::ptr::from_ref(value).cast::<core::ffi::c_void>());
+        let mut bag = BagContents::new(Policy::NONE);
+        for value in [first, first, second, third, third] {
+            bag.insert(value);
+        }
+        assert_eq!(bag.remove_all_of(first), Some(first));
+        assert_eq!(bag.remove_all_of(first), None);
+        assert_eq!(bag.count_of(third), 2);
+        assert_eq!(bag.count_of(second), 1);
+        assert_eq!(bag.distinct_len(), 2);
+        let mut removed = bag.take_all();
+        removed.sort_unstable();
+        assert_eq!(removed, [second, third]);
+        assert!(bag.is_empty());
+        assert_eq!(bag.count_of(third), 0);
     }
 }

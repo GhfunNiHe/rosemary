@@ -812,6 +812,75 @@ pub fn new_source_with_affinity(
     make_source(Some(perform), info, Some(affinity))
 }
 
+/// Build an internal Rust-owned source that is never handed to C as a
+/// `CFRunLoopSourceRef`, so it does not register into `HANDLES` / `OPAQUE`.
+pub fn new_private_source(perform: Option<Perform>, info: usize) -> Arc<Source> {
+    Arc::new(Source {
+        signalled: AtomicBool::new(false),
+        perform,
+        info,
+        affinity: None,
+        valid: AtomicBool::new(true),
+        loops: Mutex::new(Vec::new()),
+    })
+}
+
+// Only explicit CF retains pin a loop beyond its thread's lifetime.
+struct LoopHandle {
+    borrowed: Weak<RunLoop>,
+    pin: Option<Arc<RunLoop>>,
+    retains: usize,
+}
+
+static LOOPS: Mutex<BTreeMap<usize, LoopHandle>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn try_retain(handle: CFTypeRef) -> bool {
+    let mut loops = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = loops.get_mut(&(handle as usize)) else {
+        return false;
+    };
+    if entry.retains == 0 {
+        entry.pin = Some(entry.borrowed.upgrade().expect("retaining a dead run loop"));
+    }
+    entry.retains = entry
+        .retains
+        .checked_add(1)
+        .expect("run loop retain overflow");
+    true
+}
+
+pub(crate) fn try_release(handle: CFTypeRef) -> bool {
+    let mut loops = LOOPS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = loops.get_mut(&(handle as usize)) else {
+        return false;
+    };
+    if entry.retains == 0 {
+        return true;
+    }
+    entry.retains -= 1;
+    if entry.retains == 0 {
+        let pin = entry.pin.take();
+        // RunLoop::drop unregisters the handle under this same lock.
+        drop(loops);
+        drop(pin);
+    }
+    true
+}
+
+/// Clone the `Arc<RunLoop>` behind a noted `CFRunLoopRef`.
+///
+/// # Safety
+///
+/// `handle` must be null or a live `CFRunLoopRef` this module created.
+pub unsafe fn from_handle(handle: CFTypeRef) -> Option<Arc<RunLoop>> {
+    LOOPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(handle as usize))?
+        .borrowed
+        .upgrade()
+}
+
 fn make_source(
     perform: Option<Perform>,
     info: usize,
@@ -863,6 +932,52 @@ pub fn is_noted<T: 'static>(handle: usize) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .get(&handle)
         == Some(&TypeId::of::<T>())
+}
+
+/// Remove `handle` from `HANDLES` and `OPAQUE` before its storage is freed so
+/// a reused heap address is never treated as an opaque run-loop handle.
+pub fn forget<T: 'static>(handle: *const T) {
+    let address = handle as usize;
+    let removed = {
+        let mut handles = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        if handles.get(&address) == Some(&TypeId::of::<T>()) {
+            handles.remove(&address);
+            true
+        } else {
+            false
+        }
+    };
+    if removed {
+        crate::base::forget_opaque(handle.cast());
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        forget(self);
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        forget(self);
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        forget(self);
+    }
+}
+
+impl Drop for RunLoop {
+    fn drop(&mut self) {
+        LOOPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(std::ptr::from_ref(self) as usize));
+        forget(self);
+    }
 }
 
 /// Build a timer, first due `after` from now and repeating every `interval`.
@@ -961,7 +1076,16 @@ fn wake_main() {
 
 fn fresh() -> Arc<RunLoop> {
     let loop_ = Arc::new(RunLoop::new());
-    note(Arc::as_ptr(&loop_));
+    let handle = Arc::as_ptr(&loop_);
+    note(handle);
+    LOOPS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        handle as usize,
+        LoopHandle {
+            borrowed: Arc::downgrade(&loop_),
+            pin: None,
+            retains: 0,
+        },
+    );
     loop_
 }
 
@@ -1360,5 +1484,28 @@ mod tests {
         );
         loop_.run_in_mode(DEFAULT_MODE, 0.01, true);
         assert!(SEEN.with(|s| s.get()) > 0);
+    }
+
+    #[test]
+    fn retained_thread_run_loop_survives_thread_exit() {
+        let raw = std::thread::spawn(|| {
+            // SAFETY: returns this thread's live run loop.
+            let current = unsafe { crate::api::CFRunLoopGetCurrent() };
+            assert!(!current.is_null());
+            // SAFETY: live run loop returned for this thread.
+            unsafe { crate::api::CFRetain(current) };
+            current as usize
+        })
+        .join()
+        .unwrap();
+        let handle = raw as CFTypeRef;
+        // SAFETY: retained by the worker thread before exiting.
+        assert!(unsafe { from_handle(handle) }.is_some());
+        // SAFETY: still pinned alive.
+        unsafe { crate::api::CFRunLoopWakeUp(handle) };
+        // SAFETY: balanced with the retain taken on the worker thread.
+        unsafe { crate::api::CFRelease(handle) };
+        // SAFETY: the final release dropped the loop and unregistered it.
+        assert!(unsafe { from_handle(handle) }.is_none());
     }
 }

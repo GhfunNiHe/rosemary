@@ -48,6 +48,7 @@ pub fn bootstrap() {
         string::constant_class();
         collections::array_class();
         collections::set_class();
+        collections::bag_class();
         collections::dictionary_class();
         collections::number_class();
         collections::boolean_class();
@@ -76,6 +77,7 @@ exports::exports! {
         "CFAllocatorCreate" => api::CFAllocatorCreate,
         "CFStringCreateWithFileSystemRepresentation" => api::CFStringCreateWithFileSystemRepresentation,
         "CFStringCreateWithCStringNoCopy" => api::CFStringCreateWithCStringNoCopy,
+        "CFStringCreateWithPascalString" => api::CFStringCreateWithPascalString,
         "CFStringCreateWithBytes" => api::CFStringCreateWithBytes,
         "CFStringCreateWithCharacters" => api::CFStringCreateWithCharacters,
         "CFStringCreateWithCharactersNoCopy" => api::CFStringCreateWithCharactersNoCopy,
@@ -85,19 +87,28 @@ exports::exports! {
         "CFStringGetDoubleValue" => api::CFStringGetDoubleValue,
         "CFStringGetMaximumSizeForEncoding" => api::CFStringGetMaximumSizeForEncoding,
         "CFStringGetCStringPtr" => api::CFStringGetCStringPtr,
+        "CFStringGetPascalString" => api::CFStringGetPascalString,
         "CFStringGetBytes" => api::CFStringGetBytes,
+        "CFStringCreateFromExternalRepresentation" => api::CFStringCreateFromExternalRepresentation,
         "CFStringCreateExternalRepresentation" => api::CFStringCreateExternalRepresentation,
         "CFStringCompare" => api::CFStringCompare,
         "CFStringHasPrefix" => api::CFStringHasPrefix,
         "CFStringHasSuffix" => api::CFStringHasSuffix,
         "CFNullGetTypeID" => api::CFNullGetTypeID,
         "CFBagGetTypeID" => api::CFBagGetTypeID,
+        "CFBagCreateMutable" => api::CFBagCreateMutable,
+        "CFBagAddValue" => api::CFBagAddValue,
+        "CFBagContainsValue" => api::CFBagContainsValue,
+        "CFBagRemoveValue" => api::CFBagRemoveValue,
+        "CFBagRemoveAllValues" => api::CFBagRemoveAllValues,
+        "CFBagGetCount" => api::CFBagGetCount,
+        "CFBagGetCountOfValue" => api::CFBagGetCountOfValue,
+        "CFBagGetValue" => api::CFBagGetValue,
         "CFCopyTypeIDDescription" => api::CFCopyTypeIDDescription,
         "CFStringCompareWithOptions" => api::CFStringCompareWithOptions,
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
         "CFStringFind" => api::CFStringFind,
         "CFStringFindWithOptionsAndLocale" => api::CFStringFindWithOptionsAndLocale,
-        "CFDictionaryRemoveValue" => api::CFDictionaryRemoveValue,
         "CFMachPortCreateRunLoopSource" => api::CFMachPortCreateRunLoopSource,
         "CFMachPortInvalidate" => api::CFMachPortInvalidate,
         "CFStringGetRangeOfCharacterClusterAtIndex"
@@ -108,6 +119,7 @@ exports::exports! {
         "CFStringGetRangeOfComposedCharactersAtIndex"
             => api::CFStringGetRangeOfComposedCharactersAtIndex,
         "CFStringCreateArrayBySeparatingStrings" => api::CFStringCreateArrayBySeparatingStrings,
+        "CFStringCreateArrayWithFindResults" => api::CFStringCreateArrayWithFindResults,
         "CFArrayGetValues" => api::CFArrayGetValues,
         "CFDictionaryReplaceValue" => api::CFDictionaryReplaceValue,
         "CFStringCreateMutable" => api::CFStringCreateMutable,
@@ -123,6 +135,8 @@ exports::exports! {
         "CFStringAppend" => api::CFStringAppend,
         "CFStringInsert" => api::CFStringInsert,
         "CFStringDelete" => api::CFStringDelete,
+        "CFStringTrim" => api::CFStringTrim,
+        "CFStringTrimWhitespace" => api::CFStringTrimWhitespace,
         "CFStringAppendCString" => api::CFStringAppendCString,
         "CFStringReplace" => api::CFStringReplace,
         "CFStringReplaceAll" => api::CFStringReplaceAll,
@@ -135,6 +149,7 @@ exports::exports! {
         "CFArrayApplyFunction" => api::CFArrayApplyFunction,
         "CFArrayExchangeValuesAtIndices" => api::CFArrayExchangeValuesAtIndices,
         "CFArraySortValues" => api::CFArraySortValues,
+        "CFArrayBSearchValues" => api::CFArrayBSearchValues,
         "CFArrayCreateCopy" => api::CFArrayCreateCopy,
         "CFArrayCreateMutableCopy" => api::CFArrayCreateMutableCopy,
         "CFArraySetValueAtIndex" => api::CFArraySetValueAtIndex,
@@ -162,8 +177,11 @@ exports::exports! {
         "CFDictionaryApplyFunction" => api::CFDictionaryApplyFunction,
         "CFDictionaryGetValueIfPresent" => api::CFDictionaryGetValueIfPresent,
         "CFDictionaryContainsKey" => api::CFDictionaryContainsKey,
+        "CFDictionaryContainsValue" => api::CFDictionaryContainsValue,
         "CFDictionaryGetKeysAndValues" => api::CFDictionaryGetKeysAndValues,
         "CFDictionaryAddValue" => api::CFDictionaryAddValue,
+        "CFDictionaryRemoveValue" => api::CFDictionaryRemoveValue,
+        "CFDictionaryRemoveAllValues" => api::CFDictionaryRemoveAllValues,
         "CFNumberGetType" => api::CFNumberGetType,
         "CFNumberIsFloatType" => api::CFNumberIsFloatType,
         "CFNumberGetByteSize" => api::CFNumberGetByteSize,
@@ -177,6 +195,7 @@ exports::exports! {
         "CFDataReplaceBytes" => api::CFDataReplaceBytes,
         "CFUUIDGetTypeID" => api::CFUUIDGetTypeID,
         "CFUUIDCreate" => api::CFUUIDCreate,
+        "CFUUIDCreateFromString" => api::CFUUIDCreateFromString,
         "CFUUIDCreateFromUUIDBytes" => api::CFUUIDCreateFromUUIDBytes,
         "CFUUIDGetUUIDBytes" => api::CFUUIDGetUUIDBytes,
         "CFUUIDCreateString" => api::CFUUIDCreateString,
@@ -202,7 +221,9 @@ exports::exports! {
         "CFURLCopyAbsoluteURL" => api::CFURLCopyAbsoluteURL,
         "CFURLCopyPath" => api::CFURLCopyPath,
         "CFURLCopyLastPathComponent" => api::CFURLCopyLastPathComponent,
+        "CFURLCopyPathExtension" => api::CFURLCopyPathExtension,
         "CFURLCopyScheme" => api::CFURLCopyScheme,
+        "CFURLCanBeDecomposed" => api::CFURLCanBeDecomposed,
         "CFURLCopyHostName" => api::CFURLCopyHostName,
         "CFURLGetPortNumber" => api::CFURLGetPortNumber,
         "CFURLHasDirectoryPath" => api::CFURLHasDirectoryPath,
@@ -260,6 +281,7 @@ exports::exports! {
         "CFDataGetBytes" => api::CFDataGetBytes,
         "CFStringGetSystemEncoding" => api::CFStringGetSystemEncoding,
         "CFStringConvertWindowsCodepageToEncoding" => api::CFStringConvertWindowsCodepageToEncoding,
+        "CFStringConvertEncodingToWindowsCodepage" => api::CFStringConvertEncodingToWindowsCodepage,
         "CFStringConvertEncodingToNSStringEncoding" => api::CFStringConvertEncodingToNSStringEncoding,
         "CFStringConvertNSStringEncodingToEncoding" => api::CFStringConvertNSStringEncodingToEncoding,
         "CFStringConvertIANACharSetNameToEncoding" => api::CFStringConvertIANACharSetNameToEncoding,
@@ -333,15 +355,19 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     static EMPTY_ARRAY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     static EMPTY_DICTIONARY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let empty_array = *EMPTY_ARRAY.get_or_init(|| {
-        collections::new_array(&[], callbacks::Policy::from_type_callbacks(), false) as usize
+        let ptr = collections::new_array(&[], callbacks::Policy::from_type_callbacks(), false);
+        objc::arc::make_immortal(ptr as objc::object::Id);
+        ptr as usize
     });
     let empty_dictionary = *EMPTY_DICTIONARY.get_or_init(|| {
-        collections::new_dictionary(
+        let ptr = collections::new_dictionary(
             &[],
             callbacks::Policy::from_key_callbacks(),
             callbacks::Policy::from_type_callbacks(),
             false,
-        ) as usize
+        );
+        objc::arc::make_immortal(ptr as objc::object::Id);
+        ptr as usize
     });
     let mut out = vec![
         (
@@ -382,6 +408,11 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         (
             "_kCFTypeSetCallBacks".to_string(),
             &callbacks::TYPE_KEY_CALLBACKS as *const _ as usize as u64,
+        ),
+        // CFBagCallBacks has the same layout as CFDictionaryKeyCallBacks.
+        (
+            "_kCFTypeBagCallBacks".to_string(),
+            &api::TYPE_BAG_CALLBACKS as *const _ as usize as u64,
         ),
         (
             "_kCFCopyStringSetCallBacks".to_string(),
@@ -819,6 +850,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trimming_repeated_strings_matches_whole_prefixes_then_suffixes() {
+        bootstrap();
+        for (source, pattern, expected) in [
+            ("* * * *abc * ", "* ", "*abc "),
+            ("ababcabab", "ab", "c"),
+            ("ababa", "aba", "ba"),
+            ("abc", "", "abc"),
+            ("xyzxyz", "xyz", ""),
+            ("😀中😀😀", "😀", "中"),
+        ] {
+            let original = string::from_bytes(source.as_bytes(), false);
+            let trim = string::from_bytes(pattern.as_bytes(), false);
+            unsafe {
+                let target = api::CFStringCreateMutableCopy(std::ptr::null(), 0, original);
+                api::CFStringTrim(target, trim);
+                assert_eq!(
+                    string::as_string(target).unwrap().utf8(),
+                    expected.as_bytes()
+                );
+                api::CFStringTrim(original, trim);
+                assert_eq!(
+                    string::as_string(original).unwrap().utf8(),
+                    source.as_bytes()
+                );
+                api::CFRelease(target);
+                api::CFRelease(trim);
+                api::CFRelease(original);
+            }
+        }
+    }
+
+    #[test]
+    fn trimming_whitespace_includes_line_breaks_and_zero_width_spaces() {
+        bootstrap();
+        for (input, expected) in [
+            ("\t\nabc def\r ", "abc def"),
+            ("\u{200b}中\u{3000}文\u{2029}\u{00a0}", "中\u{3000}文"),
+            ("\u{0085}\u{2028}", ""),
+            (" \u{feff}\0 ", "\u{feff}\0"),
+        ] {
+            let target = string::new_mutable();
+            unsafe {
+                string::set_bytes(target, input.as_bytes());
+                api::CFStringTrimWhitespace(target);
+                assert_eq!(
+                    string::as_string(target).unwrap().utf8(),
+                    expected.as_bytes()
+                );
+                api::CFRelease(target);
+            }
+        }
+    }
+
+    #[test]
+    fn trimming_preserves_unpaired_surrogates_and_allows_self_aliasing() {
+        bootstrap();
+        let target = string::new_mutable();
+        let marker = string::from_utf16(&[0xd800]);
+        unsafe {
+            string::set_utf16(target, &[0xd800, 0xd801, 0xd800]);
+            api::CFStringTrim(target, marker);
+            assert_eq!(string::as_string(target).unwrap().utf16(), [0xd801]);
+            api::CFStringTrim(target, target);
+            assert_eq!(api::CFStringGetLength(target), 0);
+            api::CFRelease(marker);
+            api::CFRelease(target);
+        }
+    }
+
     /// Case mapping is Unicode's, in whichever representation the string has,
     /// and only a mutable string is rewritten.
     #[test]
@@ -950,6 +1051,99 @@ mod tests {
         let marked: Vec<u8> = [0, 0, 0xFE, 0xFF].into_iter().chain(be32).collect();
         assert_eq!(read(&marked, string::encoding::UTF32), text);
         assert_eq!(read(&be16, string::encoding::UTF16_BE), text);
+    }
+
+    #[test]
+    fn external_strings_honor_byte_order_marks_and_explicit_encodings() {
+        use string::encoding::{UTF8, UTF16, UTF16_BE, UTF32};
+        bootstrap();
+        for (encoding, bytes, expected) in [
+            (UTF8, b"\xef\xbb\xbfA\0B".as_slice(), "A\0B"),
+            (UTF16, b"\xff\xfeA\0", "A"),
+            (UTF16, b"\0A", "A"),
+            (UTF16_BE, b"\xfe\xff\0A", "\u{feff}A"),
+            (UTF32, b"\0\0\xfe\xff\0\0\0A", "A"),
+            (UTF32, b"\0\0\0A", "A"),
+            (UTF8, b"", ""),
+        ] {
+            let data = collections::new_data(bytes.to_vec());
+            unsafe {
+                let decoded =
+                    api::CFStringCreateFromExternalRepresentation(std::ptr::null(), data, encoding);
+                api::CFRelease(data);
+                assert_eq!(
+                    string::as_string(decoded).unwrap().utf8(),
+                    expected.as_bytes()
+                );
+                api::CFRelease(decoded);
+            }
+        }
+    }
+
+    #[test]
+    fn external_utf8_substrings_use_utf16_offsets() {
+        bootstrap();
+        let data = collections::new_data("\u{4e2d}\u{1f3a9}B".as_bytes().to_vec());
+        unsafe {
+            let decoded = api::CFStringCreateFromExternalRepresentation(
+                std::ptr::null(),
+                data,
+                string::encoding::UTF8,
+            );
+            api::CFRelease(data);
+            assert_eq!(api::CFStringGetLength(decoded), 4);
+            let pair = api::CFStringCreateWithSubstring(std::ptr::null(), decoded, 1, 2);
+            assert_eq!(
+                string::as_string(pair).unwrap().utf8(),
+                "\u{1f3a9}".as_bytes()
+            );
+            api::CFRelease(pair);
+            api::CFRelease(decoded);
+        }
+    }
+
+    #[test]
+    fn external_strings_reject_undecodable_data() {
+        use string::encoding::{ASCII, UTF8, UTF32_BE};
+        bootstrap();
+        for (encoding, bytes) in [
+            (UTF8, b"\xc0\x80".as_slice()),
+            (ASCII, b"\xff"),
+            (UTF32_BE, b"\x00\x11\x00\x00"),
+            (u32::MAX, b"abc"),
+        ] {
+            let data = collections::new_data(bytes.to_vec());
+            unsafe {
+                let decoded =
+                    api::CFStringCreateFromExternalRepresentation(std::ptr::null(), data, encoding);
+                assert!(decoded.is_null());
+                api::CFRelease(data);
+            }
+        }
+    }
+
+    #[test]
+    fn external_strings_round_trip_non_bmp_text_and_embedded_nuls() {
+        use string::encoding::{UTF8, UTF16, UTF16_LE, UTF32, UTF32_BE};
+        bootstrap();
+        let text = "A\0\u{1f3a9}".as_bytes();
+        let original = string::from_bytes(text, false);
+        for encoding in [UTF8, UTF16, UTF16_LE, UTF32, UTF32_BE] {
+            unsafe {
+                let data = api::CFStringCreateExternalRepresentation(
+                    std::ptr::null(),
+                    original,
+                    encoding,
+                    0,
+                );
+                let decoded =
+                    api::CFStringCreateFromExternalRepresentation(std::ptr::null(), data, encoding);
+                assert_eq!(string::as_string(decoded).unwrap().utf8(), text);
+                api::CFRelease(decoded);
+                api::CFRelease(data);
+            }
+        }
+        unsafe { api::CFRelease(original) };
     }
 
     /// `CFStringGetBytes` in UTF-16: the byte order the encoding names, a mark
@@ -1490,6 +1684,137 @@ mod collection_tests {
             assert_eq!(seen, values[1..], "an out-of-bounds range is ignored");
             api::CFRelease(array);
         }
+    }
+
+    /// A binary search returns the element's absolute index, or the index it
+    /// would be inserted at when absent, and restricts itself to the requested
+    /// range.
+    #[test]
+    fn array_bsearch_values_finds_elements_in_its_range() {
+        bootstrap();
+        unsafe extern "C" fn compare(a: CFTypeRef, b: CFTypeRef, _context: *mut c_void) -> CFIndex {
+            match (a as usize).cmp(&(b as usize)) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }
+        }
+
+        // SAFETY: raw values are not objects, callbacks are NULL, and the
+        // comparator context is unused.
+        unsafe {
+            let values = [
+                10usize as CFTypeRef,
+                20usize as CFTypeRef,
+                30usize as CFTypeRef,
+                40usize as CFTypeRef,
+                50usize as CFTypeRef,
+            ];
+            let array = api::CFArrayCreate(std::ptr::null(), values.as_ptr(), 5, std::ptr::null());
+            let search = |location, length, needle| {
+                api::CFArrayBSearchValues(
+                    array,
+                    location,
+                    length,
+                    needle as CFTypeRef,
+                    Some(compare),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(search(0, 5, 10), 0);
+            assert_eq!(search(0, 5, 30), 2);
+            assert_eq!(search(0, 5, 50), 4);
+            assert_eq!(search(0, 5, 25), 2);
+            assert_eq!(search(0, 5, 5), 0);
+            assert_eq!(search(0, 5, 55), 5);
+            assert_eq!(search(1, 3, 20), 1);
+            assert_eq!(search(1, 3, 40), 3);
+            assert_eq!(search(1, 3, 10), 1);
+            assert_eq!(search(0, 0, 30), 0);
+            assert_eq!(search(0, 9, 30), -1);
+            assert_eq!(search(-1, 2, 30), -1);
+            assert_eq!(
+                api::CFArrayBSearchValues(
+                    array,
+                    0,
+                    5,
+                    30usize as CFTypeRef,
+                    None,
+                    std::ptr::null_mut(),
+                ),
+                -1
+            );
+            assert_eq!(
+                api::CFArrayBSearchValues(
+                    std::ptr::null(),
+                    0,
+                    5,
+                    30usize as CFTypeRef,
+                    Some(compare),
+                    std::ptr::null_mut(),
+                ),
+                -1
+            );
+            api::CFRelease(array);
+        }
+    }
+
+    /// `CFArrayGetFirstIndexOfValue` returns the first matching index in the
+    /// requested range, or `kCFNotFound`.
+    #[test]
+    fn array_first_index_of_value_finds_the_first_match_in_range() {
+        bootstrap();
+        // SAFETY: raw values are not objects and callbacks are NULL.
+        unsafe {
+            let values = [
+                10usize as CFTypeRef,
+                20usize as CFTypeRef,
+                20usize as CFTypeRef,
+                30usize as CFTypeRef,
+            ];
+            let array = api::CFArrayCreate(std::ptr::null(), values.as_ptr(), 4, std::ptr::null());
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(array, 0, 4, 20 as CFTypeRef),
+                1
+            );
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(array, 2, 2, 20 as CFTypeRef),
+                2
+            );
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(array, 0, 4, 30 as CFTypeRef),
+                3
+            );
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(array, 0, 2, 30 as CFTypeRef),
+                -1
+            );
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(array, 0, 4, 99 as CFTypeRef),
+                -1
+            );
+            assert_eq!(
+                api::CFArrayGetFirstIndexOfValue(std::ptr::null(), 0, 4, 20 as CFTypeRef),
+                -1
+            );
+            api::CFRelease(array);
+        }
+    }
+
+    /// A Pascal string carries its length in the first byte.
+    #[test]
+    fn a_pascal_string_reads_its_length_byte() {
+        bootstrap();
+        let pascal = [3u8, b'a', b'b', b'c'];
+        // SAFETY: the buffer is a live Pascal string.
+        let string = unsafe {
+            api::CFStringCreateWithPascalString(std::ptr::null(), pascal.as_ptr(), 0x08000100)
+        };
+        assert_eq!(unsafe { api::CFStringGetLength(string) }, 3);
+        let text = unsafe { string::as_string(string) }.expect("a string");
+        assert_eq!(text.utf8(), b"abc");
+        // SAFETY: fresh string.
+        unsafe { api::CFRelease(string) };
     }
 
     /// A `SInt64` past the range of a `double` comes back exactly. Holding

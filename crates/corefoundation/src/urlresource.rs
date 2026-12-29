@@ -252,10 +252,9 @@ const PACKAGE_EXTENSIONS: &[&str] = &[
 
 /// The type identifier of the item at `path`, as Finder's own types name it.
 ///
-/// Launch Services would also know the types installed applications declare
-/// for their documents; with no such database here, a package or file whose
-/// extension only an application declares is a plain package, or has the
-/// dynamic identifier [`crate::uti`] makes for its extension.
+/// File extensions use the same system and main-bundle declarations as CoreServices.
+/// Application-declared types not in that database get the dynamic identifier
+/// [`crate::uti`] makes for the extension.
 fn type_identifier(
     guest: &str,
     path: &std::path::Path,
@@ -283,8 +282,8 @@ fn type_identifier(
     if !metadata.is_file() {
         return "public.item".to_string();
     }
-    match extension {
-        Some(ext) => crate::uti::identifier_for(crate::uti::FILENAME_EXTENSION, &ext)
+    match extension.as_deref() {
+        Some(ext) => crate::uti::identifier_for(crate::uti::FILENAME_EXTENSION, ext)
             .expect("a filename extension is a tag class with a column"),
         None if metadata.permissions().mode() & 0o111 != 0 => "public.unix-executable".to_string(),
         None => "public.data".to_string(),
@@ -607,11 +606,11 @@ pub unsafe extern "C" fn CFURLCopyResourcePropertiesForKeys(
         return std::ptr::null();
     };
     // SAFETY: as above - a `CFArray` or null.
-    let Some(keys) = (unsafe { crate::collections::array(keys) }) else {
+    let Some(keys) = (unsafe { crate::collections::array_view(keys) }) else {
         return std::ptr::null();
     };
     let mut pairs: Vec<(CFTypeRef, CFTypeRef)> = Vec::new();
-    for key in keys.values.clone() {
+    for &key in keys.values {
         // SAFETY: a value from the caller's array.
         let Some(name) = (unsafe { text_of(key) }) else {
             continue;
@@ -770,7 +769,7 @@ pub unsafe extern "C" fn CFURLWriteDataAndPropertiesToResource(
     /// `kCFURLUnknownPropertyKeyError`.
     const UNKNOWN: i32 = -10;
     const UNKNOWN_SCHEME: i32 = -11;
-    const UNKNOWN_PROPERTY_KEY: i32 = -17;
+    const UNKNOWN_PROPERTY_KEY: i32 = -16;
     // SAFETY: null or objects of their types, per the caller.
     let (path, bytes, properties) = unsafe {
         (

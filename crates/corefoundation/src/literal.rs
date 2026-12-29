@@ -140,6 +140,7 @@ pub(crate) unsafe fn array<'a>(object: CFTypeRef) -> Option<&'a mut ArrayContent
             values: values.iter().map(|value| policy.retain(*value)).collect(),
             policy,
             mutable: false,
+            storage: std::sync::Arc::from([]),
         }
     }))
 }
