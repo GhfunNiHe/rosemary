@@ -98,6 +98,7 @@ mod responder;
 pub mod screen;
 pub mod script;
 mod scroll;
+mod secure;
 mod segmented;
 mod services;
 mod shadow;
@@ -110,6 +111,8 @@ mod switch;
 mod tab;
 mod table;
 pub mod text;
+mod text_attachment;
+mod text_storage;
 pub mod textinput;
 mod tooltip;
 mod transaction;
@@ -191,6 +194,9 @@ pub fn bootstrap() {
         coreanimation::install();
         transaction::install();
         text::install();
+        text_attachment::install();
+        text_storage::install();
+        secure::install();
         html::install();
         label::install();
         // Last of the controls (text fields and labels included): a cell
@@ -986,6 +992,15 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSHTMLTextDocumentType", "NSHTML"),
     ("_NSRTFTextDocumentType", "NSRTF"),
     ("_NSBaselineOffsetAttributeName", "NSBaselineOffset"),
+    ("_NSPlainTextDocumentType", text::PLAIN_TEXT_DOCUMENT_TYPE),
+    (
+        "_NSStrokeColorAttributeName",
+        text::STROKE_COLOR_ATTRIBUTE_NAME,
+    ),
+    (
+        "_NSStrokeWidthAttributeName",
+        text::STROKE_WIDTH_ATTRIBUTE_NAME,
+    ),
     // `NSViewAnimation`'s dictionary keys and effects, Apple's strings.
     ("_NSViewAnimationTargetKey", "NSViewAnimationTargetKey"),
     (
@@ -1264,6 +1279,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSImageNameStatusUnavailable", "NSStatusUnavailable"),
     ("_NSBackgroundColorAttributeName", "NSBackgroundColor"),
     ("_NSShadowAttributeName", "NSShadow"),
+    ("_NSCursorAttributeName", "NSCursor"),
     ("_NSStrikethroughStyleAttributeName", "NSStrikethrough"),
     ("_NSExpansionAttributeName", "NSExpansion"),
     ("_NSGlyphInfoAttributeName", "NSGlyphInfo"),
