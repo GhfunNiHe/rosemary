@@ -44,6 +44,7 @@ security = { path = "crates/security" }
 gamecontroller = { path = "crates/gamecontroller" }
 gamekit = { path = "crates/gamekit" }
 webkit = { path = "crates/webkit" }
+swiftui = { path = "crates/swiftui" }
 coreanalytics = { path = "crates/coreanalytics" }
 coremidi = { path = "crates/coremidi" }
 forcefeedback = { path = "crates/forcefeedback" }
