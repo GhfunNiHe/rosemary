@@ -203,6 +203,12 @@ To run a guest in a prefix of its own for separate saves/preferences:
 ROSEMARY_PREFIX=~/prefixes/game rosemary run ~/games/Foo.app/Contents/MacOS/Foo
 ```
 
+Application groups share `~/Library/Group Containers/<group-identifier>` within
+the prefix. The built-in `NSFileManager` creates the group directory and its
+`Library/Application Support`, `Library/Caches`, and `Library/Preferences`
+subdirectories with mode `0700`. Rosemary does not check application-group
+entitlements.
+
 ### Sandboxed programs
 
 On a macOS host, a program that confines itself with a Seatbelt profile

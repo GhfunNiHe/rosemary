@@ -466,8 +466,16 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSOSStatusErrorDomain", "NSOSStatusErrorDomain"),
     ("_NSMachErrorDomain", "NSMachErrorDomain"),
     (
+        "_NSFileHandleDataAvailableNotification",
+        filehandle::DATA_AVAILABLE_NOTIFICATION,
+    ),
+    (
+        "_NSUbiquityIdentityDidChangeNotification",
+        filehandle::UBIQUITY_IDENTITY_DID_CHANGE_NOTIFICATION,
+    ),
+    (
         "_NSFileHandleNotificationDataItem",
-        "NSFileHandleNotificationDataItem",
+        filehandle::NOTIFICATION_DATA_ITEM,
     ),
     (
         "_NSFileHandleNotificationFileHandleItem",
@@ -620,11 +628,10 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     thread::WILL_BECOME_MULTI_THREADED,
     thread::DID_BECOME_SINGLE_THREADED,
     thread::WILL_EXIT,
-    // Observed by a program that waits on its tasks and pipes. Nothing posts
-    // them yet: `NSTask` collects its child without announcing it and
-    // `NSFileHandle` has no background reads.
+    filehandle::READ_COMPLETION_NOTIFICATION,
+    filehandle::READ_TO_END_NOTIFICATION,
+    // Observed but not posted yet.
     "NSTaskDidTerminateNotification",
-    "NSFileHandleReadToEndOfFileCompletionNotification",
     "NSFileHandleConnectionAcceptedNotification",
 ];
 
