@@ -16,6 +16,7 @@ pub mod collections;
 pub mod decl;
 mod diskarbitration;
 pub mod eightbit;
+pub mod error;
 /// Only on Darwin: nowhere else is there another CoreFoundation to meet.
 #[cfg(target_os = "macos")]
 pub mod foreign;
@@ -33,11 +34,13 @@ pub mod string;
 pub mod sysconfig;
 mod systemversion;
 pub mod timezone;
+mod tokenizer;
 pub mod tzif;
 pub mod url;
 pub mod urlresource;
 pub mod uti;
 pub mod uuid;
+pub mod writestream;
 
 /// Install the classes this crate owns. Idempotent.
 pub fn bootstrap() {
@@ -56,6 +59,7 @@ pub fn bootstrap() {
         url::class();
         uuid::class();
         stream::class();
+        writestream::class();
         // The class a Mac gives every CoreFoundation object that has no Foundation
         // counterpart. A bridge looks it up by name to wrap such objects.
         // FIXME (ACCURACY): this tree's own CF type classes descend from `NSObject`
@@ -301,6 +305,7 @@ exports::exports! {
         "CFRunLoopGetNextTimerFireDate" => api::CFRunLoopGetNextTimerFireDate,
     }
     groups {
+        tokenizer,
         decl,
         calendar,
         preferences,
@@ -311,6 +316,8 @@ exports::exports! {
         urlresource,
         sysconfig,
         stream,
+        writestream,
+        error,
     }
 }
 

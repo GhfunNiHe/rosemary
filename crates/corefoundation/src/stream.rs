@@ -207,6 +207,13 @@ fn copy_error(state: &State) -> CFTypeRef {
     if state.status != Status::Error {
         return std::ptr::null();
     }
+    error_object(state.errno)
+}
+
+/// An `NSError` in `NSPOSIXErrorDomain` carrying `errno`, at +1, or null when
+/// no error class is registered. Shared with [`crate::writestream`], whose
+/// errors are the same.
+pub(crate) fn error_object(errno: i32) -> CFTypeRef {
     let Some(class) = objc::class::lookup(c"NSError") else {
         return std::ptr::null();
     };
@@ -221,7 +228,7 @@ fn copy_error(state: &State) -> CFTypeRef {
             objc::class::ptr(class) as Id,
             sel,
             domain,
-            i64::from(state.errno),
+            i64::from(errno),
             std::ptr::null(),
         )
     };
@@ -738,7 +745,7 @@ mod tests {
         assert!(error.is_null());
         // SAFETY: a dictionary the call made.
         assert_eq!(
-            unsafe { crate::collections::dictionary(list) }.map(|d| d.len()),
+            unsafe { crate::collections::dictionary_view(list) }.map(|d| d.len()),
             Some(1)
         );
         // SAFETY: both are ours.
