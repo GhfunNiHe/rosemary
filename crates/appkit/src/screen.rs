@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 
 use corefoundation::base::CFTypeRef;
-use foundation::geometry::{CGFloat, NSRect};
+use foundation::geometry::{CGFloat, NSPoint, NSRect};
 use objc::object::Id;
 use objc::sel::Sel;
 use static_init::dynamic;
@@ -1023,6 +1023,50 @@ pub unsafe extern "C" fn CGGetDisplaysWithRect(
                 && bounds.origin.y < rect.origin.y + rect.size.height
         })
         .collect();
+    // SAFETY: the caller's buffers, by this function's contract.
+    unsafe { write_display_list(&matching, max, list, count) }
+}
+
+/// `CGError CGGetDisplaysWithPoint(CGPoint point, uint32_t maxDisplays,
+/// CGDirectDisplayID *displays, uint32_t *matchingDisplayCount)`
+///
+/// The displays a point lies on, in CoreGraphics' top-left space. A point on a
+/// shared edge belongs to the display whose bounds begin there, the same
+/// half-open rule `CGRectContainsPoint` uses.
+///
+/// # Safety
+///
+/// As [`CGGetOnlineDisplayList`].
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGGetDisplaysWithPoint(
+    point: NSPoint,
+    max: u32,
+    list: *mut u32,
+    count: *mut u32,
+) -> i32 {
+    let matching: Vec<u32> = sdl3::video::displays()
+        .into_iter()
+        .filter(|display| {
+            // SAFETY: a display id from SDL's own list.
+            let bounds = unsafe { CGDisplayBounds(*display) };
+            point.x >= bounds.origin.x
+                && point.x < bounds.origin.x + bounds.size.width
+                && point.y >= bounds.origin.y
+                && point.y < bounds.origin.y + bounds.size.height
+        })
+        .collect();
+    // SAFETY: the caller's buffers, by this function's contract.
+    unsafe { write_display_list(&matching, max, list, count) }
+}
+
+/// Copy a matching list into the caller's buffers, on the rule
+/// [`CGGetOnlineDisplayList`] documents: a null list asks only for the count.
+///
+/// # Safety
+///
+/// `list`, when non-null, must hold `max` `CGDirectDisplayID`s, and `count`,
+/// when non-null, must be writable.
+unsafe fn write_display_list(matching: &[u32], max: u32, list: *mut u32, count: *mut u32) -> i32 {
     if list.is_null() {
         if count.is_null() {
             return CG_ILLEGAL_ARGUMENT;
@@ -1040,6 +1084,21 @@ pub unsafe extern "C" fn CGGetDisplaysWithRect(
         unsafe { count.write(room as u32) };
     }
     CG_SUCCESS
+}
+
+/// `CFArrayRef CGWindowListCopyWindowInfo(CGWindowListOption option,
+/// CGWindowID relativeToWindow)`.
+///
+/// There is no WindowServer to enumerate windows, so the list is empty - what a
+/// process that may not see other applications' windows is given. This
+/// process's own window is described by its `NSWindow`, not by this call.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGWindowListCopyWindowInfo(_option: u32, _relative: u32) -> CFTypeRef {
+    corefoundation::collections::new_array(
+        &[],
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    )
 }
 
 /// `CFUUIDRef CGDisplayCreateUUIDFromDisplayID(CGDirectDisplayID)`
@@ -1306,6 +1365,22 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_buttons_do_not_leak_to_hid_or_private_sources() {
+        let session = || Some(sdl3::mouse::mask(sdl3::mouse::RIGHT));
+        assert!(source_button_state(COMBINED_SESSION_STATE, 1, session));
+        assert!(!source_button_state(COMBINED_SESSION_STATE, 2, session));
+        assert!(!source_button_state(COMBINED_SESSION_STATE, 1, || None));
+        assert!(!source_button_state(
+            COMBINED_SESSION_STATE,
+            u32::MAX,
+            session
+        ));
+        for source in [HID_SYSTEM_STATE, -1, HID_SYSTEM_STATE + 1, i32::MIN] {
+            assert!(!source_button_state(source, 1, session));
+        }
+    }
 
     #[test]
     fn display_units_and_masks_survive_reordering_and_reject_disconnected_ids() {
@@ -2512,4 +2587,31 @@ pub fn apply_mouse_association() {
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, _key: u16) -> u8 {
     0
+}
+
+const COMBINED_SESSION_STATE: i32 = 0;
+const HID_SYSTEM_STATE: i32 = 1;
+
+fn source_button_state(source_id: i32, button: u32, session: impl FnOnce() -> Option<u32>) -> bool {
+    if button >= u32::BITS {
+        return false;
+    }
+    match source_id {
+        // FIXME (ACCURACY): SDL exposes only the desktop mask, not raw HID.
+        // There is no error result for an unavailable backend or HID state.
+        COMBINED_SESSION_STATE => session()
+            .is_some_and(|buttons| crate::button::pressed_mask(buttons) & (1u64 << button) != 0),
+        HID_SYSTEM_STATE => false,
+        // Private sources never receive buttons: CGEventPost rejects them.
+        // Neither a private ID nor an invalid ID inherits the session mask.
+        _ => false,
+    }
+}
+
+/// `bool CGEventSourceButtonState(CGEventSourceStateID, CGMouseButton)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventSourceButtonState(source_id: i32, button: u32) -> u8 {
+    u8::from(source_button_state(source_id, button, || {
+        sdl3::video::global_mouse_state().map(|(_, _, buttons)| buttons)
+    }))
 }

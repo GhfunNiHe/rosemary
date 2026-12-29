@@ -1,4 +1,7 @@
 use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use foundation::geometry::NSPoint;
 use objc::class::Class;
@@ -319,37 +322,76 @@ pub unsafe extern "C" fn CGGetLastMouseDelta(dx: *mut i32, dy: *mut i32) {
 static COUNTS: [std::sync::atomic::AtomicU32; 32] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 32];
 
-/// Note one delivered event of `kind`, for [`CGEventSourceCounterForEventType`].
+/// When each type last arrived, in milliseconds since [`START`], for
+/// [`CGEventSourceSecondsSinceLastEventType`]. `NEVER` is the stamp of a type
+/// nothing has delivered, which is not the same as one delivered at the
+/// process's first instant.
+static LAST: [AtomicU64; 32] = [const { AtomicU64::new(NEVER) }; 32];
+
+/// The instant the stamps are measured from: the first event this process
+/// received.
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// The stamp of an event that has not happened.
+const NEVER: u64 = u64::MAX;
+
+/// Note one delivered event of `kind`, for [`CGEventSourceCounterForEventType`]
+/// and [`CGEventSourceSecondsSinceLastEventType`].
 pub(crate) fn count(kind: u64) {
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
     if let Some(counter) = COUNTS.get(kind as usize) {
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let now = STARTED.elapsed().as_nanos() as u64;
-        LAST[kind as usize].store(now, std::sync::atomic::Ordering::Relaxed);
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(last) = LAST.get(kind as usize) {
+        last.store(elapsed, Ordering::Relaxed);
     }
 }
 
-#[static_init::dynamic]
-static STARTED: std::time::Instant = std::time::Instant::now();
-
-/// When each type of event last arrived, in nanoseconds after [`STARTED`].
-static LAST: [std::sync::atomic::AtomicU64; COUNTS.len()] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; COUNTS.len()];
-
 /// `CFTimeInterval CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID,
-/// CGEventType)`
+/// CGEventType)`.
 ///
-/// FIXME (ACCURACY): only this process's own events are seen, so a user busy
-/// in another program looks idle since this one started.
+/// How long ago the last event of a type arrived, which a program compares with
+/// a threshold to decide whether the user is idle. One event stream reaches
+/// this process, so every state id answers about the same one. A type that has
+/// never arrived answers `f64::MAX` - a value no threshold is above, which is
+/// the "idle" answer a caller already handles.
 #[allow(non_snake_case)]
 pub extern "C" fn CGEventSourceSecondsSinceLastEventType(_state: u32, kind: u32) -> f64 {
-    let load =
-        |last: &std::sync::atomic::AtomicU64| last.load(std::sync::atomic::Ordering::Relaxed);
-    let last = match kind {
-        ANY_INPUT_EVENT => LAST.iter().map(load).max().unwrap_or(0),
-        _ => LAST.get(kind as usize).map_or(0, load),
+    let Some(start) = START.get() else {
+        return f64::MAX;
     };
-    let last = std::time::Duration::from_nanos(last);
-    STARTED.elapsed().saturating_sub(last).as_secs_f64()
+    seconds_since(&LAST, kind, start.elapsed())
+}
+
+fn seconds_since(stamps: &[AtomicU64], kind: u32, now: std::time::Duration) -> f64 {
+    let sample = |stamp: &AtomicU64| {
+        let value = stamp.load(Ordering::Relaxed);
+        (value != NEVER).then_some(value)
+    };
+    let latest = match kind {
+        ANY_INPUT_EVENT => stamps.iter().filter_map(sample).max(),
+        _ => stamps.get(kind as usize).and_then(sample),
+    };
+    latest.map_or(f64::MAX, |millis| {
+        now.saturating_sub(std::time::Duration::from_millis(millis))
+            .as_secs_f64()
+    })
+}
+
+#[test]
+fn elapsed_filters_missing_samples_and_saturates_racing_updates() {
+    let stamps = [NEVER, NEVER, NEVER].map(AtomicU64::new);
+    let now = std::time::Duration::from_millis(750);
+    assert_eq!(seconds_since(&stamps, ANY_INPUT_EVENT, now), f64::MAX);
+    stamps[0].store(0, Ordering::Relaxed);
+    stamps[2].store(500, Ordering::Relaxed);
+    assert_eq!(seconds_since(&stamps, ANY_INPUT_EVENT, now), 0.25);
+    assert_eq!(seconds_since(&stamps, 0, now), 0.75);
+    assert_eq!(seconds_since(&stamps, 1, now), f64::MAX);
+    assert_eq!(seconds_since(&stamps, 3, now), f64::MAX);
+    stamps[2].store(751, Ordering::Relaxed);
+    assert_eq!(seconds_since(&stamps, ANY_INPUT_EVENT, now), 0.0);
+    assert_eq!(seconds_since(&stamps, 2, now), 0.0);
 }
 
 /// `kCGAnyInputEventType`

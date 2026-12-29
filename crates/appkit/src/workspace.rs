@@ -11,6 +11,8 @@ pub const WILL_SLEEP: &str = "NSWorkspaceWillSleepNotification";
 pub const DID_WAKE: &str = "NSWorkspaceDidWakeNotification";
 pub const SCREENS_DID_SLEEP: &str = "NSWorkspaceScreensDidSleepNotification";
 pub const SCREENS_DID_WAKE: &str = "NSWorkspaceScreensDidWakeNotification";
+pub const SESSION_DID_BECOME_ACTIVE: &str = "NSWorkspaceSessionDidBecomeActiveNotification";
+pub const SESSION_DID_RESIGN_ACTIVE: &str = "NSWorkspaceSessionDidResignActiveNotification";
 
 /// The `NSWorkspaceLaunchConfiguration...` keys, published as data in
 /// `crate::STRING_GLOBALS`.
