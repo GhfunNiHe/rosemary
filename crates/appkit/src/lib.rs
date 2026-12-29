@@ -99,6 +99,8 @@ pub mod script;
 mod scroll;
 mod segmented;
 mod services;
+mod shadow;
+mod sharing_service;
 mod sheet;
 mod slider;
 mod split;
@@ -169,6 +171,8 @@ pub fn bootstrap() {
         animation::install();
         transform::install();
         paragraph::install();
+        shadow::install();
+        sharing_service::install();
         backing::install();
         popup::install();
         scroll::install();

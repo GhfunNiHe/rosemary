@@ -1724,7 +1724,7 @@ fn forget_overlays_of(sdl: sdl3::Window) {
 struct Level {
     /// The items shown, retained, in panel order.
     items: Vec<Id>,
-    /// The menu each item was read from, for its delegate.
+    /// The menu each item was read from, retained through closure for its delegate.
     menu: Id,
     panel: Panel,
     layout: PanelLayout,
@@ -1753,23 +1753,60 @@ const NO_TITLE: usize = usize::MAX;
 /// button does; choosing an item is reported to `chooser` through
 /// [`crate::popup::chose`].
 pub(crate) fn pop_up(window: Id, menu: Id, x: f32, y: f32, chooser: Id) {
+    if menu.is_null() {
+        close_menus();
+        return;
+    }
+    // Retain incoming objects BEFORE `close_menus()` so an existing menu's
+    // `menuDidClose:` replacing the sole owner cannot free them before use.
+    let held_window = if window.is_null() {
+        std::ptr::null_mut()
+    } else {
+        objc::arc::retain(window)
+    };
+    let held_menu = objc::arc::retain(menu);
+    let held_chooser = if chooser.is_null() {
+        std::ptr::null_mut()
+    } else {
+        objc::arc::retain(chooser)
+    };
     close_menus();
-    // SAFETY: a window this crate made.
-    let parent = unsafe { crate::window::sdl_window(window) };
-    let items = crate::menu::prepare(menu);
-    let Some(level) = make_level(parent, x, y, menu, items) else {
+    // SAFETY: a window this crate made, retained above.
+    let parent = unsafe { crate::window::sdl_window(held_window) };
+    let items = crate::menu::prepare(held_menu);
+    let Some(level) = make_level(parent, x, y, held_menu, items) else {
+        objc::arc::release(held_chooser);
+        objc::arc::release(held_menu);
+        objc::arc::release(held_window);
         return;
     };
+    // Close any menu reentrantly opened during `prepare`/`menuWillOpen:` without
+    // overwriting a live `Tracking` session (which would leak its resources).
+    for _ in 0..4 {
+        if TRACKING.with(|t| t.borrow().is_none()) {
+            break;
+        }
+        close_menus();
+    }
+    if TRACKING.with(|t| t.borrow().is_some()) {
+        close_level(level);
+        objc::arc::release(held_chooser);
+        objc::arc::release(held_menu);
+        objc::arc::release(held_window);
+        return;
+    }
     TRACKING.with(|t| {
         *t.borrow_mut() = Some(Tracking {
-            window,
+            window: held_window,
             row: Row::Titlebar,
             title: NO_TITLE,
             levels: vec![level],
             focus: 0,
-            chooser: chooser as usize,
+            chooser: held_chooser as usize,
         })
     });
+    objc::arc::release(held_menu);
+    objc::arc::release(held_window);
 }
 
 /// `+[NSMenu popUpContextMenu:withEvent:forView:]` and
@@ -1796,6 +1833,36 @@ pub(crate) fn run_while_open(menu: Id) -> bool {
         unsafe { crate::application::turn(app, crate::application::EVENT_TRACKING_MODE) };
     }
     CHOSEN.get()
+}
+
+/// Run the main loop in the event tracking mode while `chooser`'s pop-up
+/// tracking session remains open (even if `menuWillOpen:` replaced its menu).
+pub(crate) fn run_while_chooser_open(chooser: Id) -> bool {
+    CHOSEN.set(false);
+    let app = crate::application::shared();
+    while TRACKING.with(|t| {
+        t.borrow()
+            .as_ref()
+            .is_some_and(|t| t.chooser == chooser as usize)
+    }) {
+        // SAFETY: the shared application.
+        unsafe { crate::application::turn(app, crate::application::EVENT_TRACKING_MODE) };
+    }
+    CHOSEN.get()
+}
+
+/// Cancel tracking if `chooser` owns the open pop-up session, returning
+/// whether a session was closed.
+pub(crate) fn cancel_tracking_for_chooser(chooser: Id) -> bool {
+    let open = TRACKING.with(|t| {
+        t.borrow()
+            .as_ref()
+            .is_some_and(|t| t.chooser == chooser as usize)
+    });
+    if open {
+        close_menus();
+    }
+    open
 }
 
 thread_local! {
@@ -1842,11 +1909,14 @@ fn open_menu(window: Id, row: Row, title: usize) {
     if submenu.is_null() {
         return;
     }
+    let held_submenu = objc::arc::retain(submenu);
     let Some(anchor) = part_rect(window, row, Part::Menu(title)) else {
+        objc::arc::release(held_submenu);
         return;
     };
-    let items = crate::menu::prepare(submenu);
-    begin(window, row, title, anchor, submenu, items);
+    let items = crate::menu::prepare(held_submenu);
+    begin(window, row, title, anchor, held_submenu, items);
+    objc::arc::release(held_submenu);
 }
 
 /// Open the chevron's panel: the bar titles that did not fit, each leading to
@@ -1854,14 +1924,22 @@ fn open_menu(window: Id, row: Row, title: usize) {
 fn open_overflow(window: Id, row: Row, first: usize) {
     close_menus();
     let main = crate::menu::main_menu();
+    if main.is_null() {
+        return;
+    }
+    let held_main = objc::arc::retain(main);
     let Some(anchor) = part_rect(window, row, Part::Overflow(first)) else {
+        objc::arc::release(held_main);
         return;
     };
-    let items: Vec<Id> = crate::menu::shown_items(main)
+    // `Level.items` owns one retain per item and releases them in `close_level`.
+    let items: Vec<Id> = crate::menu::shown_items(held_main)
         .into_iter()
         .skip(first)
+        .map(objc::arc::retain)
         .collect();
-    begin(window, row, first, anchor, main, items);
+    begin(window, row, first, anchor, held_main, items);
+    objc::arc::release(held_main);
 }
 
 fn begin(window: Id, row: Row, title: usize, anchor: Rect, menu: Id, items: Vec<Id>) {
@@ -1870,6 +1948,16 @@ fn begin(window: Id, row: Row, title: usize, anchor: Rect, menu: Id, items: Vec<
     let Some(level) = make_level(parent, anchor.x, anchor.bottom(), menu, items) else {
         return;
     };
+    for _ in 0..4 {
+        if TRACKING.with(|t| t.borrow().is_none()) {
+            break;
+        }
+        close_menus();
+    }
+    if TRACKING.with(|t| t.borrow().is_some()) {
+        close_level(level);
+        return;
+    }
     TRACKING.with(|t| {
         *t.borrow_mut() = Some(Tracking {
             window,
@@ -1889,6 +1977,10 @@ fn make_level(parent: sdl3::Window, x: f32, y: f32, menu: Id, items: Vec<Id>) ->
         crate::menu::release_items(items);
         return None;
     }
+    // Retain `menu` across `will_open` and through `close_level` so a
+    // `menuWillOpen:` delegate replacing a pop-up's sole-owned menu cannot
+    // free it before `did_close`.
+    let menu = objc::arc::retain(menu);
     let panel = Panel {
         items: items.iter().map(|item| panel_item(*item)).collect(),
         highlighted: None,
@@ -1909,16 +2001,26 @@ fn make_level(parent: sdl3::Window, x: f32, y: f32, menu: Id, items: Vec<Id>) ->
             sdl3::error()
         ));
         crate::menu::release_items(items);
+        objc::arc::release(menu);
         return None;
     };
+    let popup_id = sdl3::video::window_id(popup);
     crate::menu::will_open(menu);
+    // If `menuWillOpen:` cancelled the parent menu, SDL recursively destroyed
+    // `popup`; validate live identity by ID before touching or painting it.
+    if popup_id == 0 || sdl3::video::window_from_id(popup_id) != popup {
+        crate::menu::did_close(menu);
+        crate::menu::release_items(items);
+        objc::arc::release(menu);
+        return None;
+    }
     let level = Level {
         items,
         menu,
         panel,
         layout,
         popup,
-        popup_id: sdl3::video::window_id(popup),
+        popup_id,
     };
     paint_level(&level);
     Some(level)
@@ -2012,6 +2114,9 @@ pub(crate) fn close_menus() {
     for level in tracking.levels.into_iter().rev() {
         close_level(level);
     }
+    if tracking.chooser != 0 {
+        objc::arc::release(tracking.chooser as Id);
+    }
 }
 
 /// `-[NSMenu cancelTracking]`: end all tracking if `menu` is one of the
@@ -2028,9 +2133,12 @@ pub(crate) fn cancel_tracking(menu: Id) {
 }
 
 fn close_level(level: Level) {
-    sdl3::video::destroy_window(level.popup);
+    if level.popup_id != 0 && sdl3::video::window_from_id(level.popup_id) == level.popup {
+        sdl3::video::destroy_window(level.popup);
+    }
     crate::menu::did_close(level.menu);
     crate::menu::release_items(level.items);
+    objc::arc::release(level.menu);
 }
 
 /// Close every panel deeper than `depth`.
@@ -2080,23 +2188,41 @@ fn highlight(depth: usize, row: Option<usize>) {
             let theme = theme();
             (
                 level.popup,
+                level.popup_id,
                 level.layout.bounds.width - 4.0,
                 rect.y - theme.panel_padding,
                 submenu,
             )
         })
     });
-    let Some((parent, x, y, submenu)) = child else {
+    let Some((parent, parent_id, x, y, submenu)) = child else {
         return;
     };
-    let items = crate::menu::prepare(submenu);
-    if let Some(level) = make_level(parent, x, y, submenu, items) {
-        TRACKING.with(|t| {
-            if let Some(t) = t.borrow_mut().as_mut() {
+    let held_submenu = objc::arc::retain(submenu);
+    let items = crate::menu::prepare(held_submenu);
+    if parent_id == 0 || sdl3::video::window_from_id(parent_id) != parent {
+        crate::menu::release_items(items);
+        objc::arc::release(held_submenu);
+        return;
+    }
+    if let Some(level) = make_level(parent, x, y, held_submenu, items) {
+        let orphan = TRACKING.with(|t| {
+            let mut slot = t.borrow_mut();
+            if let Some(t) = slot.as_mut()
+                && t.levels.len() == depth + 1
+                && t.levels[depth].popup == parent
+            {
                 t.levels.push(level);
+                None
+            } else {
+                Some(level)
             }
         });
+        if let Some(orphan) = orphan {
+            close_level(orphan);
+        }
     }
+    objc::arc::release(held_submenu);
 }
 
 fn level_of_popup(id: u32) -> Option<usize> {

@@ -343,7 +343,17 @@ unsafe extern "C" fn last_baseline_offset_from_bottom(receiver: Id, _sel: Sel) -
     baselines(receiver).1
 }
 
-unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
+unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, dirty: NSRect) {
+    draw_field(receiver, dirty, false);
+}
+
+/// `NSSecureTextField`'s `-drawRect:`: the same field, with every character of
+/// its own text replaced by a bullet.
+pub(crate) unsafe extern "C" fn draw_secure_rect(receiver: Id, _sel: Sel, dirty: NSRect) {
+    draw_field(receiver, dirty, true);
+}
+
+fn draw_field(receiver: Id, _dirty: NSRect, secure: bool) {
     let look = look(receiver);
     let bounds = view::bounds_of(receiver);
     let density = crate::backing::focus_density();
@@ -376,6 +386,11 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
         );
     }
     let text = crate::text::field_text(receiver);
+    let text = if secure && !text.is_empty() {
+        "\u{2022}".repeat(text.chars().count())
+    } else {
+        text
+    };
     let color = color_of(look.text_color, chrome::Color::rgba(0, 0, 0, 0.85));
     let (text, color) = match (text.is_empty(), placeholder(receiver)) {
         (true, Some(placeholder)) => {
